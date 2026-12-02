@@ -8,14 +8,14 @@
     {
       "name": "MaobuTranslator_0.4.1_x64-setup.exe",
       "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/MaobuTranslator_0.4.1_x64-setup.exe",
-      "size": 0,
-      "sha256": null
+      "size": 9290673,
+      "sha256": "40f8e1380d01bf5c2d5da061437b8d5a2ece96971f7b94acda16b9561ea84437"
     },
     {
       "name": "猫步翻译_0.4.1_x64-setup.exe",
       "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.1_x64-setup.exe",
-      "size": 0,
-      "sha256": null
+      "size": 9290673,
+      "sha256": "40f8e1380d01bf5c2d5da061437b8d5a2ece96971f7b94acda16b9561ea84437"
     }
   ]
 }
