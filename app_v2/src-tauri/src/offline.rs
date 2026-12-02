@@ -271,24 +271,8 @@ pub fn translate_offline(text: &str) -> Option<String> {
                     out.push((*tok).to_string());
                 }
             }
-            if matched > 0 {
+            if matched > 0 && matched * 5 >= tokens.len() * 4 {
                 return Some(out.join(" "));
-            }
-        }
-    }
-
-    // 3. Progressive suffix/prefix phrase matching for Chinese multi-char
-    if has_chinese && trimmed.chars().count() >= 2 {
-        // longest sub-phrase contains match
-        let chars: Vec<char> = trimmed.chars().collect();
-        for start in 0..chars.len() {
-            for end in (start + 1..=chars.len()).rev() {
-                let sub: String = chars[start..end].iter().collect();
-                if let Some(v) = dict.zh_to_en.get(&sub) {
-                    if sub == trimmed {
-                        return Some(v.clone());
-                    }
-                }
             }
         }
     }

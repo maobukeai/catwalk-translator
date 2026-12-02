@@ -12,7 +12,7 @@
 //!    stop and is restarted on the next enable.
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize, Clone, Debug)]
@@ -23,10 +23,33 @@ pub struct ClipboardWatchPayload {
     pub source_tier: String,
 }
 
-static WATCH_RUNNING: AtomicBool = AtomicBool::new(false);
-/// Generation counter: fixes the stop→start race where the OLD thread's exit
-/// path would clear the running flag and silently kill a NEWLY started thread.
-static WATCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Odd generations belong to a running worker; stopping invalidates its token
+// even when the user re-enables the setting before its next poll.
+pub(crate) struct MonitorGeneration(AtomicU64);
+
+impl MonitorGeneration {
+    pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    pub(crate) fn start(&self) -> Option<u64> {
+        self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n % 2 == 0).then_some(n.wrapping_add(1))
+        }).ok().map(|old| old.wrapping_add(1))
+    }
+
+    pub(crate) fn stop(&self) {
+        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n % 2 == 1).then_some(n.wrapping_add(1))
+        });
+    }
+
+    pub(crate) fn current(&self, generation: u64) -> bool {
+        self.0.load(Ordering::SeqCst) == generation
+    }
+
+    pub(crate) fn running(&self) -> bool { self.0.load(Ordering::SeqCst) % 2 == 1 }
+}
+
+static WATCH: MonitorGeneration = MonitorGeneration::new();
 
 /// 无感查词模块模拟复制/恢复剪贴板造成的序号上限:这些「自发变更」不是
 /// 用户复制,监听跳过(取词结果由 lookup_monitor 自己的浮窗展示)。
@@ -51,10 +74,7 @@ pub fn clipboard_text_worth_translating(text: &str, last_accepted: &str) -> bool
 
 /// Start the watcher thread (no-op when already running).
 pub fn start_clipboard_watch(app_handle: tauri::AppHandle) {
-    if WATCH_RUNNING.swap(true, Ordering::SeqCst) {
-        return; // already running
-    }
-    let generation = WATCH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(generation) = WATCH.start() else { return };
     std::thread::spawn(move || {
         let mut last_seq = clipboard_sequence_number();
         let mut last_accepted = String::new();
@@ -64,10 +84,8 @@ pub fn start_clipboard_watch(app_handle: tauri::AppHandle) {
             .unwrap_or_else(Instant::now);
 
         loop {
-            if !WATCH_RUNNING.load(Ordering::SeqCst) {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(400));
+            if !WATCH.current(generation) { break; }
 
             let seq = clipboard_sequence_number();
             if seq == 0 || seq == last_seq {
@@ -93,32 +111,38 @@ pub fn start_clipboard_watch(app_handle: tauri::AppHandle) {
             last_fire = Instant::now();
 
             // Translate through the shared pipeline with the user's preset/LLM
-            let (preset, llm, glossary) = {
-                use tauri::Manager;
-                let state = app_handle.try_state::<crate::commands::AppState>();
-                match state {
-                    Some(s) => {
-                        let lock = s.settings.lock();
-                        match lock {
-                            Ok(cfg) => (
-                                cfg.default_preset.clone(),
-                                cfg.llm_config.clone(),
-                                crate::translator::glossary_from_settings(&cfg.custom_dict_items),
-                            ),
-                            Err(_) => ("blender".to_string(), None, Vec::new()),
-                        }
-                    }
-                    None => ("blender".to_string(), None, Vec::new()),
+            use tauri::Manager;
+            let Some(state) = app_handle.try_state::<crate::commands::AppState>() else { continue };
+            let (preset, llm, style) = match state.settings.lock() {
+                Ok(cfg) => {
+                    let active_llm = cfg
+                        .llm_configs
+                        .iter()
+                        .find(|c| {
+                            let ep = c.endpoint.trim();
+                            let is_local = ep.contains("localhost") || ep.contains("127.0.0.1");
+                            !ep.is_empty()
+                                && (!c.api_key.trim().is_empty() || is_local)
+                                && c.enabled.unwrap_or(true)
+                        })
+                        .cloned()
+                        .or_else(|| cfg.llm_config.clone());
+                    (cfg.default_preset.clone(), active_llm, cfg.translation_style.clone())
                 }
+                Err(_) => continue,
             };
-
+            let glossary = crate::commands::get_active_glossary_pairs(&state);
+            let options = crate::commands::phrase_options_from_state(&state);
             let phrase = last_accepted.clone();
             let result = tauri::async_runtime::block_on(async {
                 let pipeline = crate::translator::shared_pipeline();
                 let phrases = vec![phrase];
-                pipeline.translate_phrases(&phrases, &preset, llm.as_ref(), &glossary).await
+                pipeline.translate_phrases_styled_with_options(
+                    &phrases, &preset, llm.as_ref(), style.as_deref(), &glossary, None, &options,
+                ).await
             });
 
+            if !WATCH.current(generation) { break; }
             if let Some(tr) = result.first() {
                 if !tr.translated.trim().is_empty() {
                     use tauri::Emitter;
@@ -138,21 +162,16 @@ pub fn start_clipboard_watch(app_handle: tauri::AppHandle) {
                 }
             }
         }
-        // Only clear the running flag when no newer start superseded this
-        // thread (stop→start within one poll interval).
-        if WATCH_GENERATION.load(Ordering::SeqCst) == generation {
-            WATCH_RUNNING.store(false, Ordering::SeqCst);
-        }
     });
 }
 
 /// Stop the watcher; the thread exits within one poll interval.
 pub fn stop_clipboard_watch() {
-    WATCH_RUNNING.store(false, Ordering::SeqCst);
+    WATCH.stop();
 }
 
 pub fn clipboard_watch_running() -> bool {
-    WATCH_RUNNING.load(Ordering::SeqCst)
+    WATCH.running()
 }
 
 // ── Windows plumbing ──────────────────────────────────────────────────────────
@@ -230,6 +249,20 @@ pub fn read_clipboard_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::clipboard_text_worth_translating as worth;
+    use super::MonitorGeneration;
+
+    #[test]
+    fn a_stopped_worker_cannot_resume_after_restart() {
+        let watch = MonitorGeneration::new();
+        let first = watch.start().unwrap();
+        assert!(watch.start().is_none());
+        watch.stop();
+        watch.stop();
+        let second = watch.start().unwrap();
+        assert!(!watch.current(first));
+        assert!(watch.current(second));
+        assert!(watch.running());
+    }
 
     #[test]
     fn filters_by_length_and_whitespace() {

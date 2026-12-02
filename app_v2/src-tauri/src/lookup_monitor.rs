@@ -9,7 +9,8 @@
 //! 一致(apply_settings_side_effects)。
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use crate::clipboard_watch::MonitorGeneration;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::Manager;
@@ -20,8 +21,7 @@ const POPUP_WIDTH: f64 = 400.0;
 const HEIGHT_SELECTION: f64 = 190.0;
 const HEIGHT_HOVER: f64 = 270.0;
 
-static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
-static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
+static MONITOR: MonitorGeneration = MonitorGeneration::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,10 +203,7 @@ fn read_monitor_settings(app: &tauri::AppHandle) -> MonitorSettings {
 /// 启动监控线程(已在运行则 no-op)。两个功能都关闭时线程空转,不退出
 /// —— 设置变更后 2 秒内自动生效,无需重启线程。
 pub fn start_lookup_monitor(app_handle: tauri::AppHandle) {
-    if MONITOR_RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let generation = MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(generation) = MONITOR.start() else { return };
     std::thread::spawn(move || {
         let mut sel = SelectionTracker::new();
         let mut hov = HoverTracker::new();
@@ -214,10 +211,8 @@ pub fn start_lookup_monitor(app_handle: tauri::AppHandle) {
         let mut last_settings_read = Instant::now();
 
         loop {
-            if !MONITOR_RUNNING.load(Ordering::SeqCst) {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+            if !MONITOR.current(generation) { break; }
 
             if last_settings_read.elapsed() > Duration::from_secs(2) {
                 settings = read_monitor_settings(&app_handle);
@@ -240,7 +235,7 @@ pub fn start_lookup_monitor(app_handle: tauri::AppHandle) {
                     if let Some(text) = capture_selection_text() {
                         let trimmed = text.trim().to_string();
                         if crate::clipboard_watch::clipboard_text_worth_translating(&trimmed, "") {
-                            handle_selection_lookup(&app_handle, &trimmed);
+                            handle_selection_lookup(&app_handle, &trimmed, generation);
                             hov.reset();
                         }
                     }
@@ -251,59 +246,74 @@ pub fn start_lookup_monitor(app_handle: tauri::AppHandle) {
             if settings.hover_on {
                 let modifier_down = key_down(settings.modifier_vk);
                 if hov.feed(modifier_down, left_down, x, y) && !own_foreground_window() {
-                    handle_hover_lookup(&app_handle, x, y);
+                    handle_hover_lookup(&app_handle, x, y, generation);
                 }
             }
-        }
-        if MONITOR_GENERATION.load(Ordering::SeqCst) == generation {
-            MONITOR_RUNNING.store(false, Ordering::SeqCst);
         }
     });
 }
 
 pub fn stop_lookup_monitor() {
-    MONITOR_RUNNING.store(false, Ordering::SeqCst);
+    MONITOR.stop();
 }
 
 #[allow(dead_code)]
 pub fn lookup_monitor_running() -> bool {
-    MONITOR_RUNNING.load(Ordering::SeqCst)
+    MONITOR.running()
 }
 
-/// 划词:模拟复制取到选中文本 → 多级管线翻译(含术语强制表)→ 弹窗。
-fn handle_selection_lookup(app: &tauri::AppHandle, text: &str) {
-    let (preset, llm, glossary) = translation_env(app);
+static LOOKUP_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 划词:模拟复制取到选中文本 → 异步多级管线翻译(含术语强制表)→ 弹窗(不阻塞鼠标轮询线程)。
+fn handle_selection_lookup(app: &tauri::AppHandle, text: &str, generation: u64) {
+    let (preset, llm, style, glossary, options) = translation_env(app);
     let phrase = text.to_string();
-    let result = tauri::async_runtime::block_on(async {
+    let app_owned = app.clone();
+    let seq = LOOKUP_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
         let pipeline = crate::translator::shared_pipeline();
-        let phrases = vec![phrase];
-        pipeline
-            .translate_phrases(&phrases, &preset, llm.as_ref(), &glossary)
-            .await
+        let phrases = vec![phrase.clone()];
+        let result = pipeline
+            .translate_phrases_styled_with_options(
+                &phrases,
+                &preset,
+                llm.as_ref(),
+                style.as_deref(),
+                &glossary,
+                None,
+                &options,
+            )
+            .await;
+        if !MONITOR.current(generation) || LOOKUP_REQUEST_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        let Some(tr) = result.first() else { return };
+        if tr.translated.trim().is_empty() {
+            return;
+        }
+        let failed = tr.source_tier.contains("翻译失败");
+        if !failed {
+            // 同步进剪贴板翻译历史,与剪贴板监听行为一致（失败态不写入历史）
+            crate::clipboard_history::push(&app_owned, &phrase, &tr.translated, &tr.source_tier);
+        }
+        show_popup(
+            &app_owned,
+            LookupPayload {
+                kind: "selection".to_string(),
+                text: phrase,
+                translation: Some(tr.translated.clone()),
+                source_tier: Some(tr.source_tier.clone()),
+                word_detail: None,
+                engines: None,
+                ts_ms: crate::backup::now_ms(),
+            },
+            HEIGHT_SELECTION,
+        );
     });
-    let Some(tr) = result.first() else { return };
-    if tr.translated.trim().is_empty() {
-        return;
-    }
-    // 同步进剪贴板翻译历史,与剪贴板监听行为一致
-    crate::clipboard_history::push(app, text, &tr.translated, &tr.source_tier);
-    show_popup(
-        app,
-        LookupPayload {
-            kind: "selection".to_string(),
-            text: text.to_string(),
-            translation: Some(tr.translated.clone()),
-            source_tier: Some(tr.source_tier.clone()),
-            word_detail: None,
-            engines: None,
-            ts_ms: crate::backup::now_ms(),
-        },
-        HEIGHT_SELECTION,
-    );
 }
 
-/// 悬停:隐藏旧浮窗 → 实时截取光标邻域 → OCR 找光标下的词 → 词卡查询 → 弹窗。
-fn handle_hover_lookup(app: &tauri::AppHandle, x: i32, y: i32) {
+/// 悬停:隐藏旧浮窗 → 实时截取光标邻域 → OCR 找光标下的词 → 异步词卡查询 → 弹窗。
+fn handle_hover_lookup(app: &tauri::AppHandle, x: i32, y: i32, generation: u64) {
     // 先隐藏已可见的浮窗,避免把自己拍进截图
     if let Some(win) = app.get_webview_window(POPUP_LABEL) {
         if win.is_visible().unwrap_or(false) {
@@ -340,40 +350,87 @@ fn handle_hover_lookup(app: &tauri::AppHandle, x: i32, y: i32) {
         return;
     }
 
-    let (preset, llm, glossary) = translation_env(app);
+    let (preset, llm, _style, glossary, options) = translation_env(app);
     let word = trimmed.to_string();
-    let detail = tauri::async_runtime::block_on(async {
-        crate::translator::shared_pipeline()
-            .query_text_detail(&word, &preset, llm.as_ref(), &glossary)
-            .await
-    });
+    let app_owned = app.clone();
+    let seq = LOOKUP_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        // 触发一次 ECDICT 懒加载/查询（如已安装离线词典则带出真实音标与释义）
+        let ecdict_hit = crate::general_dict::lookup(&app_owned, &word);
+        let mut detail = crate::translator::shared_pipeline()
+            .query_text_detail_with_options(&word, &preset, llm.as_ref(), &glossary, &options)
+            .await;
+        if let Some(hit) = ecdict_hit {
+            if !hit.definitions.is_empty() {
+                let translated = hit.definitions.join("；");
+                if !detail.results.iter().any(|r| r.engine_name.contains("ECDICT")) {
+                    detail.results.insert(
+                        0,
+                        crate::models::MultiEngineTranslation {
+                            engine_name: "通用离线词典 (ECDICT)".to_string(),
+                            translated: translated.clone(),
+                            source_tier: "Offline ECDICT".to_string(),
+                        },
+                    );
+                }
+                if let Some(wd) = detail.word_detail.as_mut() {
+                    if !hit.phonetic.is_empty() {
+                        wd.phonetic_us = format!("/ {} /", hit.phonetic);
+                        wd.phonetic_uk = format!("/ {} /", hit.phonetic);
+                    }
+                    if wd.definition.trim().is_empty() {
+                        wd.definition = translated;
+                    }
+                    if wd.cg_domain_note.trim().is_empty() || wd.cg_domain_note == "通用术语/词汇" {
+                        wd.cg_domain_note = "通用离线词典 (ECDICT · 离线可用)".to_string();
+                    }
+                }
+            }
+        }
 
-    show_popup(
-        app,
-        LookupPayload {
-            kind: "hover".to_string(),
-            text: word,
-            translation: None,
-            source_tier: None,
-            word_detail: detail
-                .word_detail
-                .as_ref()
-                .and_then(|d| serde_json::to_value(d).ok()),
-            engines: serde_json::to_value(&detail.results).ok(),
-            ts_ms: crate::backup::now_ms(),
-        },
-        HEIGHT_HOVER,
-    );
+        if !MONITOR.current(generation) || LOOKUP_REQUEST_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        show_popup(
+            &app_owned,
+            LookupPayload {
+                kind: "hover".to_string(),
+                text: word,
+                translation: None,
+                source_tier: None,
+                word_detail: detail
+                    .word_detail
+                    .as_ref()
+                    .and_then(|d| serde_json::to_value(d).ok()),
+                engines: serde_json::to_value(&detail.results).ok(),
+                ts_ms: crate::backup::now_ms(),
+            },
+            HEIGHT_HOVER,
+        );
+    });
 }
 
-fn translation_env(app: &tauri::AppHandle) -> (String, Option<crate::models::LlmConfig>, Vec<(String, String)>) {
-    let mut out = ("blender".to_string(), None, Vec::new());
+fn translation_env(app: &tauri::AppHandle) -> (String, Option<crate::models::LlmConfig>, Option<String>, Vec<(String, String)>, crate::translator::PhraseTranslationOptions) {
+    let mut out = ("blender".to_string(), None, None, Vec::new(), Default::default());
     if let Some(state) = app.try_state::<crate::commands::AppState>() {
         if let Ok(cfg) = state.settings.lock() {
             out.0 = cfg.default_preset.clone();
-            out.1 = cfg.llm_config.clone();
-            out.2 = crate::translator::glossary_from_settings(&cfg.custom_dict_items);
+            out.1 = cfg
+                .llm_configs
+                .iter()
+                .find(|c| {
+                    let ep = c.endpoint.trim();
+                    let is_local = ep.contains("localhost") || ep.contains("127.0.0.1");
+                    !ep.is_empty()
+                        && (!c.api_key.trim().is_empty() || is_local)
+                        && c.enabled.unwrap_or(true)
+                })
+                .cloned()
+                .or_else(|| cfg.llm_config.clone());
+            out.2 = cfg.translation_style.clone();
         }
+        out.3 = crate::commands::get_active_glossary_pairs(&state);
+        out.4 = crate::commands::phrase_options_from_state(&state);
     }
     out
 }

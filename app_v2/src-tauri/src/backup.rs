@@ -376,6 +376,9 @@ pub fn create_backup(app_handle: &tauri::AppHandle, source: &str) -> Result<Back
 }
 
 fn create_backup_with_items(app_handle: &tauri::AppHandle, source: &str, items: Option<&[String]>) -> Result<BackupEntry, String> {
+    // Automatic, manual and pre-restore backups share the filename/retention policy.
+    static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _creation = CREATE_LOCK.lock().map_err(|e| format!("无法锁定备份目录：{e}"))?;
     let (bytes, manifest) = build_current_zip_with_items(app_handle, source, items)?;
     let dir = backup_dir(app_handle);
 
@@ -441,8 +444,11 @@ fn enforce_local_retention(app_handle: &tauri::AppHandle, max: u32) {
 }
 
 fn read_zip_file(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+    read_zip_entry(std::io::Cursor::new(bytes), name)
+}
+
+fn read_zip_entry(reader: impl Read + std::io::Seek, name: &str) -> Option<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(reader).ok()?;
     let mut file = archive.by_name(name).ok()?;
     if file.size() > 128 * 1024 * 1024 { return None; }
     let mut out = Vec::new();
@@ -511,9 +517,9 @@ pub fn list_backups_internal(app_handle: &tauri::AppHandle) -> Vec<BackupEntry> 
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let (source, created_ms, included_items) = fs::read(item.path())
+        let (source, created_ms, included_items) = fs::File::open(item.path())
             .ok()
-            .and_then(|bytes| read_zip_file(&bytes, "manifest.json"))
+            .and_then(|file| read_zip_entry(file, "manifest.json"))
             .and_then(|m| serde_json::from_slice::<BackupManifest>(&m).ok())
             .map(|m| (m.source, m.created_at_ms, m.included_items))
             .unwrap_or_else(|| ("manual".to_string(), modified_ms, all_backup_items()));
@@ -527,12 +533,12 @@ pub fn list_backups_internal(app_handle: &tauri::AppHandle) -> Vec<BackupEntry> 
         entries.push(BackupEntry {
             name: file_name,
             size_bytes: meta.len(),
-            created_at_ms: created_ms.max(modified_ms),
+            created_at_ms: created_ms,
             source,
             included_items: included,
         });
     }
-    entries.sort_by(|a, b| b.name.cmp(&a.name));
+    entries.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.name.cmp(&a.name)));
     entries
 }
 
@@ -623,11 +629,11 @@ pub fn restore_from_bytes(
 
     // 3. 合并 settings
     if let Some(zip_settings) = zip_settings_opt {
-        let mut current_settings = state
+        let mut settings_guard = state
             .settings
             .lock()
-            .map_err(|e| format!("锁定 settings 失败：{e}"))?
-            .clone();
+            .map_err(|e| format!("锁定 settings 失败：{e}"))?;
+        let mut current_settings = settings_guard.clone();
 
         // (a) 基础通用设置
         if included_items.iter().any(|i| i == ITEM_SETTINGS) {
@@ -791,11 +797,10 @@ pub fn restore_from_bytes(
         }
 
         commands::save_settings_file(app_handle, &current_settings)?;
-        *state
-            .settings
-            .lock()
-            .map_err(|e| format!("锁定 settings 失败：{e}"))? = current_settings.clone();
-        commands::apply_settings_side_effects(app_handle, window, &current_settings);
+        let previous = std::mem::replace(&mut *settings_guard, current_settings.clone());
+        drop(settings_guard);
+        commands::apply_settings_side_effects(app_handle, window, &current_settings, &previous);
+        let _ = app_handle.emit("settings-updated", "restore");
     }
 
     let summary = RestoreSummary {

@@ -81,11 +81,15 @@ fn logical_selection_to_physical(
         .map(|h| bmp_h as f64 / h)
         .unwrap_or(fallback_sf);
 
+    let x = (selection.x as f64 * sf_x).round().clamp(0.0, bmp_w as f64) as i32;
+    let y = (selection.y as f64 * sf_y).round().clamp(0.0, bmp_h as f64) as i32;
+    let max_w = bmp_w.saturating_sub(x.max(0) as u32);
+    let max_h = bmp_h.saturating_sub(y.max(0) as u32);
     PhysicalRect {
-        x: (selection.x as f64 * sf_x).round().clamp(0.0, bmp_w as f64) as i32,
-        y: (selection.y as f64 * sf_y).round().clamp(0.0, bmp_h as f64) as i32,
-        width: ((selection.width as f64 * sf_x).round() as u32).min(bmp_w),
-        height: ((selection.height as f64 * sf_y).round() as u32).min(bmp_h),
+        x,
+        y,
+        width: ((selection.width as f64 * sf_x).round() as u32).min(max_w),
+        height: ((selection.height as f64 * sf_y).round() as u32).min(max_h),
     }
 }
 
@@ -168,10 +172,16 @@ fn usable_ocr_block(block: &TextBlock) -> bool {
 pub fn retain_usable_ocr_with_context(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
     let mut accepted = Vec::new();
     let mut candidates = Vec::new();
+    let mut high_conf_standalone_single = Vec::new();
     for block in blocks {
-        let char_count = block.text.chars().filter(|c| !c.is_whitespace()).count();
+        let trimmed = block.text.trim();
+        let char_count = trimmed.chars().filter(|c| !c.is_whitespace()).count();
         if char_count == 1 {
-            if block.box_rect.height >= 6
+            let ch = trimmed.chars().find(|c| !c.is_whitespace()).unwrap_or('\0');
+            let is_meaningful_single = ch.is_ascii_alphabetic() || ('\u{3400}'..='\u{9fff}').contains(&ch);
+            if is_meaningful_single && block.box_rect.height >= 6 && block.box_rect.height <= 48 && block.confidence >= 0.85 {
+                high_conf_standalone_single.push(block);
+            } else if block.box_rect.height >= 6
                 && block.confidence >= 0.55
                 && block.text.chars().any(|c| {
                     c.is_alphanumeric() || ('\u{3400}'..='\u{9fff}').contains(&c)
@@ -181,6 +191,18 @@ pub fn retain_usable_ocr_with_context(blocks: Vec<TextBlock>) -> Vec<TextBlock> 
             }
         } else if usable_ocr_block(&block) {
             accepted.push(block);
+        }
+    }
+
+    // Keep high-confidence standalone CJK/letter single-char UI labels (e.g. "是"/"否"/"X"/"Y")
+    // ONLY when they do not substantially overlap a multi-character label (rejecting icon/decoration overlaps).
+    for single in high_conf_standalone_single {
+        let overlaps_multi = accepted.iter().any(|neighbor| {
+            neighbor.text.chars().filter(|c| !c.is_whitespace()).count() >= 2
+                && spatial_overlap_ratio(single.box_rect, neighbor.box_rect) >= 0.20
+        });
+        if !overlaps_multi {
+            accepted.push(single);
         }
     }
 
@@ -475,12 +497,8 @@ fn region_ocr_layout(
         // interpolation, encoded as PNG. The card uses it as background so the
         // original text disappears and the card edges continue the real screen.
         let (patch_png, patch_rect) =
-            match crate::inpaint::build_erased_patch_png(&bmp_data, bmp_w, bmp_h, erase_phys, &neighbors) {
-                Some((b64, pw, ph)) => {
-                    // The logical coords MUST come from the same clamped rect
-                    // that produced the PNG, or the patch would be misplaced.
-                    let (x0, y0, _x1, _y1) =
-                        crate::inpaint::erased_patch_rect(erase_phys, bmp_w, bmp_h, &neighbors, &bmp_data);
+            match crate::inpaint::build_erased_patch_png_with_rect(&bmp_data, bmp_w, bmp_h, erase_phys, &neighbors) {
+                Some((b64, x0, y0, pw, ph)) => {
                     let lx =
                         (selection.x as f64 + ((x0 - phys.x) as f64 / sf_x)).round();
                     let ly =
@@ -871,12 +889,7 @@ pub async fn cmd_region_ocr_translate(
     // Stage 2: translate phrases using preset dictionaries first (instant), then
     // batched LLM, then parallel online fallback. 自定义词库作为术语强制表参与。
     let pipeline = crate::translator::shared_pipeline();
-    let glossary = state
-        .settings
-        .lock()
-        .ok()
-        .map(|s| crate::translator::glossary_from_settings(&s.custom_dict_items))
-        .unwrap_or_default();
+    let glossary = crate::commands::get_active_glossary_pairs(&state);
     let options = crate::commands::phrase_options_from_state(&state);
 
     let phrases: Vec<String> = overlay_blocks.iter().map(|b| b.original.clone()).collect();
@@ -916,68 +929,18 @@ pub async fn cmd_image_ocr_translate(
     image_base64: String,
     preset: String,
     llm_config: Option<LlmConfig>,
+    target_lang: Option<String>,
 ) -> Result<crate::models::ImageTranslateResponse, String> {
     use base64::Engine as _;
 
-    // 1. Decode the pasted/dropped image and normalise to RGBA8.
-    // Tolerate a full data-URL ("data:image/png;base64,....") if one slips through.
-    let trimmed = image_base64.trim();
-    let payload = match trimmed.find("base64,") {
-        Some(idx) if trimmed.starts_with("data:") => &trimmed[idx + "base64,".len()..],
-        _ => trimmed,
-    };
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .map_err(|e| format!("Base64 解码失败: {}", e))?;
-    let img = image::load_from_memory(&raw).map_err(|e| format!("图片解码失败: {}", e))?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return Err("空图片".to_string());
-    }
-    // Guard against absurd payloads (panoramas, 100MP scans…): downscale so the
-    // longest edge fits 4096px — plenty for UI screenshots, keeps OCR fast.
-    // thumbnail()'s box filter is an order of magnitude faster than a full
-    // Lanczos resample at these ratios, and OCR doesn't need the sharpness.
-    let rgba = if w.max(h) > 4096 {
-        let scale = 4096.0 / w.max(h) as f64;
-        let nw = ((w as f64 * scale).round() as u32).max(1);
-        let nh = ((h as f64 * scale).round() as u32).max(1);
-        image::imageops::thumbnail(&rgba, nw, nh)
-    } else {
-        rgba
-    };
-    let (w, h) = rgba.dimensions();
-
-    // 2. Build a top-down 32bpp BGRA BMP — the format the OCR chain expects.
-    let pixel_bytes = (w * h * 4) as usize;
-    let file_size = (54 + pixel_bytes) as u32;
-    let mut bmp = vec![0u8; file_size as usize];
-    bmp[0] = b'B';
-    bmp[1] = b'M';
-    bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
-    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-    bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
-    bmp[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes());
-    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-    bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
-    bmp[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    for (dst, px) in bmp[54..].chunks_mut(4).zip(rgba.pixels()) {
-        dst[0] = px[2]; // B
-        dst[1] = px[1]; // G
-        dst[2] = px[0]; // R
-        dst[3] = 0xFF;
-    }
-
     // 读取用户全局设置：OCR 引擎偏好 (onnx/winrt/auto)、自定义词库术语表、内容过滤与层级优先级
-    let (glossary, ocr_filter, ocr_engine, style) = state
+    let glossary = crate::commands::get_active_glossary_pairs(&state);
+    let (ocr_filter, ocr_engine, style) = state
         .settings
         .lock()
         .ok()
         .map(|s| {
             (
-                crate::translator::glossary_from_settings(&s.custom_dict_items),
                 ocr_filter_from_settings(&s),
                 s.ocr_engine.clone(),
                 s.translation_style.clone(),
@@ -985,21 +948,78 @@ pub async fn cmd_image_ocr_translate(
         })
         .unwrap_or_default();
 
-    // 3. OCR + line clustering + word merge (严格遵循用户配置的 OCR 引擎与模型版本).
-    let ocr_result = crate::ocr::execute_native_ocr_with_engine(&bmp, ocr_engine.as_deref())?;
-    let confident_blocks = retain_usable_ocr_with_context(ocr_result.blocks);
-    let lines = LineClusterer::cluster_into_lines(confident_blocks, 8.0);
-    let merged_blocks: Vec<TextBlock> = lines
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .flat_map(|line| WordMerger::merge_line_segments(line, 20.0))
-        .filter(|b| !b.text.trim().is_empty())
-        .collect();
-    let mut merged_blocks = WordMerger::merge_prose_rows(merged_blocks);
-    let terminal_scene = should_merge_terminal_rows(&bmp, w, h, &merged_blocks);
-    if terminal_scene {
-        merged_blocks = WordMerger::merge_terminal_row_fragments(merged_blocks);
-    }
+    // 1-3. 图片解码、缩放、BMP 构造、OCR 与版面重构均是 CPU 密集同步操作，放入 blocking 线程池
+    let ocr_filter_for_blocking = ocr_filter.clone();
+    let (bmp, w, h, merged_blocks, terminal_scene) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(Vec<u8>, u32, u32, Vec<TextBlock>, bool), String> {
+            let trimmed = image_base64.trim();
+            let payload = match trimmed.find("base64,") {
+                Some(idx) if trimmed.starts_with("data:") => &trimmed[idx + "base64,".len()..],
+                _ => trimmed,
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|e| format!("Base64 解码失败: {}", e))?;
+            let img = image::load_from_memory(&raw).map_err(|e| format!("图片解码失败: {}", e))?;
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w == 0 || h == 0 {
+                return Err("空图片".to_string());
+            }
+            let rgba = if w.max(h) > 4096 {
+                let scale = 4096.0 / w.max(h) as f64;
+                let nw = ((w as f64 * scale).round() as u32).max(1);
+                let nh = ((h as f64 * scale).round() as u32).max(1);
+                image::imageops::thumbnail(&rgba, nw, nh)
+            } else {
+                rgba
+            };
+            let (w, h) = rgba.dimensions();
+
+            let pixel_bytes = (w * h * 4) as usize;
+            let file_size = (54 + pixel_bytes) as u32;
+            let mut bmp = vec![0u8; file_size as usize];
+            bmp[0] = b'B';
+            bmp[1] = b'M';
+            bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+            bmp[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+            bmp[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+            for (dst, px) in bmp[54..].chunks_mut(4).zip(rgba.pixels()) {
+                dst[0] = px[2]; // B
+                dst[1] = px[1]; // G
+                dst[2] = px[0]; // R
+                dst[3] = 0xFF;
+            }
+
+            let ocr_result =
+                crate::ocr::execute_native_ocr_with_engine(&bmp, ocr_engine.as_deref())?;
+            let confident_blocks = retain_usable_ocr_with_context(ocr_result.blocks);
+            let lines = LineClusterer::cluster_into_lines(confident_blocks, 8.0);
+            let merged_blocks: Vec<TextBlock> = lines
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .flat_map(|line| WordMerger::merge_line_segments(line, 20.0))
+                .filter(|b| !b.text.trim().is_empty())
+                .collect();
+            let mut merged_blocks = WordMerger::merge_prose_rows(merged_blocks);
+            let terminal_scene = should_merge_terminal_rows(&bmp, w, h, &merged_blocks);
+            if terminal_scene {
+                merged_blocks = WordMerger::merge_terminal_row_fragments(merged_blocks);
+            }
+            if let Some(rules) = &ocr_filter_for_blocking {
+                let compiled = compile_ocr_filter_rules(rules);
+                merged_blocks.retain(|b| !ocr_text_filtered_compiled(&compiled, &b.text));
+            }
+            Ok((bmp, w, h, merged_blocks, terminal_scene))
+        },
+    )
+    .await
+    .map_err(|e| format!("Image OCR task join failed: {}", e))??;
 
     if merged_blocks.is_empty() {
         return Ok(crate::models::ImageTranslateResponse {
@@ -1011,18 +1031,6 @@ pub async fn cmd_image_ocr_translate(
 
     // 4. Translate through the shared multi-tier pipeline. 自定义词库作为术语强制表参与。
     let pipeline = crate::translator::shared_pipeline();
-    // 内容过滤:时间戳/纯数字/水印块剔除(与截图翻译同一规则集)
-    if let Some(rules) = &ocr_filter {
-        let compiled = compile_ocr_filter_rules(rules);
-        merged_blocks.retain(|b| !ocr_text_filtered_compiled(&compiled, &b.text));
-        if merged_blocks.is_empty() {
-            return Ok(crate::models::ImageTranslateResponse {
-                image_width: w,
-                image_height: h,
-                blocks: vec![],
-            });
-        }
-    }
     let options = crate::commands::phrase_options_from_state(&state);
     let phrases: Vec<String> = merged_blocks.iter().map(|b| b.text.clone()).collect();
     let translations = pipeline
@@ -1032,71 +1040,68 @@ pub async fn cmd_image_ocr_translate(
             llm_config.as_ref(),
             style.as_deref(),
             &glossary,
-            None,
+            target_lang.as_deref(),
             &options,
         )
         .await;
 
-    // 5. Sample per-block background colours & build Inpainting erased patch PNGs.
-    let mut blocks = Vec::with_capacity(merged_blocks.len());
-    for (i, (block, tr)) in merged_blocks.iter().zip(translations.iter()).enumerate() {
-        let abs_phys = BoundingBox {
-            x: block.box_rect.x,
-            y: block.box_rect.y,
-            width: block.box_rect.width.max(4),
-            height: block.box_rect.height.max(4),
-        };
-        let neighbors: Vec<BoundingBox> = merged_blocks
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, b)| b.box_rect)
-            .collect();
-        let erase_phys = if terminal_scene {
-            crate::inpaint::extend_terminal_tail_bbox(&bmp, w, h, abs_phys, &neighbors)
-        } else { abs_phys };
-
-        let (patch_png, patch_rect) =
-            match crate::inpaint::build_erased_patch_png(&bmp, w, h, erase_phys, &neighbors) {
-                Some((b64, pw, ph)) => {
-                    let (x0, y0, _x1, _y1) =
-                        crate::inpaint::erased_patch_rect(erase_phys, w, h, &neighbors, &bmp);
-                    (
-                        Some(b64),
-                        (x0 as f64, y0 as f64, pw as f64, ph as f64),
-                    )
-                }
-                None => (None, (0.0, 0.0, 0.0, 0.0)),
+    // 5. Sample per-block background colours & build Inpainting erased patch PNGs (in blocking pool).
+    let blocks = tauri::async_runtime::spawn_blocking(move || {
+        let mut blocks = Vec::with_capacity(merged_blocks.len());
+        for (i, (block, tr)) in merged_blocks.iter().zip(translations.iter()).enumerate() {
+            let abs_phys = BoundingBox {
+                x: block.box_rect.x,
+                y: block.box_rect.y,
+                width: block.box_rect.width.max(4),
+                height: block.box_rect.height.max(4),
+            };
+            let neighbors: Vec<BoundingBox> = merged_blocks
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, b)| b.box_rect)
+                .collect();
+            let erase_phys = if terminal_scene {
+                crate::inpaint::extend_terminal_tail_bbox(&bmp, w, h, abs_phys, &neighbors)
+            } else {
+                abs_phys
             };
 
-        let bg_rgb = ColorSampler::sample_from_full_bmp(
-            &bmp,
-            w,
-            h,
-            abs_phys,
-            4,
-        );
-        let ink_rgb = crate::inpaint::sample_text_color(&bmp, w, h, abs_phys);
-        let fg_css = format!("rgb({},{},{})", ink_rgb[0], ink_rgb[1], ink_rgb[2]);
+            let (patch_png, patch_rect) =
+                match crate::inpaint::build_erased_patch_png_with_rect(&bmp, w, h, erase_phys, &neighbors) {
+                    Some((b64, x0, y0, pw, ph)) => (
+                        Some(b64),
+                        (x0 as f64, y0 as f64, pw as f64, ph as f64),
+                    ),
+                    None => (None, (0.0, 0.0, 0.0, 0.0)),
+                };
 
-        blocks.push(crate::models::ImageTranslateBlock {
-            original: block.text.clone(),
-            translated: tr.translated.clone(),
-            source_tier: tr.source_tier.clone(),
-            confidence: block.confidence,
-            x: block.box_rect.x,
-            y: block.box_rect.y,
-            width: block.box_rect.width.max(4),
-            height: block.box_rect.height.max(4),
-            bg_css: format!("rgb({},{},{})", bg_rgb[0], bg_rgb[1], bg_rgb[2]),
-            fg_css,
-            patch_png,
-            patch_x: patch_rect.0,
-            patch_y: patch_rect.1,
-            patch_w: patch_rect.2,
-            patch_h: patch_rect.3,
-        });
-    }
+            let bg_rgb = ColorSampler::sample_from_full_bmp(&bmp, w, h, abs_phys, 4);
+            let ink_rgb = crate::inpaint::sample_text_color(&bmp, w, h, abs_phys);
+            let fg_css = format!("rgb({},{},{})", ink_rgb[0], ink_rgb[1], ink_rgb[2]);
+
+            blocks.push(crate::models::ImageTranslateBlock {
+                original: block.text.clone(),
+                translated: tr.translated.clone(),
+                source_tier: tr.source_tier.clone(),
+                confidence: block.confidence,
+                x: block.box_rect.x,
+                y: block.box_rect.y,
+                width: block.box_rect.width.max(4),
+                height: block.box_rect.height.max(4),
+                bg_css: format!("rgb({},{},{})", bg_rgb[0], bg_rgb[1], bg_rgb[2]),
+                fg_css,
+                patch_png,
+                patch_x: patch_rect.0,
+                patch_y: patch_rect.1,
+                patch_w: patch_rect.2,
+                patch_h: patch_rect.3,
+            });
+        }
+        blocks
+    })
+    .await
+    .map_err(|e| format!("Image inpaint task join failed: {}", e))?;
 
     Ok(crate::models::ImageTranslateResponse {
         image_width: w,
@@ -1164,12 +1169,13 @@ pub async fn cmd_begin_capture(
         if let Ok(mut saved_origin) = CAPTURE_VIRTUAL_ORIGIN.lock() { *saved_origin = origin; }
     }
 
-    // 1. Hide the window so the underlying desktop is 100% clean and un-obscured
+    // 1. Check live visibility BEFORE hiding so re-captures from an active
+    // overlay still wait long enough for DWM to finish hiding the overlay.
+    let currently_visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
     let _ = window.hide();
 
-    // 2. 若主窗口在截屏前本就处于隐藏或最小化状态，无需盲等 120ms 窗口淡出，时延直接压至 <15ms
-    let was_vis = WAS_MAIN_WINDOW_VISIBLE.load(Ordering::SeqCst);
-    if was_vis {
+    // 2. 若窗口在截屏前本就处于隐藏或最小化状态，无需盲等 120ms 窗口淡出，时延直接压至 <15ms
+    if currently_visible {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1423,7 +1429,10 @@ pub async fn cmd_watch_tick(
         .ok().map(|s| (s.ocr_engine.clone(), ocr_filter_from_settings(&s)))
         .unwrap_or((None, None));
         let app_preset = app_preset.filter(|preset| {
-            matches!(preset.as_str(), "blender" | "maya" | "unity")
+            matches!(
+                preset.as_str(),
+                "blender" | "maya" | "unity" | "substance" | "unreal" | "houdini"
+            )
         });
         // 安静刷新(GDI BitBlt) + 区域像素比较 + 必要时的 OCR 都是同步工作 → blocking 线程池。
         // 画面像素、选区与 OCR 配置全相同则返回缓存布局，跳过模型推理。
@@ -1905,10 +1914,24 @@ pub fn cmd_sample_colors_core_logic(
     image_crop: &[u8],
     boxes: Vec<BoundingBox>,
 ) -> Result<Vec<ColorSample>, String> {
+    let bmp_dims = if image_crop.len() >= 54 && &image_crop[0..2] == b"BM" {
+        let w = i32::from_le_bytes([image_crop[18], image_crop[19], image_crop[20], image_crop[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([image_crop[22], image_crop[23], image_crop[24], image_crop[25]]).unsigned_abs();
+        if w > 0 && h > 0 && image_crop.len() >= 54 + (w as usize * h as usize * 4) {
+            Some((w, h))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(boxes
         .into_iter()
         .map(|b| {
-            let bg_rgb = if !image_crop.is_empty() {
+            let bg_rgb = if let Some((full_w, full_h)) = bmp_dims {
+                ColorSampler::sample_from_full_bmp(image_crop, full_w, full_h, b, 4)
+            } else if !image_crop.is_empty() {
                 ColorSampler::sample_outer_ring_median(
                     image_crop,
                     b.width.max(1),
@@ -1935,30 +1958,7 @@ pub async fn cmd_sample_colors(
     image_crop: Vec<u8>,
     boxes: Vec<BoundingBox>,
 ) -> Result<Vec<ColorSample>, String> {
-    let samples = boxes
-        .into_iter()
-        .map(|b| {
-            let bg_rgb = if !image_crop.is_empty() {
-                ColorSampler::sample_outer_ring_median(
-                    &image_crop,
-                    b.width.max(1),
-                    b.height.max(1),
-                    4,
-                )
-            } else {
-                [42, 42, 42]
-            };
-            let brightness =
-                ColorSampler::calc_perceived_brightness(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
-            let text_color = ColorSampler::decide_text_color(brightness);
-            ColorSample {
-                box_rect: b,
-                background_rgb: bg_rgb,
-                text_color,
-            }
-        })
-        .collect();
-    Ok(samples)
+    cmd_sample_colors_core_logic(&image_crop, boxes)
 }
 
 #[cfg(test)]
@@ -2271,6 +2271,65 @@ mod watch_cache_tests {
         if let Ok(mut cache) = WATCH_OCR_CACHE.lock() {
             *cache = None;
         }
+    }
+
+    #[test]
+    fn retain_usable_ocr_keeps_high_conf_single_ui_labels_and_rejects_overlap_or_zero() {
+        use crate::models::{BoundingBox, TextBlock};
+        let blocks = vec![
+            TextBlock {
+                text: "终端".into(),
+                confidence: 0.95,
+                box_rect: BoundingBox { x: 20, y: 20, width: 48, height: 18 },
+            },
+            // 高置信度非重叠单字（如 "关" / "X"）应当保留
+            TextBlock {
+                text: "关".into(),
+                confidence: 0.91,
+                box_rect: BoundingBox { x: 200, y: 20, width: 18, height: 18 },
+            },
+            TextBlock {
+                text: "X".into(),
+                confidence: 0.89,
+                box_rect: BoundingBox { x: 240, y: 20, width: 14, height: 18 },
+            },
+            // 与多字文本重叠的单字噪声应过滤
+            TextBlock {
+                text: "终".into(),
+                confidence: 0.95,
+                box_rect: BoundingBox { x: 22, y: 20, width: 18, height: 18 },
+            },
+            // 孤立单数字（常见图标误检）应过滤
+            TextBlock {
+                text: "0".into(),
+                confidence: 0.96,
+                box_rect: BoundingBox { x: 300, y: 20, width: 14, height: 18 },
+            },
+        ];
+        let kept = super::retain_usable_ocr_with_context(blocks);
+        let texts: Vec<&str> = kept.iter().map(|b| b.text.as_str()).collect();
+        assert!(texts.contains(&"终端"));
+        assert!(texts.contains(&"关"));
+        assert!(texts.contains(&"X"));
+        assert!(!texts.contains(&"终"));
+        assert!(!texts.contains(&"0"));
+    }
+
+    #[test]
+    fn logical_selection_to_physical_clamps_bounds_within_bitmap() {
+        use crate::models::PhysicalRect;
+        let clamped = super::logical_selection_to_physical(
+            PhysicalRect { x: 990, y: 980, width: 40, height: 40 },
+            1920,
+            1080,
+            2.0,
+            Some(2.0),
+            Some(1000.0),
+            Some(1000.0),
+        );
+        assert!(clamped.x >= 0 && clamped.y >= 0);
+        assert!(clamped.x as u32 + clamped.width <= 1920);
+        assert!(clamped.y as u32 + clamped.height <= 1080);
     }
 }
 

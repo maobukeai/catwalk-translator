@@ -90,9 +90,6 @@ export const HistoryPanel: React.FC = () => {
 
   useEffect(() => {
     setSelectedIds(new Set());
-  }, [activeSubTab]);
-
-  useEffect(() => {
     setVisibleCount(30);
   }, [searchQuery, activeSubTab]);
 
@@ -199,9 +196,9 @@ export const HistoryPanel: React.FC = () => {
 
   const handleToggleFav = async (id: string) => {
     try {
-      await cmdToggleFavorite(id);
+      const isFavorite = await cmdToggleFavorite(id);
       setHistory((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, isFavorite: !item.isFavorite } : item))
+        prev.map((item) => (item.id === id ? { ...item, isFavorite } : item))
       );
     } catch (err) {
       console.error("Failed to toggle favorite:", err);
@@ -283,12 +280,12 @@ export const HistoryPanel: React.FC = () => {
     clipCopyTimerRef.current = setTimeout(() => setCopiedClipIdx(null), 1600);
   };
 
+  const query = searchQuery.trim().toLowerCase();
   const filteredItems = history.filter((item) => {
     // 生词本视图：100% 严格仅展示用户主动点亮 ⭐ 收藏的生词
     if (activeSubTab === "vocabulary" && !item.isFavorite) return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      return item.original.toLowerCase().includes(q) || item.translated.toLowerCase().includes(q);
+    if (query) {
+      return item.original.toLowerCase().includes(query) || item.translated.toLowerCase().includes(query);
     }
     return true;
   });
@@ -376,10 +373,10 @@ export const HistoryPanel: React.FC = () => {
 
   /* ── 复习模式逻辑 ─────────────────────────────────────────────────────── */
 
-  const favoriteCount = history.filter((i) => i.isFavorite).length;
   // Review pool = starred words ONLY (falling back to raw history would quiz
   // users on transient lookups they never chose to memorise)
   const reviewPool = history.filter((i) => i.isFavorite);
+  const favoriteCount = reviewPool.length;
   const dueCount = reviewPool.filter((i) => isReviewDue(reviewProgress, i.id)).length;
 
   const startReview = () => {
@@ -432,9 +429,12 @@ export const HistoryPanel: React.FC = () => {
 
   // ── 复习键盘流：空格翻面 · 1/2/3 评分 · Esc 退出 ─────────────────────────
   useEffect(() => {
-    if (reviewQueue.length === 0 || reviewFinished) return;
+    if (reviewQueue.length === 0 || reviewFinished || confirmModal || showAnkiModal ||
+        (activeSubTab !== "vocabulary" && activeSubTab !== "history")) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      const target = e.target as HTMLElement | null;
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || target?.isContentEditable ||
+          target?.closest?.("input, textarea, select")) return;
       if (e.code === "Space") {
         e.preventDefault();
         setReviewRevealed((v) => !v);

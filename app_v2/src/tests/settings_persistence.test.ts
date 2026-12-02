@@ -78,6 +78,29 @@ describe('settings persistence ordering', () => {
     expect(settings.appearance).toEqual({ ...DEFAULT_APPEARANCE, theme: 'light' });
   });
 
+  it('keeps a restricted backup scope after reloading and saving unrelated settings', async () => {
+    const includedItems = ['settings', 'custom_dict'];
+    vi.spyOn(ipc, 'cmdGetSettings').mockResolvedValue({ ...DEFAULT_SETTINGS, backupSettings: { includedItems } });
+    const write = vi.spyOn(ipc, 'cmdSaveSettings').mockResolvedValue(undefined);
+    await useSettingsStore.getState().fetchSettings();
+    useSettingsStore.getState().setTtsRate(1.3);
+    await useSettingsStore.getState().saveSettings();
+    expect(write.mock.calls[0][0].backupSettings?.includedItems).toEqual(includedItems);
+  });
+
+  it('persists the reverted snapshot when an older change is already writing', async () => {
+    const first = deferred();
+    const write = vi.spyOn(ipc, 'cmdSaveSettings').mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+    const store = useSettingsStore.getState();
+    store.setAlwaysOnTop(true);
+    store.resetSettings();
+    const saved = store.saveSettings();
+    first.resolve();
+    await saved;
+    expect(write.mock.calls[write.mock.calls.length - 1][0]).toEqual(DEFAULT_SETTINGS);
+    expect(useSettingsStore.getState().isDirty).toBe(false);
+  });
+
   it('does not replace edits made while a settings refresh is pending', async () => {
     let resolve!: (settings: AppSettings) => void;
     vi.spyOn(ipc, 'cmdGetSettings').mockReturnValue(new Promise((done) => { resolve = done; }));

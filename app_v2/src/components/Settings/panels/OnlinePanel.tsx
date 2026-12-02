@@ -222,9 +222,9 @@ export const OnlinePanel: React.FC = () => {
         isLlm
           ? e.engineName.includes('大模型') || e.engineName.includes('文心')
           : (e.engineName.includes('百度') || e.engineName.toLowerCase().includes('baidu')) && !e.engineName.includes('大模型'),
-      ) || res.engines[0];
+      );
 
-      if (baiduEng && !baiduEng.translated.startsWith('[') && !baiduEng.translated.includes('错误') && !baiduEng.translated.includes('未配置')) {
+      if (baiduEng?.translated.trim() && !baiduEng.translated.startsWith('[') && !baiduEng.translated.includes('错误') && !baiduEng.translated.includes('未配置')) {
         const title = isLlm ? '🧠 文心大模型版' : '🐯 通用翻译版';
         setBaiduTestResult({
           success: true,

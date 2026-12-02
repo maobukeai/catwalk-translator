@@ -30,6 +30,8 @@ import {
   fetchAiWordContext,
 } from "../../services/tauri";
 import { speakText } from "../../services/tts";
+import { detectSpeechLang } from "../../services/langDetect";
+import { hasUsableTranslation } from "../../services/pipelineDiagnostics";
 import type {
   TextQueryResponse,
   AppSettings,
@@ -97,6 +99,7 @@ function highlightQueryTerm(text: string, term: string, transTerm?: string) {
 export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettings }) => {
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
   const [result, setResult] = useState<TextQueryResponse | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [isFavorite, setIsFavorite] = useState(false);
@@ -109,6 +112,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
   const [isAiDrawerOpen, setIsAiDrawerOpen] = useState(true);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
+  const contextSeqRef = useRef(0);
 
   const { isLight } = useAppTheme();
 
@@ -145,6 +149,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
 
   useEffect(() => {
     loadRecent();
+    return () => {
+      ++querySeqRef.current;
+      ++contextSeqRef.current;
+    };
   }, []);
 
   // 按 / 键快速聚焦搜索框（非输入状态下）
@@ -172,6 +180,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     mainTrans: string,
     bypassCache: boolean = false
   ) => {
+    const seq = ++contextSeqRef.current;
     if (!word.trim()) return;
     if (!activeLlm) {
       setAiContext(null);
@@ -188,11 +197,11 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
         settings.defaultPreset,
         bypassCache
       );
-      setAiContext(ctx);
+      if (seq === contextSeqRef.current) setAiContext(ctx);
     } catch (err) {
       console.warn("Failed to load AI word context:", err);
     } finally {
-      setAiContextLoading(false);
+      if (seq === contextSeqRef.current) setAiContextLoading(false);
     }
   };
 
@@ -210,9 +219,15 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     if (textToSearch !== undefined) setQuery(trimmed);
 
     const seq = ++querySeqRef.current;
+    ++contextSeqRef.current;
     let mainResolved = false;
+    let hasFlashResult = false;
     setLoading(true);
+    setResult(null);
+    setQueryError(null);
+    setIsFavorite(false);
     setAiContext(null);
+    setAiContextLoading(false);
 
     // Stage-0 闪电先锋快通道：毫秒级竞速直出首屏释义，不等待全量引擎
     const hasChinese = /[\u4e00-\u9fa5]/.test(trimmed);
@@ -227,14 +242,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       .then(([flash]) => {
         if (mainResolved || seq !== querySeqRef.current) return;
         const trans = flash?.translated?.trim();
-        if (
-          !trans ||
-          trans.includes("点击重试") ||
-          trans.includes("网络连接超时") ||
-          trans.includes("未配置")
-        ) {
-          return;
-        }
+        if (!trans || !hasUsableTranslation(flash)) return;
+        hasFlashResult = true;
+        setQueryError(null);
         const isShort = hasChinese ? trimmed.length <= 15 : trimmed.split(/\s+/).length <= 5;
         setResult({
           original: trimmed,
@@ -269,12 +279,16 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
         style: settings.translationStyle,
       });
       if (seq !== querySeqRef.current) return;
-      mainResolved = true;
-
-      setResult(res);
+      const bestResult = res.results.find(hasUsableTranslation);
+      if (bestResult) {
+        mainResolved = true;
+        setResult(res);
+      } else if (!hasFlashResult) {
+        setQueryError("没有找到可用释义，请检查翻译通道或换一个词条。");
+      }
       setLoading(false);
 
-      if (res.wordDetail) {
+      if (res.wordDetail && bestResult) {
         loadAiContext(res.original, res.wordDetail.definition, false);
       }
 
@@ -285,13 +299,12 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
           const existed = current.find((i) => i.original === res.original);
           setIsFavorite(Boolean(existed?.isFavorite));
 
-          if (res.results.length > 0 && !existed) {
-            const topResult = res.results[0];
+          if (bestResult && !existed) {
             const newHist: HistoryItem = {
-              id: `hist_${Date.now()}`,
+              id: `hist_${crypto.randomUUID()}`,
               original: res.original,
-              translated: topResult.translated,
-              sourceTier: topResult.sourceTier,
+              translated: bestResult.translated,
+              sourceTier: bestResult.sourceTier,
               timestamp: new Date().toLocaleTimeString(),
               isFavorite: false,
             };
@@ -320,15 +333,11 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                 (e.sourceTier === "LLM API" ||
                   e.engineName.includes("深度翻译") ||
                   e.engineName.includes("AI")) &&
-                e.sourceTier !== "LLM (Config Required)" &&
-                e.sourceTier !== "LLM (Auth Error)" &&
-                e.sourceTier !== "LLM (Quota Error)" &&
-                e.sourceTier !== "Online (Retry)" &&
-                e.translated?.trim() &&
-                !e.translated.includes("未配置") &&
-                !e.translated.includes("点击重试")
+                hasUsableTranslation(e)
             );
             if (!aiEngine) return;
+            mainResolved = true;
+            setQueryError(null);
             const formattedAi = {
               ...aiEngine,
               engineName: aiEngine.engineName.includes("✨")
@@ -336,15 +345,16 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                 : `✨ ${aiEngine.engineName}`,
             };
             setResult((prev) => {
-              if (!prev || prev.original !== res.original) return prev;
-              const filtered = prev.results.filter(
+              const base = prev ?? res;
+              if (base.original !== res.original) return prev;
+              const filtered = base.results.filter(
                 (e) =>
                   e.sourceTier !== "LLM API" &&
                   !e.engineName.includes("深度翻译") &&
                   !e.engineName.includes("AI 深度")
               );
               return {
-                ...prev,
+                ...base,
                 results: [formattedAi, ...filtered],
               };
             });
@@ -353,15 +363,26 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       }
     } catch (err) {
       if (seq !== querySeqRef.current) return;
-      mainResolved = true;
       console.error("Query failed:", err);
+      if (!hasFlashResult) setQueryError(`查询失败：${err instanceof Error ? err.message : String(err)}`);
       setLoading(false);
     }
   };
 
+  const clearSearch = () => {
+    ++querySeqRef.current;
+    ++contextSeqRef.current;
+    setQuery("");
+    setResult(null);
+    setLoading(false);
+    setAiContext(null);
+    setAiContextLoading(false);
+    setQueryError(null);
+  };
+
   const handleSpeech = (text: string) => {
     setIsSpeaking(true);
-    speakText(text, { lang: "en-US", onEnd: () => setIsSpeaking(false) });
+    speakText(text, { lang: detectSpeechLang(text), onEnd: () => setIsSpeaking(false) });
   };
 
   const handleCopy = (text: string, index: number) => {
@@ -373,7 +394,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
   };
 
   const handleToggleFavorite = async () => {
-    if (!result || result.results.length === 0) return;
+    const topResult = result?.results.find(hasUsableTranslation);
+    if (!result || !topResult) return;
+    const seq = querySeqRef.current;
     try {
       const current = await cmdGetHistory();
       const existed = current.find((i) => i.original === result.original);
@@ -381,11 +404,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       if (existed) {
         fav = await cmdToggleFavorite(existed.id);
       } else {
-        const topResult = result.results[0];
         const newHist: HistoryItem = {
-          id: `hist_${Date.now()}`,
+          id: `hist_${crypto.randomUUID()}`,
           original: result.original,
-          translated: result.wordDetail?.definition || topResult.translated,
+          translated: topResult.translated,
           sourceTier: topResult.sourceTier,
           timestamp: new Date().toLocaleTimeString(),
           isFavorite: true,
@@ -393,6 +415,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
         await cmdAddHistory(newHist);
         fav = true;
       }
+      if (seq !== querySeqRef.current) return;
       setIsFavorite(fav);
       if (fav) setStarAnimKey((k) => k + 1);
       loadRecent();
@@ -463,18 +486,13 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
             }`}
             placeholder="输入词条、CG 材质术语或短语 (如 Principled BSDF, Lumen)..."
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+            onChange={(e) => e.target.value ? setQuery(e.target.value) : clearSearch()}
+            onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSearch()}
           />
           {query && (
             <button
               type="button"
-              onClick={() => {
-                ++querySeqRef.current;
-                setLoading(false);
-                setQuery("");
-                setResult(null);
-              }}
+              onClick={clearSearch}
               className={`p-1.5 rounded-lg transition mr-1 cursor-pointer ${
                 isLight ? "hover:bg-black/5 text-slate-400 hover:text-slate-700" : "hover:bg-white/10 text-zinc-400 hover:text-white"
               }`}
@@ -520,6 +538,8 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
           </button>
         )}
       </div>
+
+      {queryError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{queryError}</p>}
 
       {/* 加载态：流光液态骨架屏 */}
       {loading && (
@@ -709,6 +729,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                       key={starAnimKey}
                       type="button"
                       onClick={handleToggleFavorite}
+                      disabled={!result.results.some(hasUsableTranslation)}
                       className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
                         isFavorite
                           ? "bg-amber-500/20 border-amber-400/50 text-amber-500 shadow-sm"
@@ -878,7 +899,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
               )}
 
               {/* AI Context Card */}
-              {!aiContextLoading && aiContext && aiContext.examples.length > 0 && (
+              {!aiContextLoading && aiContext && (
                 <div className="space-y-3">
                   <div className="space-y-2">
                     {aiContext.examples.map((ex, idx) => {

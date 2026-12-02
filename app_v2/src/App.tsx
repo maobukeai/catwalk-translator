@@ -1,12 +1,7 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react";
 import { TitleBar } from "./components/TitleBar";
 import { Dock, type AppTab } from "./components/Dock";
-import { SettingsDashboard } from "./components/Settings/SettingsDashboard";
 import { DualPaneTranslator } from "./components/MainWindow/DualPaneTranslator";
-import { AboutPanel } from "./components/MainWindow/AboutPanel";
-import { SearchPanel } from "./components/MainWindow/SearchPanel";
-import { AiChatPanel } from "./components/MainWindow/AiChatPanel";
-import { HistoryPanel } from "./components/Vocabulary/HistoryPanel";
 import { CaptureOverlay } from "./components/Overlay/CaptureOverlay";
 import { CheatSheetModal } from "./components/Overlay/CheatSheetModal";
 import { SpotlightModal } from "./components/SpotlightModal";
@@ -15,12 +10,18 @@ import { OcrModelGuideModal } from "./components/OcrModelGuideModal";
 import { ClipboardToast, type ClipboardPayload } from "./components/ClipboardToast";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { UpdateModal } from "./components/UpdateModal";
-import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdGetAutoStart, cmdSetAutoStart, cmdOpenQuickWindow, cmdCheckAppUpdate } from "./services/tauri";
+import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdHideMainWindow, cmdOpenQuickWindow, cmdCheckAppUpdate } from "./services/tauri";
 import type { UpdateInfo } from "./services/types";
 import { matchesHotkey } from "./services/hotkeys";
 import { useSettingsStore } from "./stores/useSettingsStore";
 import { useAppTheme } from "./hooks/useAppTheme";
 import { Camera } from "lucide-react";
+
+const SettingsDashboard = lazy(() => import("./components/Settings/SettingsDashboard").then(m => ({ default: m.SettingsDashboard })));
+const AboutPanel = lazy(() => import("./components/MainWindow/AboutPanel").then(m => ({ default: m.AboutPanel })));
+const SearchPanel = lazy(() => import("./components/MainWindow/SearchPanel").then(m => ({ default: m.SearchPanel })));
+const AiChatPanel = lazy(() => import("./components/MainWindow/AiChatPanel").then(m => ({ default: m.AiChatPanel })));
+const HistoryPanel = lazy(() => import("./components/Vocabulary/HistoryPanel").then(m => ({ default: m.HistoryPanel })));
 
 const TAB_ORDER: Record<AppTab, number> = {
   translate: 0,
@@ -35,11 +36,13 @@ function App() {
   const [activeTab, setActiveTab] = useState<AppTab>("translate");
   const [navDirection, setNavDirection] = useState<"none" | "right" | "left">("none");
   const activeTabRef = useRef<AppTab>("translate");
+  const mainRef = useRef<HTMLElement>(null);
   activeTabRef.current = activeTab;
 
   const handleTabChange = useCallback((nextTab: AppTab) => {
     const prevTab = activeTabRef.current;
     if (prevTab === nextTab) return;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
     setNavDirection(TAB_ORDER[nextTab] >= TAB_ORDER[prevTab] ? "right" : "left");
     setActiveTab(nextTab);
   }, []);
@@ -173,7 +176,12 @@ function App() {
       const text = await navigator.clipboard.readText();
       if (text && text.trim()) {
         const curSettings = useSettingsStore.getState().settings;
-        const res = await cmdQueryText(text.trim(), curSettings.defaultPreset, curSettings.llmConfig);
+        const res = await cmdQueryText(text.trim(), curSettings.defaultPreset, curSettings.llmConfig, {
+          onlineEngines: curSettings.onlineEngines,
+          presetDicts: curSettings.presetDicts,
+          translationTiers: curSettings.translationTiers,
+          style: curSettings.translationStyle,
+        });
         if (seq !== clipboardReqSeqRef.current) return;
         if (res.results && res.results.length > 0) {
           const top = res.results[0];
@@ -230,11 +238,9 @@ function App() {
     const curCloseAction = useSettingsStore.getState().settings.closeAction;
     if (curCloseAction === 'exit') {
       if (isTauri()) {
-        try {
-          cmdExitApp();
-        } catch {
-          import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().close().catch(() => {}));
-        }
+        void cmdExitApp().catch(() =>
+          import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().close())
+        ).catch(console.warn);
       }
     } else if (curCloseAction === 'minimize') {
       if (isTauri()) {
@@ -271,6 +277,7 @@ function App() {
       // While the capture overlay is open it handles every key itself
       // (F4 / Esc / capture hotkey are pin-aware there) — do not double-handle.
       if (isOverlayOpenRef.current) return;
+      if (e.repeat || e.isComposing || e.defaultPrevented) return;
 
       // ? / F1 唤出快捷键速查表（输入控件聚焦时让位给文本输入）
       const target = e.target as HTMLElement | null;
@@ -282,16 +289,16 @@ function App() {
       }
 
       // Capture Overlay hotkey (F4 or configured hotkey)
-      if (captureHotkeyEnabled && (matchesHotkey(e, captureHotkey) || e.key === 'F4')) {
+      if (captureHotkeyEnabled && (matchesHotkey(e, captureHotkey) || matchesHotkey(e, 'F4'))) {
         e.preventDefault();
-        setIsOverlayOpen((prev) => !prev);
+        triggerCapture();
         return;
       }
 
       // Spotlight hotkey
       if (spotlightHotkeyEnabled && matchesHotkey(e, spotlightHotkey)) {
         e.preventDefault();
-        setIsSpotlightOpen((prev) => !prev);
+        triggerSpotlight();
         return;
       }
 
@@ -321,7 +328,7 @@ function App() {
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [captureHotkeyEnabled, captureHotkey, spotlightHotkeyEnabled, spotlightHotkey, clipboardHotkeyEnabled, clipboardHotkey, quickWindowHotkeyEnabled, quickWindowHotkey, isCheatSheetOpen, triggerClipboard]);
+  }, [captureHotkeyEnabled, captureHotkey, spotlightHotkeyEnabled, spotlightHotkey, clipboardHotkeyEnabled, clipboardHotkey, quickWindowHotkeyEnabled, quickWindowHotkey, isCheatSheetOpen, triggerClipboard, triggerCapture, triggerSpotlight]);
 
   // OS-level Tauri global shortcut and DOM CustomEvent listeners (dual insurance for wakeup from tray/sleep)
   useEffect(() => {
@@ -356,7 +363,6 @@ function App() {
         listen('trigger-spotlight', () => triggerSpotlight()).then(trackUnlisten);
         listen('trigger-clipboard', () => triggerClipboard()).then(trackUnlisten);
         listen('trigger-hover', () => triggerHover()).then(trackUnlisten);
-        listen('trigger-quick-window', () => void cmdOpenQuickWindow()).then(trackUnlisten);
 
         // Passive clipboard watch: Rust translated a freshly copied text.
         // Suppressed while the capture overlay is open (its own copy actions
@@ -563,58 +569,63 @@ function App() {
           )}
 
           {/* 主内容区：悬浮玻璃卡岛（宽屏自适应，底部为 Dock 让位留足呼吸空间） */}
-          <main className="relative flex-1 min-w-0 overflow-y-auto scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]">
-            <div
-              key={activeTab}
-              className={`${pageAnimClass} mx-auto w-full ${
-                activeTab === "ai" ? "h-full" : ""
-              } ${
-                activeTab === "translate"
-                  ? "max-w-[1600px]"
-                  : activeTab === "ai"
-                  ? "max-w-[1400px]"
-                  : activeTab === "vocabulary"
-                  ? "max-w-[1300px]"
-                  : activeTab === "settings"
-                  ? "max-w-[1220px]"
-                  : "max-w-5xl"
-              }`}
-            >
-              {activeTab === "translate" && (
-                <DualPaneTranslator
-                  key={`transfer_${transferred.seq}`}
-                  settings={settings}
-                  initialText={transferred.text}
-                  onOpenSettings={() => handleTabChange("settings")}
-                />
-              )}
-              {activeTab === "ai" && <AiChatPanel onOpenSettings={() => handleTabChange("settings")} />}
-              {activeTab === "vocabulary" && <HistoryPanel />}
-              {activeTab === "search" && (
-                <SearchPanel settings={settings} onOpenSettings={() => handleTabChange("settings")} />
-              )}
-              {activeTab === "about" && (
-                <AboutPanel onOpenSettings={() => handleTabChange("settings")} />
-              )}
-              {activeTab === "settings" && (
-                <SettingsDashboard
-                  initialCategory={settingsInitialCategory}
-                  focusOcrModels={settingsFocusOcr}
-                  onInitialApplied={() => {
-                    setSettingsInitialCategory(undefined);
-                    setSettingsFocusOcr(false);
-                  }}
-                  onStartCapture={() => setIsOverlayOpen(true)}
-                  onTriggerSpotlight={() => setIsSpotlightOpen(true)}
-                  onTriggerClipboard={handleTriggerClipboard}
-                  onOpenAbout={() => handleTabChange("about")}
-                  onToggleWindow={() => {
-                    setTriggerToast("主程序显隐逻辑联动运行中 (可按下录制的热键随时切换！)");
-                    setTimeout(() => setTriggerToast(null), 3000);
-                  }}
-                />
-              )}
+          <main ref={mainRef} className="relative flex-1 min-w-0 overflow-y-auto scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]">
+            <div hidden={activeTab !== "translate"} className={`${pageAnimClass} mx-auto w-full max-w-[1600px]`}>
+              <DualPaneTranslator
+                key={`transfer_${transferred.seq}`}
+                settings={settings}
+                initialText={transferred.text}
+                onOpenSettings={() => handleTabChange("settings")}
+              />
             </div>
+            {activeTab !== "translate" && (
+              <Suspense fallback={<div role="status" className="p-4 text-sm text-[var(--g-text-3)]">正在加载页面…</div>}>
+                <div
+                  key={activeTab}
+                  className={`${pageAnimClass} mx-auto w-full ${
+                    activeTab === "ai" ? "h-full" : ""
+                  } ${
+                    activeTab === "ai"
+                      ? "max-w-[1400px]"
+                      : activeTab === "vocabulary"
+                      ? "max-w-[1300px]"
+                      : activeTab === "settings"
+                      ? "max-w-[1220px]"
+                      : "max-w-5xl"
+                  }`}
+                >
+                  {activeTab === "ai" && <AiChatPanel onOpenSettings={() => handleTabChange("settings")} />}
+                  {activeTab === "vocabulary" && <HistoryPanel />}
+                  {activeTab === "search" && (
+                    <SearchPanel settings={settings} onOpenSettings={() => handleTabChange("settings")} />
+                  )}
+                  {activeTab === "about" && (
+                    <AboutPanel onOpenSettings={() => handleTabChange("settings")} />
+                  )}
+                  {activeTab === "settings" && (
+                    <SettingsDashboard
+                      initialCategory={settingsInitialCategory}
+                      focusOcrModels={settingsFocusOcr}
+                      onInitialApplied={() => {
+                        setSettingsInitialCategory(undefined);
+                        setSettingsFocusOcr(false);
+                      }}
+                      onStartCapture={() => setIsOverlayOpen(true)}
+                      onTriggerSpotlight={() => setIsSpotlightOpen(true)}
+                      onTriggerClipboard={handleTriggerClipboard}
+                      onOpenAbout={() => handleTabChange("about")}
+                      onToggleWindow={() => {
+                        if (isTauri()) void cmdHideMainWindow();
+                        else {
+                          setTriggerToast("窗口显隐测试仅在桌面端可用");
+                          setTimeout(() => setTriggerToast(null), 3000);
+                        }
+                      }}
+                    />
+                  )}
+                </div>
+              </Suspense>
+            )}
           </main>
 
           {/* 底部悬浮 macOS Dock */}

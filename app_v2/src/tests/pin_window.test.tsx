@@ -108,6 +108,24 @@ describe('PinWindow 贴图窗口与快捷查词悬浮窗', () => {
 
     // 快慢双流竞速呈现：先有快译，随后升级为精翻
     expect(await screen.findByText('精翻: Specular')).toBeInTheDocument();
+    expect(readText).toHaveBeenCalledTimes(1);
+  });
+
+  it('快译迟于完整结果返回时保留多引擎候选', async () => {
+    window.location.hash = '#pin=quick';
+    const { cmdTranslatePhrasesStyled } = await import('../services/tauri');
+    let finishFlash!: () => void;
+    vi.mocked(cmdTranslatePhrasesStyled).mockImplementationOnce(() =>
+      new Promise(resolve => { finishFlash = () => resolve([{ original: 'Late', translated: '晚到快译', sourceTier: 'Flash' }]); })
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { readText: async () => 'Late' },
+    });
+    render(<PinWindowApp />);
+    expect(await screen.findByText('精翻: Late')).toBeInTheDocument();
+    await act(async () => finishFlash());
+    expect(screen.getByText('精翻: Late')).toBeInTheDocument();
+    expect(screen.queryByText('晚到快译')).toBeNull();
   });
 
   it('快捷查词模式：剪贴板为空时自动聚焦输入框，手动输入并按 Enter 即翻', async () => {

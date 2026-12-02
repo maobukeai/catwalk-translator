@@ -39,7 +39,7 @@ describe('Vocabulary and History physical separation', () => {
           mockHistoryState = mockHistoryState.map((i) =>
             i.id === args?.id ? { ...i, isFavorite: !i.isFavorite } : i
           );
-          return true;
+          return mockHistoryState.find((i) => i.id === args?.id)?.isFavorite ?? false;
         }
         case 'cmd_clear_unfavorited_history': {
           mockHistoryState = mockHistoryState.filter((i) => i.isFavorite);
@@ -97,6 +97,20 @@ describe('Vocabulary and History physical separation', () => {
 
     // Stats header check
     expect(screen.getByText(/已收藏 2 条生词/)).toBeInTheDocument();
+  });
+
+  it('drops previous selections when narrowing batch actions to a search', async () => {
+    setupPanel();
+    render(<HistoryPanel />);
+    await screen.findByText('Ambient Occlusion');
+    fireEvent.click(screen.getByTestId('batch-mode-toggle'));
+    fireEvent.click(screen.getByTestId('batch-select-all'));
+    fireEvent.change(screen.getByPlaceholderText('在我的生词本中搜索...'), { target: { value: ' ambient ' } });
+    expect(screen.getByTestId('batch-selected-count')).toHaveTextContent('0 / 1');
+    fireEvent.click(screen.getByTestId('batch-select-all'));
+    fireEvent.click(screen.getByTestId('batch-delete-btn'));
+    fireEvent.click(screen.getByTestId('confirm-dialog-submit'));
+    await waitFor(() => expect(mockHistoryState.map((item) => item.id)).toEqual(['v1', 'h1', 'h2']));
   });
 
   it('switches to "查询历史" tab and displays all history items', async () => {

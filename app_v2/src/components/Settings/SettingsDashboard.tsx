@@ -92,6 +92,7 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     settings,
     isDirty,
     isLoading,
+    hasLoadedSettings,
     isSaving,
     toastMessage,
     toastKind,
@@ -121,27 +122,25 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
   };
 
   // 引导跳转：切到指定分类后滚动到 OCR 模型卡片，用户可直接一键下载
-  const initialAppliedRef = useRef(false);
   useEffect(() => {
-    if (focusOcrModels) {
-      const raf = requestAnimationFrame(() => {
-        document
-          .getElementById('ocr-models-card-anchor')
-          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      });
-      if (!initialAppliedRef.current) {
-        initialAppliedRef.current = true;
-        onInitialApplied?.();
-      }
-      return () => cancelAnimationFrame(raf);
+    if (!focusOcrModels || isLoading) return;
+    if (activeCategory !== 'dicts') {
+      setActiveCategory('dicts');
+      return;
     }
-  }, [focusOcrModels, activeCategory, onInitialApplied]);
+    const raf = requestAnimationFrame(() => {
+      document.getElementById('ocr-models-card-anchor')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      onInitialApplied?.();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusOcrModels, isLoading, activeCategory, onInitialApplied]);
 
   // App 挂载时已全局 fetchSettings；这里只在首次进入设置页时兜底拉取一次
   useEffect(() => {
     if (hasFetchedSettingsOnce) return;
     hasFetchedSettingsOnce = true;
-    fetchSettings();
+    const state = useSettingsStore.getState();
+    if (!state.hasLoadedSettings && !state.isDirty && !state.isSaving && !state.isLoading) void fetchSettings();
   }, [fetchSettings]);
 
   useEffect(() => {
@@ -186,7 +185,7 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     );
   }, [searchQuery]);
 
-  if (isLoading) {
+  if (isLoading && !hasLoadedSettings) {
     return (
       <div className="flex h-full min-h-[400px] items-center justify-center text-zinc-400">
         <div className="flex items-center space-x-2.5 text-xs text-zinc-400">
@@ -258,7 +257,7 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     {
       id: 'backup' as const,
       label: '备份与同步',
-      desc: '本地加密快照导出恢复与 WebDAV 云端自动备份同步',
+      desc: '按所选范围导出、恢复 ZIP 备份，或通过 WebDAV 同步',
       group: '系统与数据',
       icon: CloudUpload,
     },

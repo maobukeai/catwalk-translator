@@ -17,7 +17,7 @@ let measureCtxState: { ctx: CanvasRenderingContext2D | null; family: string } | 
 const measuredWidths = new Map<string, number>();
 const MAX_MEASURED_WIDTHS = 512;
 
-export function measureTextWidth(text: string, fontSize: number): number {
+export function measureTextWidth(text: string, fontSize: number, fontWeight = 400): number {
   try {
     let family = FALLBACK_FONT_FAMILY;
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -40,10 +40,10 @@ export function measureTextWidth(text: string, fontSize: number): number {
       measureCtxState.family = family;
       measuredWidths.clear();
     }
-    const key = `${family}\u0000${text}`;
+    const key = `${family}\u0000${fontWeight}\u0000${text}`;
     let baseWidth = measuredWidths.get(key);
     if (baseWidth === undefined) {
-      ctx.font = `100px ${family}`;
+      ctx.font = `${fontWeight} 100px ${family}`;
       baseWidth = ctx.measureText(text).width;
       if (!Number.isFinite(baseWidth) || baseWidth <= 0) return 0;
       if (measuredWidths.size >= MAX_MEASURED_WIDTHS) {
@@ -311,6 +311,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   const cardRef = useRef<HTMLDivElement>(null);
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
+  const draggingRef = useRef(false);
   const userDraggedRef = useRef(false);
   const wasAutoPositionedRef = useRef(false);
 
@@ -418,8 +419,11 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   // 否则译文会被直接渲染成两行
   const renderText =
     lineCount === 1 ? coverText.replace(/\s*\n+\s*/g, ' ').trim() : coverText;
-  const singleLineH = Math.max(10, fontLineHeight ?? block.logicalH / lineCount);
   const nonSpaceLen = Math.max(1, block.original.replace(/\s/g, '').length);
+  const isVerticalBox = lineCount === 1 && block.logicalH > block.logicalW * 1.8 && nonSpaceLen >= 2;
+  const singleLineH = isVerticalBox
+    ? Math.max(10, Math.min(block.logicalW, 36))
+    : Math.max(10, fontLineHeight ?? block.logicalH / lineCount);
   const cjkCount = (block.original.match(/[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/g) || []).length;
   const isProse = proseFontSize !== undefined
     || (block.logicalW >= 280 && block.original.replace(/\s/g, '').length >= 26);
@@ -454,8 +458,9 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
     const dispIsCjk = dispCjkCount / Math.max(1, renderText.replace(/\s/g, '').length) > 0.3;
     // 优先用 canvas 实测最长一行的真实渲染宽度；不可用时退回字符数×平均字宽
     // 启发式（CJK 约 1.05em，西文约 0.52em）
+    const measureWeight = isCompactControl ? 500 : 400;
     for (const line of displayLines) {
-      const w = measureTextWidth(line, baseFontSize);
+      const w = measureTextWidth(line, baseFontSize, measureWeight);
       if (w > estimatedWidth) estimatedWidth = w;
     }
     if (estimatedWidth <= 0) {
@@ -477,10 +482,11 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         const fitSize = baseFontSize * (allowedWidth / estimatedWidth) * 0.97;
         // Never trade readability for geometric purity. If a translation would
         // need sub-9px text, allow it to wrap and let the AABB resolver move
-        // neighbours using the measured height.
+        // neighbours using the measured height. Cap fallback wrap size at 18px
+        // so oversized headings or vertical boxes don't jump unexpectedly.
         if (fitSize < 9) {
           singleLineLock = false;
-          targetFontSize = Math.max(9, Math.min(baseFontSize, baseFontSize * 0.72));
+          targetFontSize = Math.max(9, Math.min(baseFontSize * 0.72, 18));
         } else {
           targetFontSize = Math.min(baseFontSize, fitSize);
         }
@@ -502,11 +508,13 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
       singleLineLock = false;
     }
   }
-  // A fixed column boundary still applies after font rounding or user zoom.
-  // Let the browser wrap at that boundary instead of nowrap ink leaking into
-  // the next column and moving its cards through the AABB feedback loop.
+  // Unlock nowrap for explicit column constraints or multi-line prose near the
+  // selection boundary; compact single-line UI controls keep nowrap unless they
+  // genuinely exceed cardMaxWidth - 4 (checked right after rounding below).
   if (block.layoutMaxWidth !== undefined
-    || (Number.isFinite(block.layoutRight) && !manuallyMoved)) singleLineLock = false;
+    || (Number.isFinite(block.layoutRight) && !manuallyMoved)) {
+    singleLineLock = false;
+  }
 
   // 所有模式统一保持 9px 可读下限；放不下时改为换行。
   const scaledFontSize = Math.min(64, Math.max(9, targetFontSize)) * scale;
@@ -542,9 +550,11 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
     renderedTextW > (block.sourceW ?? block.logicalW)
     || (block.aabbH ?? 0) > (block.sourceH ?? block.logicalH)
   );
-  const cardBg = isMoved || isOverflowingPatch
+  const cardBg = isMoved || isOverflowingPatch || viewMode === 'bilingual'
     || (externalErase ? (movedFromSource || isOverflowingSource) : !hasPatch)
     ? solidBg : undefined;
+  const finalTextColor = getCardTextColor(block.bgCss, block.fgCss);
+  const textIsLight = (cssLuminance(finalTextColor) ?? 255) > 150;
   const erasePadding = block.erasePadding ?? { left: 5, right: 5, top: 8, bottom: 8 };
 
   const onDragStart = (e: React.MouseEvent | React.PointerEvent<HTMLDivElement>) => {
@@ -553,8 +563,9 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
       return;
     }
     if (e.button === 0) {
-      if (dragging) return;
+      if (draggingRef.current || dragging) return;
       e.stopPropagation();
+      draggingRef.current = true;
       userDraggedRef.current = true;
       setDragging(true);
       setDragStart({ mx: e.clientX, my: e.clientY, ox: pos.x, oy: pos.y });
@@ -567,7 +578,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   };
 
   const onDragMove = (e: React.MouseEvent | React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
+    if (!draggingRef.current && !dragging) return;
     e.stopPropagation();
     setPos({
       x: dragStart.ox + (e.clientX - dragStart.mx),
@@ -576,8 +587,9 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   };
 
   const onDragEnd = (e: React.MouseEvent | React.PointerEvent<HTMLDivElement>) => {
-    if (dragging) {
+    if (draggingRef.current || dragging) {
       e.stopPropagation();
+      draggingRef.current = false;
       setDragging(false);
       if ('releasePointerCapture' in e.currentTarget && 'pointerId' in e) {
         try {
@@ -614,7 +626,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         minHeight: block.logicalH,
         height: 'auto',
         backgroundColor: cardBg,
-        color: getCardTextColor(block.bgCss, block.fgCss),
+        color: finalTextColor,
         fontSize: `${fontSize}px`,
         fontFamily: 'var(--app-font-family, "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif)',
         fontWeight: isCompactControl ? 500 : 400,
@@ -628,9 +640,9 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         borderRadius: isMoved ? 6 : 2,
         border: 'none',
         boxShadow: cardBoxShadow,
-        textShadow: isProse ? 'none' : isLight
-          ? '0 0 1px rgba(0, 0, 0, 0.15)'
-          : '0 0 1.5px rgba(0, 0, 0, 0.85), 0 1px 2px rgba(0, 0, 0, 0.6)',
+        textShadow: isProse ? 'none' : textIsLight
+          ? '0 0 1.5px rgba(0, 0, 0, 0.85), 0 1px 2px rgba(0, 0, 0, 0.6)'
+          : '0 0 1px rgba(255, 255, 255, 0.25)',
         // pre-wrap：合并块 original 里的 \n 必须真实换行（normal 会折叠成空格
         // 导致整段在 maxWidth 处乱换行、卡片被撑高）
         // 单行锁定时用 nowrap 双保险:配合已收缩的字号,度量误差也绝不折行
@@ -724,7 +736,10 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
 
       {/* Stage-2 pending shimmer: original text is visible under a moving sheen */}
       {isPending && (
-        <span className="overlay-shimmer pointer-events-none absolute inset-0 z-[2]" aria-hidden />
+        <span
+          className={`${isLight ? 'overlay-shimmer overlay-shimmer-light' : 'overlay-shimmer'} pointer-events-none absolute inset-0 z-[2]`}
+          aria-hidden
+        />
       )}
 
       {/* 双语对照：原文小字灰字在上，译文主体在下 */}
@@ -732,7 +747,8 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         <span
           data-overlay-secondary-text
           className="relative z-[2] leading-snug"
-          style={{ fontSize: '0.72em', opacity: 0.72, userSelect: 'text' }}
+          style={{ fontSize: '0.72em', opacity: 0.72, userSelect: 'text', cursor: 'text' }}
+          onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           {block.original}
@@ -740,9 +756,9 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
       )}
       <span
         data-overlay-main-text
-        key={displayText}
         className={`relative z-[2] transition-opacity duration-200 ${isPending ? 'opacity-80' : 'tooltip-pop'}`}
-        style={{ userSelect: 'text', lineHeight: 'inherit' }}
+        style={{ userSelect: 'text', lineHeight: 'inherit', cursor: 'text' }}
+        onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
       >
         {renderText}
@@ -767,6 +783,8 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
       {isPinned && (
         <button
           type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
             onTogglePin();

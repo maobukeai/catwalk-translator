@@ -70,9 +70,12 @@ export function translatePhrasesProgressively(
   for (let start = 0; start < unique.length; start += batchSize) {
     batches.push(unique.slice(start, start + batchSize));
   }
+  const waves = Math.max(1, Math.ceil(batches.length / 4));
   const defaultTimeout = options.llmConfig
     ? Math.max(LLM_TRANSLATION_TIMEOUT_MS, Math.min(90_000, batches.length * 20_000))
-    : FAST_TRANSLATION_TIMEOUT_MS;
+    : waves <= 2
+    ? FAST_TRANSLATION_TIMEOUT_MS
+    : Math.min(45_000, FAST_TRANSLATION_TIMEOUT_MS + (waves - 2) * 8_000);
   const timeoutMs = Number.isFinite(options.timeoutMs)
     ? Math.max(0, options.timeoutMs!)
     : defaultTimeout;
@@ -126,8 +129,11 @@ export function translatePhrasesProgressively(
         ? response.filter((result) => result && typeof result.original === 'string')
         : [];
       const byOriginal = new Map(usableResponse.map((result) => [result.original, result]));
-      for (const phrase of batch) {
-        const candidate = byOriginal.get(phrase);
+      const byTrimmed = new Map(usableResponse.map((result) => [result.original.trim(), result]));
+      batch.forEach((phrase, batchIdx) => {
+        const candidate = byOriginal.get(phrase)
+          ?? byTrimmed.get(phrase.trim())
+          ?? (usableResponse.length === batch.length ? usableResponse[batchIdx] : undefined);
         const value = candidate && typeof candidate.translated === 'string'
           && candidate.translated.trim()
           ? { ...candidate, original: phrase }
@@ -138,7 +144,7 @@ export function translatePhrasesProgressively(
           settled[index] = true;
           notify(index);
         }
-      }
+      });
     };
 
     const schedule = () => {

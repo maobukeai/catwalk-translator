@@ -42,6 +42,7 @@ import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveT
 import { exportTranslationImage } from "../../services/exportImage";
 import { hasUsableTranslation } from "../../services/pipelineDiagnostics";
 import { speakText } from "../../services/tts";
+import { detectSpeechLang } from "../../services/langDetect";
 import type { ImageTranslateResponse } from "../../services/tauri";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { DEFAULT_SETTINGS, isConfiguredLlm } from "../../services/defaultSettings";
@@ -64,6 +65,12 @@ import { TranslationStyleDropdown } from "./TranslationStyleDropdown";
 import { GlassSelect } from "../Common/GlassSelect";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { SlidingHighlight } from "../Common/SlidingHighlight";
+
+function hasTranslatedMain(response: UniversalTranslationResponse) {
+  const matching = response.engines.filter((e) => e.translated === response.mainTranslation);
+  return Boolean(response.mainTranslation.trim()) &&
+    (matching.length ? matching : response.engines).some(hasUsableTranslation);
+}
 
 /** 汉化与精简来源渠道标签，让用户对当前使用的具体模型一目了然 */
 export function formatSourceTier(tier?: string): { label: string; isLlm: boolean; isDict: boolean } {
@@ -117,7 +124,6 @@ function getEngineIcon(shortName: string): React.ElementType {
   if (n.includes('DeepL')) return Zap;
   if (n.includes('腾讯')) return Bird;
   if (n.includes('彩云')) return Sparkles;
-  if (n.includes('Papago')) return Bird;
   if (n.includes('Urban') || n.includes('俚语')) return MessageSquare;
   if (n.includes('火山')) return Flame;
   if (n.includes('Yandex')) return Globe;
@@ -175,7 +181,6 @@ function getShortEngineName(fullName: string): string {
   if (fullName.includes('DeepL')) return 'DeepL';
   if (fullName.includes('腾讯') || fullName.includes('Transmart')) return '腾讯';
   if (fullName.includes('彩云')) return '彩云';
-  if (fullName.includes('Papago') || fullName.includes('Naver')) return 'Papago';
   if (fullName.includes('Urban') || fullName.includes('俚语')) return 'Urban 俚语';
   if (fullName.includes('火山')) return '火山翻译';
   if (fullName.includes('Yandex')) return 'Yandex';
@@ -239,7 +244,6 @@ function normalizeForcedEngineKey(pref: string): string {
   if (pref === 'CG 词库') return 'dict';
   if (pref === '离线词库') return 'offline';
   if (pref === '火山翻译') return 'volcengine';
-  if (pref === 'Papago') return 'papago';
   if (pref === 'Lingva') return 'lingva';
   return pref;
 }
@@ -666,6 +670,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const [copyAnimKey, setCopyAnimKey] = useState(0);
   const swapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deepAnalysisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deepAnalysisSeqRef = useRef(0);
   const [imageCopied, setImageCopied] = useState(false);
   const [exportingImage, setExportingImage] = useState(false);
   const imageFileInputRef = useRef<HTMLInputElement>(null);
@@ -822,12 +827,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     if (curEngine && (curEngine.sourceTier?.toLowerCase().includes('llm') || curEngine.engineName.includes('AI') || curEngine.engineName.includes('大模型') || curEngine.engineName.includes('深度翻译'))) {
       if (settings.llmConfigs && settings.llmConfigs.length > 0) {
         const match = settings.llmConfigs.find(c =>
-          c.enabled !== false &&
-          (curEngine.engineName.includes(c.model || '') ||
+          isLlmChannelReady(c) &&
+          ((c.model && curEngine.engineName.includes(c.model)) ||
            (c.name && curEngine.engineName.includes(c.name)) ||
-           curEngine.engineName.includes(c.provider || ''))
+           (c.provider && curEngine.engineName.includes(c.provider)))
         );
-        if (match && (match.apiKey?.trim() || match.endpoint?.includes('localhost') || match.endpoint?.includes('127.0.0.1'))) {
+        if (match) {
           return match;
         }
       }
@@ -842,7 +847,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     }
 
     // 3. 回退至传统单一 llmConfig
-    if (settings.llmConfig?.endpoint && (settings.llmConfig.apiKey?.trim() || settings.llmConfig.endpoint.includes('localhost') || settings.llmConfig.endpoint.includes('127.0.0.1'))) {
+    if (settings.llmConfig && isLlmChannelReady(settings.llmConfig)) {
       return settings.llmConfig;
     }
 
@@ -854,6 +859,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   const loadDeepAnalysis = useCallback(
     async (src: string, trans: string, sLang: string, tLang: string, bypassCache: boolean = false) => {
+      const seq = ++deepAnalysisSeqRef.current;
       const trimmedSrc = src.trim();
       const trimmedTrans = trans.trim();
       if (!trimmedSrc || !trimmedTrans || trimmedTrans === '...') {
@@ -882,6 +888,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           currentLlm,
           bypassCache
         );
+        if (seq !== deepAnalysisSeqRef.current) return;
         if (res && ((res.rewrites && res.rewrites.length > 0) || (res.vocabulary && res.vocabulary.length > 0) || (res.examples && res.examples.length > 0))) {
           setDeepAnalysis(res);
           setDeepError(null);
@@ -890,11 +897,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           setDeepError('AI 深度解析未返回有效结构化内容，可点击重新解析重试');
         }
       } catch (err: any) {
+        if (seq !== deepAnalysisSeqRef.current) return;
         console.warn('[DualPaneTranslator] loadDeepAnalysis error:', err);
         setDeepAnalysis(null);
         setDeepError(err?.message || '请求 AI 模型超时或解析异常');
       } finally {
-        setDeepLoading(false);
+        if (seq === deepAnalysisSeqRef.current) setDeepLoading(false);
       }
     },
     [resolveActiveLlm]
@@ -920,10 +928,19 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       clearTimeout(deepAnalysisTimerRef.current);
     }
 
-    if (!sourceText.trim() || !response?.mainTranslation) {
-      setDeepAnalysis(null);
-      setDeepLoading(false);
-      setDeepError(null);
+    if (!sourceText.trim() || !response?.mainTranslation || loading || isAiRefining) {
+      if (!sourceText.trim() || !response?.mainTranslation) {
+        setDeepAnalysis(null);
+        setDeepLoading(false);
+        setDeepError(null);
+      }
+      return;
+    }
+    const enginesList = response.engines || [];
+    if (
+      enginesList.length > 0 &&
+      enginesList.every((e) => e.engineName.includes('⚡') || e.sourceTier === 'LLM (Generating)')
+    ) {
       return;
     }
 
@@ -932,17 +949,19 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     }, 200);
 
     return () => {
+      ++deepAnalysisSeqRef.current;
       if (deepAnalysisTimerRef.current) {
         clearTimeout(deepAnalysisTimerRef.current);
       }
     };
-  }, [response?.mainTranslation, sourceText, sourceLang, targetLang, loadDeepAnalysis]);
+  }, [response?.mainTranslation, response?.engines, loading, isAiRefining, sourceText, sourceLang, targetLang, loadDeepAnalysis]);
 
   // 单卡内联重试：携带 forcedEngine 单独重新请求该引擎更新该卡片
   const handleRetrySingleEngine = useCallback(
     async (engineName: string) => {
       const trimmed = sourceText.trim();
       if (!trimmed || retryingEngines[engineName]) return;
+      const seq = translationSeqRef.current;
 
       setRetryingEngines((prev) => ({ ...prev, [engineName]: true }));
       try {
@@ -969,6 +988,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           yandexFolderId: settings.yandexFolderId,
         });
 
+        if (seq !== translationSeqRef.current) return;
         const updatedEngine =
           res.engines.find(
             (e) =>
@@ -990,15 +1010,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             });
 
             let newMain = prev.mainTranslation;
-            const isMainRetry =
-              !newMain ||
-              newMain.includes('点击重试') ||
-              newMain.includes('网络连接超时');
+            const isMainRetry = !hasTranslatedMain(prev);
             if (
               isMainRetry &&
-              updatedEngine.sourceTier !== 'Online (Retry)' &&
-              !updatedEngine.translated.includes('点击重试') &&
-              !updatedEngine.translated.includes('网络连接超时')
+              hasUsableTranslation(updatedEngine)
             ) {
               newMain = updatedEngine.translated;
             }
@@ -1013,7 +1028,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       } catch (err) {
         console.error(`Retry error for engine ${engineName}:`, err);
       } finally {
-        setRetryingEngines((prev) => ({ ...prev, [engineName]: false }));
+        if (seq === translationSeqRef.current) {
+          setRetryingEngines((prev) => ({ ...prev, [engineName]: false }));
+        }
       }
     },
     [
@@ -1027,6 +1044,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       settings.onlineEngines,
       settings.translationTiers,
       settings.translationStyle,
+      settings.baiduAppId,
+      settings.baiduSecret,
+      settings.baiduLlmApiKey,
+      settings.deeplApiKey,
+      settings.deeplCustomUrl,
+      settings.volcengineAccessKey,
+      settings.volcengineSecretKey,
+      settings.yandexApiKey,
+      settings.yandexFolderId,
       retryingEngines,
     ]
   );
@@ -1035,6 +1061,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const performTranslation = useCallback(
     async (text: string, src: LanguageCode, tgt: LanguageCode) => {
       const seq = ++translationSeqRef.current;
+      setRetryingEngines({});
       const trimmed = text.trim();
       if (!trimmed) {
         setResponse(null);
@@ -1087,7 +1114,23 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       );
       const isPinnedLlm =
         !isAutoMode && isLlmChannelName(currentPref, settings.llmConfigs, settings.llmConfig);
-      // 无论是否固定了具体渠道，Stage-1 均启用 skipLlm，避免 Rust 端因 run_llm=true 关闭 1.5s 快通道熔断而长时间卡在骨架屏
+      const llmPool =
+        settings.llmConfigs && settings.llmConfigs.length > 0
+          ? settings.llmConfigs
+          : settings.llmConfig
+          ? [settings.llmConfig]
+          : [];
+      const prefLower = currentPref.toLowerCase();
+      const matchedPinnedLlm = isPinnedLlm
+        ? llmPool.find(
+            (c) =>
+              (c.model && c.model.toLowerCase() === prefLower) ||
+              (c.name && c.name.toLowerCase() === prefLower) ||
+              (c.provider && c.provider.toLowerCase() === prefLower) ||
+              (c.model && prefLower.includes(c.model.toLowerCase()))
+          )
+        : undefined;
+      const stage2ForcedLlm = matchedPinnedLlm?.id ? `llm:${matchedPinnedLlm.id}` : 'llm';
       const isProgressive = hasActiveLlm && settings.enableLlmProgressiveRefine !== false;
 
       const activeLlm = (settings.llmConfigs && settings.llmConfigs.length > 0)
@@ -1104,24 +1147,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         sourceTier: 'LLM (Generating)',
       };
 
-      // 判定文本是否为待重试、待配置、鉴权失败或网络异常错误串（严禁此类错误态被误当作优质译文呈现）
-      const isFaultyOrUnconfiguredTranslation = (text?: string | null): boolean => {
-        if (!text) return true;
-        return (
-          text.includes('点击重试') ||
-          text.includes('网络连接超时') ||
-          text.includes('未配置') ||
-          text.includes('需配置') ||
-          text.includes('API Key') ||
-          text.includes('额度不足') ||
-          text.includes('鉴权失败') ||
-          text.includes('未找到') ||
-          text.includes('404')
-        );
-      };
-
-      // ── Stage-0: 闪电先锋快通道 (自动模式走极速并发竞速；固定非 AI 渠道直接单渠道秒出，不等待其他慢引擎) ──
-      if (isAutoMode) {
+      // ── Stage-0: 闪电先锋快通道 (仅自动源语种且 <=1000 字符短文本触发；显式源语种或长文直走 Stage-1) ──
+      if (isAutoMode && src === 'auto' && trimmed.length <= 1000) {
         tauriService.cmdTranslatePhrasesStyled(
           [trimmed],
           settings.defaultPreset,
@@ -1132,7 +1159,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           .then(([flashRes]) => {
             if (seq !== translationSeqRef.current) return;
             if (stage1DoneSeqRef.current === seq) return;
-            if (hasUsableTranslation(flashRes) && !isFaultyOrUnconfiguredTranslation(flashRes.translated)) {
+            if (hasUsableTranslation(flashRes)) {
               setTranslationError(null);
               setResponse((prev) => {
                 if (stage1DoneSeqRef.current === seq) return prev;
@@ -1167,10 +1194,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             if (stage1DoneSeqRef.current === seq) return;
             const validPinned = pinnedRes.engines?.find(
               (e) =>
-                e.sourceTier !== 'Online (Retry)' &&
-                e.sourceTier !== 'Online (Unconfigured)' &&
-                !isFaultyOrUnconfiguredTranslation(e.translated) &&
-                e.translated.trim().length > 0
+                hasUsableTranslation(e)
             );
             if (validPinned) {
               setTranslationError(null);
@@ -1222,11 +1246,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             (e) =>
               !e.engineName.includes('⚡') &&
               getShortEngineName(e.engineName).toLowerCase() === prefLower &&
-              e.sourceTier !== 'Online (Retry)' &&
-              e.sourceTier !== 'LLM (Config Required)' &&
-              e.sourceTier !== 'Online (Unconfigured)' &&
-              !isFaultyOrUnconfiguredTranslation(e.translated) &&
-              e.translated.trim().length > 0
+              hasUsableTranslation(e)
           );
           if (!prevPinned) return incomingEngines;
           const existingIdx = incomingEngines.findIndex(
@@ -1236,10 +1256,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             return [...incomingEngines, prevPinned];
           }
           const existing = incomingEngines[existingIdx];
-          if (
-            existing.sourceTier === 'Online (Retry)' ||
-            isFaultyOrUnconfiguredTranslation(existing.translated)
-          ) {
+          if (!hasUsableTranslation(existing)) {
             const copy = [...incomingEngines];
             copy[existingIdx] = prevPinned;
             return copy;
@@ -1258,7 +1275,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 (e) =>
                   getShortEngineName(e.engineName).toLowerCase() === prefLower &&
                   (e.sourceTier === 'LLM (Generating)' ||
-                    (!isFaultyOrUnconfiguredTranslation(e.translated) && e.translated.trim().length > 0))
+                    hasUsableTranslation(e))
               );
               if (idx === -1) {
                 idx = enginesList.findIndex(
@@ -1270,10 +1287,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 const short = getShortEngineName(e.engineName).toLowerCase();
                 return (
                   short === prefLower &&
-                  e.sourceTier !== 'Online (Retry)' &&
-                  e.sourceTier !== 'LLM (Config Required)' &&
-                  e.sourceTier !== 'Online (Unconfigured)' &&
-                  !isFaultyOrUnconfiguredTranslation(e.translated)
+                  hasUsableTranslation(e)
                 );
               });
             }
@@ -1283,40 +1297,31 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             idx = enginesList.findIndex(
               (e) =>
                 e.translated === mainText &&
-                e.sourceTier !== 'Online (Retry)' &&
-                e.sourceTier !== 'LLM (Config Required)' &&
                 e.sourceTier !== 'LLM (Generating)' &&
-                e.sourceTier !== 'Online (Unconfigured)' &&
-                !isFaultyOrUnconfiguredTranslation(e.translated)
+                hasUsableTranslation(e)
             );
           }
 
           if (idx === -1) {
             idx = enginesList.findIndex(
               (e) =>
-                e.sourceTier !== 'Online (Retry)' &&
-                e.sourceTier !== 'LLM (Config Required)' &&
-                e.sourceTier !== 'LLM (Auth Error)' &&
-                e.sourceTier !== 'LLM (Quota Error)' &&
                 e.sourceTier !== 'LLM (Generating)' &&
-                e.sourceTier !== 'Online (Unconfigured)' &&
-                !isFaultyOrUnconfiguredTranslation(e.translated) &&
-                e.translated.trim().length > 0
+                hasUsableTranslation(e)
             );
           }
 
           return idx >= 0 ? idx : 0;
         };
 
+        const hasMain = hasTranslatedMain(res);
         setResponse((prev) => {
           const mergedEngines = mergePinnedFromPrev(prev, resEngines, latestPref);
           const finalMain = res.mainTranslation;
-          const isResMainFaulty = isFaultyOrUnconfiguredTranslation(finalMain);
           if (
-            isResMainFaulty &&
+            !hasMain &&
             prev?.original === trimmed &&
             prev.mainTranslation &&
-            !isFaultyOrUnconfiguredTranslation(prev.mainTranslation)
+            hasTranslatedMain(prev)
           ) {
             return {
               ...res,
@@ -1335,26 +1340,16 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
         const prevSnapshot = responseRef.current;
         const mergedSnapshot = mergePinnedFromPrev(prevSnapshot, resEngines, latestPref);
-        const mainForIdx =
-          isFaultyOrUnconfiguredTranslation(res.mainTranslation) &&
-          prevSnapshot?.original === trimmed &&
-          prevSnapshot.mainTranslation &&
-          !isFaultyOrUnconfiguredTranslation(prevSnapshot.mainTranslation)
-            ? prevSnapshot.mainTranslation
-            : res.mainTranslation;
-        const finalSnapshotEngines =
-          isFaultyOrUnconfiguredTranslation(res.mainTranslation) &&
-          prevSnapshot?.original === trimmed &&
-          prevSnapshot.mainTranslation &&
-          !isFaultyOrUnconfiguredTranslation(prevSnapshot.mainTranslation) &&
-          prevSnapshot.engines.some((e) => e.engineName.includes('⚡'))
+        const keepPrevious = !hasMain && prevSnapshot?.original === trimmed && hasTranslatedMain(prevSnapshot);
+        const mainForIdx = keepPrevious ? prevSnapshot.mainTranslation : res.mainTranslation;
+        const finalSnapshotEngines = keepPrevious && prevSnapshot.engines.some((e) => e.engineName.includes('⚡'))
             ? [...prevSnapshot.engines, ...mergedSnapshot]
             : mergedSnapshot;
 
         setSelectedEngineIndex(findTargetIdx(finalSnapshotEngines, latestPref, mainForIdx));
 
-        if (res.mainTranslation && !isFaultyOrUnconfiguredTranslation(res.mainTranslation)) {
-          const tier = res.engines[0]?.sourceTier || 'Online Fallback';
+        if (hasMain) {
+          const tier = res.engines.find((e) => e.translated === res.mainTranslation && hasUsableTranslation(e))?.sourceTier || 'Online Fallback';
           saveTranslationHistory(trimmed, res.mainTranslation, tier).catch((e) =>
             console.warn('History save failed:', e)
           );
@@ -1377,7 +1372,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             try {
               const aiRes = await tauriService.cmdUniversalTranslate({
                 ...baseParams,
-                forcedEngine: 'llm',
+                forcedEngine: stage2ForcedLlm,
               });
               if (seq !== translationSeqRef.current) return;
 
@@ -1392,12 +1387,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               );
 
               if (aiEngine) {
-                const isAiFaulty =
-                  aiEngine.sourceTier === 'LLM (Auth Error)' ||
-                  aiEngine.sourceTier === 'LLM (Quota Error)' ||
-                  aiEngine.sourceTier === 'Online (Retry)' ||
-                  isFaultyOrUnconfiguredTranslation(aiEngine.translated) ||
-                  !aiEngine.translated.trim();
+                const isAiFaulty = !hasUsableTranslation(aiEngine);
 
                 const formattedAiEngine = {
                   ...aiEngine,
@@ -1572,6 +1562,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     // Invalidate in-flight work immediately, including during the debounce gap
     // and when the input is cleared. Late replies must never restore old text.
     ++translationSeqRef.current;
+    setRetryingEngines({});
     setResponse(null);
     setTranslationError(null);
     setIsAiRefining(false);
@@ -1689,7 +1680,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           }
         }
 
-        const res = await cmdImageOcrTranslate(base64, finalPreset, targetLlmConfig);
+        const res = await cmdImageOcrTranslate(base64, finalPreset, targetLlmConfig, targetLang);
         if (imageRequestSeqRef.current.get(item.id) !== seq) return;
         setImageItems((prev) =>
           prev.map((it) =>
@@ -1712,7 +1703,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         );
       }
     },
-    [imageTranslateEngine, settings.defaultPreset, settings.llmConfig, settings.llmConfigs]
+    [imageTranslateEngine, targetLang, settings.defaultPreset, settings.llmConfig, settings.llmConfigs]
   );
 
   /** 批量入口：多张图片全部入队后逐张顺序翻译（避免并发打爆 OCR / 配额） */
@@ -1777,7 +1768,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       title: "翻译结果",
       blocks: [
         {
-          original: sourceText.slice(0, 500),
+          original: sourceText,
           translated: currentTranslationText,
           sourceTier: currentEngine?.sourceTier || "多引擎",
         },
@@ -1854,7 +1845,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     if (engine) {
       updatePreferredEngine(getShortEngineName(engine.engineName));
     }
-    if (!text.includes('精翻中') && !text.includes('点击重试') && !text.includes('未配置') && !text.includes('需配置')) {
+    if (response?.engines[idx]?.sourceTier !== 'LLM (Generating)' && hasUsableTranslation(response?.engines[idx])) {
       handleCopy(text);
     }
 
@@ -1868,26 +1859,13 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     updatePreferredEngine('auto');
     setCustomAppliedText(null);
     if (response?.engines && response.engines.length > 0) {
-      const isFaultyOrUnconfigured = (e: MultiEngineTranslation) =>
-        e.sourceTier === 'Online (Retry)' ||
-        e.sourceTier === 'LLM (Config Required)' ||
-        e.sourceTier === 'LLM (Auth Error)' ||
-        e.sourceTier === 'LLM (Quota Error)' ||
-        e.sourceTier === 'Online (Unconfigured)' ||
-        e.translated.includes('点击重试') ||
-        e.translated.includes('网络连接超时') ||
-        e.translated.includes('未配置') ||
-        e.translated.includes('需配置') ||
-        e.translated.includes('API Key') ||
-        e.translated.includes('额度不足') ||
-        e.translated.includes('鉴权失败') ||
-        !e.translated.trim();
+      const isValid = (e: MultiEngineTranslation) => e.sourceTier !== 'LLM (Generating)' && hasUsableTranslation(e);
 
       let validIdx = response.engines.findIndex(
-        (e) => e.translated === response.mainTranslation && !isFaultyOrUnconfigured(e)
+        (e) => e.translated === response.mainTranslation && isValid(e)
       );
       if (validIdx === -1) {
-        validIdx = response.engines.findIndex((e) => !isFaultyOrUnconfigured(e));
+        validIdx = response.engines.findIndex((e) => isValid(e));
       }
       setSelectedEngineIndex(validIdx >= 0 ? validIdx : 0);
     } else if (sourceText.trim() && !loading) {
@@ -1906,9 +1884,26 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   const handleSpeech = (text: string, lang: string) => {
     if (!text) return;
+    const BCP47_MAP: Record<string, string> = {
+      'zh-CN': 'zh-CN',
+      'zh-TW': 'zh-TW',
+      en: 'en-US',
+      ja: 'ja-JP',
+      ko: 'ko-KR',
+      fr: 'fr-FR',
+      de: 'de-DE',
+      es: 'es-ES',
+      ru: 'ru-RU',
+      it: 'it-IT',
+      pt: 'pt-PT',
+      ar: 'ar-SA',
+      th: 'th-TH',
+      vi: 'vi-VN',
+    };
+    const speechLang = lang === 'auto' ? detectSpeechLang(text) : BCP47_MAP[lang] || detectSpeechLang(text);
     setIsSpeaking(true);
     speakText(text, {
-      lang: lang === "zh-CN" ? "zh-CN" : lang === "ja" ? "ja-JP" : "en-US",
+      lang: speechLang,
       onEnd: () => setIsSpeaking(false),
     });
   };
@@ -1947,7 +1942,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     if (online?.tencent) tabs.push({ name: '腾讯', icon: Bird });
     if (online?.caiyun) tabs.push({ name: '彩云', icon: Sparkles });
     if (online?.lingva) tabs.push({ name: 'Lingva', icon: Globe });
-    if (online?.papago) tabs.push({ name: 'Papago', icon: Bird });
     if (online?.volcengine) tabs.push({ name: '火山翻译', icon: Flame });
     if (online?.urban) tabs.push({ name: 'Urban 俚语', icon: MessageSquare });
     if (online?.yandex) tabs.push({ name: 'Yandex', icon: Globe });
@@ -2748,9 +2742,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     const isCg = isCgTermSource(eng.sourceTier, eng.engineName);
                     const isGenerating = eng.sourceTier === 'LLM (Generating)';
                     const isRetry =
-                      eng.sourceTier === 'Online (Retry)' ||
-                      eng.translated.includes('点击重试') ||
-                      eng.translated.includes('网络连接超时');
+                      eng.sourceTier === 'Online (Retry)';
                     const shortName = getShortEngineName(eng.engineName);
                     const EngineIcon = getEngineIcon(shortName);
                     const isPreferred = preferredEngine.toLowerCase() === shortName.toLowerCase();
@@ -2895,9 +2887,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       response.engines.map((eng, idx) => {
                         const isGenerating = eng.sourceTier === 'LLM (Generating)';
                         const isRetry =
-                          eng.sourceTier === 'Online (Retry)' ||
-                          eng.translated.includes('点击重试') ||
-                          eng.translated.includes('网络连接超时');
+                          eng.sourceTier === 'Online (Retry)';
                         const shortName = getShortEngineName(eng.engineName);
                         const EngineIcon = getEngineIcon(shortName);
                         const isSelected = selectedEngineIndex === idx && preferredEngine !== 'auto';
@@ -3011,11 +3001,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 )}
 
                 {(() => {
-                  const isGenerating = currentEngine?.sourceTier === 'LLM (Generating)' || currentTranslationText.includes('精翻中');
-                  const isConfigReq = currentEngine?.sourceTier === 'LLM (Config Required)' || currentTranslationText.includes('未配置 API Key') || currentTranslationText.includes('未找到') || currentTranslationText.includes('404');
-                  const isAuthErr = currentEngine?.sourceTier === 'LLM (Auth Error)' || currentTranslationText.includes('API Key 无效');
-                  const isQuotaErr = currentEngine?.sourceTier === 'LLM (Quota Error)' || currentTranslationText.includes('额度不足');
-                  const isTimeout = currentEngine?.sourceTier === 'Online (Retry)' || currentTranslationText.includes('点击重试') || currentTranslationText.includes('网络连接超时');
+                  const tier = customAppliedText ? '' : currentEngine?.sourceTier || '';
+                  const isGenerating = tier === 'LLM (Generating)';
+                  const isConfigReq = /config required|unconfigured/i.test(tier);
+                  const isAuthErr = /auth error/i.test(tier);
+                  const isQuotaErr = /quota error/i.test(tier);
+                  const isTimeout = tier === 'Online (Retry)';
 
                   if (isGenerating) {
                     return (
@@ -3495,35 +3486,11 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               const isSelected = selectedEngineIndex === idx;
               const isCg = isCgTermSource(engine.sourceTier, engine.engineName);
               const isHovered = hoveredCgCardIndex === idx;
-              const isConfigRequired =
-                engine.sourceTier === 'LLM (Config Required)' ||
-                engine.sourceTier === 'Baidu (Config Required)' ||
-                engine.sourceTier === 'DeepL (Config Required)' ||
-                engine.translated.includes('未配置 API Key') ||
-                engine.translated.includes('未配置百度') ||
-                engine.translated.includes('未配置 DeepL') ||
-                engine.translated.includes('未找到') ||
-                engine.translated.includes('404');
-              const isAuthError =
-                engine.sourceTier === 'LLM (Auth Error)' ||
-                engine.sourceTier === 'Baidu (Auth Error)' ||
-                engine.sourceTier === 'DeepL (Auth Error)' ||
-                engine.translated.includes('API Key 无效') ||
-                engine.translated.includes('无效或未授权') ||
-                engine.translated.includes('密钥错误');
-              const isQuotaError =
-                engine.sourceTier === 'LLM (Quota Error)' ||
-                engine.sourceTier === 'DeepL (Quota Error)' ||
-                engine.translated.includes('额度不足') ||
-                engine.translated.includes('频率超限') ||
-                engine.translated.includes('配额已用尽');
-              const isRetry =
-                engine.sourceTier === 'Online (Retry)' ||
-                engine.translated.includes('点击重试') ||
-                engine.translated.includes('网络连接超时');
-              const isGenerating =
-                engine.sourceTier === 'LLM (Generating)' ||
-                engine.translated.includes('精翻中');
+              const isConfigRequired = /config required|unconfigured/i.test(engine.sourceTier);
+              const isAuthError = /auth error/i.test(engine.sourceTier);
+              const isQuotaError = /quota error/i.test(engine.sourceTier);
+              const isRetry = engine.sourceTier === 'Online (Retry)';
+              const isGenerating = engine.sourceTier === 'LLM (Generating)';
               const isRetrying = !!retryingEngines[engine.engineName];
 
               return (

@@ -24,6 +24,12 @@ it('keeps the translator input and result when a screenshot is cancelled', async
   await waitFor(() => expect(screen.getByRole('textbox', { name: '原文输入' })).toBe(input));
   expect(input).toHaveValue('Keep my draft');
   expect(screen.getByText('保留草稿')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: '系统设置' }));
+  await screen.findByTestId('settings-workspace-sidebar');
+  expect(screen.queryByRole('textbox', { name: '原文输入' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '翻译器' }));
+  expect(screen.getByRole('textbox', { name: '原文输入' })).toBe(input);
+  expect(screen.getByText('保留草稿')).toBeVisible();
   await act(async () => { await new Promise(r => setTimeout(r, 400)); });
   expect(translate).toHaveBeenCalledTimes(requestCount);
 });

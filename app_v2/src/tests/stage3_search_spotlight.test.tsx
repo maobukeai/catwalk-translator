@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import React from 'react';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { SearchPanel } from '../components/MainWindow/SearchPanel';
 import { SpotlightModal } from '../components/SpotlightModal';
 import { DEFAULT_SETTINGS } from '../services/defaultSettings';
 import * as tauriService from '../services/tauri';
 import { createMockIpcHarness, getActiveHarness } from './harness/tauriIpcMock';
-import type { TextQueryResponse } from '../services/types';
+import type { AiWordContext, TextQueryResponse } from '../services/types';
 
 describe('第 3 站方案 C：SearchPanel 语境副驾抽屉 & Spotlight 灵动胶囊测试', () => {
   const mockDetailResponse: TextQueryResponse = {
@@ -43,6 +43,49 @@ describe('第 3 站方案 C：SearchPanel 语境副驾抽屉 & Spotlight 灵动�
 
   afterEach(() => {
     cleanup();
+  });
+
+  it.each([true, false])('keeps the flash definition when the main lookup is empty (flash first: %s)', async (flashFirst) => {
+    let finishMain!: (value: TextQueryResponse) => void;
+    let finishFlash!: (value: Awaited<ReturnType<typeof tauriService.cmdTranslatePhrasesStyled>>) => void;
+    vi.spyOn(tauriService, 'cmdQueryText').mockImplementation(() => new Promise((resolve) => { finishMain = resolve; }));
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockImplementation(() => new Promise((resolve) => { finishFlash = resolve; }));
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    render(<SearchPanel settings={DEFAULT_SETTINGS} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Principled BSDF' }));
+    const provisional = [{ original: 'Principled BSDF', translated: '快译释义', sourceTier: 'Bing' }];
+    if (flashFirst) await act(async () => finishFlash(provisional));
+    await act(async () => finishMain({ original: 'Principled BSDF', wordDetail: null, results: [] }));
+    if (!flashFirst) {
+      expect(screen.getByRole('alert')).toHaveTextContent('没有找到可用释义');
+      await act(async () => finishFlash(provisional));
+    }
+    expect(screen.getAllByText('快译释义').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows AI usage guidance only for the most recent lookup', async () => {
+    vi.spyOn(tauriService, 'cmdQueryText').mockImplementation(async (original) => ({ ...mockDetailResponse, original }));
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([]);
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    vi.spyOn(tauriService, 'cmdAddHistory').mockResolvedValue();
+    let finishFirst!: (context: AiWordContext) => void;
+    const load = vi.spyOn(tauriService, 'fetchAiWordContext')
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValue({ examples: [], collocations: [], usageTip: '当前词条的提示' });
+    render(<SearchPanel settings={{
+      ...DEFAULT_SETTINGS, enableLlmProgressiveRefine: false,
+      llmConfig: { provider: 'Ollama', model: 'example', apiKey: '', endpoint: 'http://localhost:11434' },
+    }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Principled BSDF' }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Normal Map' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('当前词条的提示');
+    await act(async () => finishFirst({ examples: [], collocations: [], usageTip: '上个词条的提示' }));
+    expect(screen.getByText('当前词条的提示')).toBeInTheDocument();
+    expect(screen.queryByText('上个词条的提示')).toBeNull();
   });
 
   it('SearchPanel 方案 C 支持折叠与重新展开右侧 AI 语境副驾抽屉，且保留主词头与多源对照', async () => {

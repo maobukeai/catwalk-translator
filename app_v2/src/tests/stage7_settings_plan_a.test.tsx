@@ -1,9 +1,10 @@
 import React from "react";
-import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { SettingsDashboard } from "../components/Settings/SettingsDashboard";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import { DEFAULT_SETTINGS } from "../services/defaultSettings";
+import * as ipc from "../services/tauri";
 
 describe("Stage 7 Plan A: SettingsDashboard Vision 左导右览控制中心", () => {
   beforeEach(() => {
@@ -74,5 +75,35 @@ describe("Stage 7 Plan A: SettingsDashboard Vision 左导右览控制中心", ()
 
     fireEvent.click(screen.getByRole("button", { name: "翻译通道" }));
     expect(screen.getByTestId("settings-sticky-header")).toHaveTextContent("在线引擎");
+  });
+
+  it("handles an OCR guide request when settings are already open", async () => {
+    const applied = vi.fn();
+    const { rerender } = render(<SettingsDashboard />);
+    rerender(<SettingsDashboard focusOcrModels onInitialApplied={applied} />);
+    expect(await screen.findByTestId("ocr-models-card")).toBeInTheDocument();
+    await waitFor(() => expect(applied).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps a WebDAV upload local when saving its new destination fails", async () => {
+    const desktop = vi.spyOn(ipc, "isTauri").mockReturnValue(true);
+    const write = vi.spyOn(ipc, "cmdSaveSettings").mockRejectedValue(new Error("disk full"));
+    const upload = vi.spyOn(ipc, "cmdWebdavUpload");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<SettingsDashboard initialCategory="backup" />);
+      fireEvent.change(screen.getByPlaceholderText("https://dav.jiangguoyun.com/dav/"), { target: { value: "https://backup.example.test" } });
+      fireEvent.change(screen.getByPlaceholderText("WebDAV 账号（邮箱）"), { target: { value: "test-user" } });
+      fireEvent.change(screen.getByPlaceholderText("坚果云请在网页端生成「应用密码」"), { target: { value: "test-password" } });
+      fireEvent.click(screen.getByRole("button", { name: "立即生成并上传" }));
+      expect(await screen.findByText("设置尚未保存，请重试")).toBeInTheDocument();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      desktop.mockRestore();
+      write.mockRestore();
+      upload.mockRestore();
+      consoleError.mockRestore();
+    }
   });
 });

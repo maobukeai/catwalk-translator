@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { AiChatPanel } from '../components/MainWindow/AiChatPanel';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import * as tauriService from '../services/tauri';
@@ -120,5 +120,45 @@ describe('AiChatPanel Full Suite', () => {
 
     fireEvent.click(screen.getByTitle('删除此条提问'));
     expect(screen.queryByTitle('复制提问')).not.toBeInTheDocument();
+  });
+
+  it('keeps the next stream active when a stopped request finishes late', async () => {
+    const pending: Array<(text: string) => void> = [];
+    vi.mocked(tauriService.cmdChatLlmStream).mockImplementation((_messages, _config, emit) => {
+      emit(pending.length ? '第二段' : '第一段');
+      return new Promise((resolve) => pending.push(resolve));
+    });
+    render(<AiChatPanel />);
+    const textarea = screen.getByRole('textbox');
+    const send = (value: string) => {
+      fireEvent.change(textarea, { target: { value } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    };
+    send('第一问');
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    send('第二问');
+    await act(async () => pending[0]('来自已停止请求的最终答复'));
+    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+    expect(screen.queryByText('来自已停止请求的最终答复')).toBeNull();
+    await act(async () => pending[1]('第二段完整回答'));
+    expect(screen.getByText('第二段完整回答')).toBeInTheDocument();
+    expect(screen.getByText('第一段')).toBeInTheDocument();
+  });
+
+  it('regenerates only the selected answer using its original context', async () => {
+    const stream = vi.mocked(tauriService.cmdChatLlmStream);
+    stream.mockResolvedValueOnce('原回答').mockResolvedValueOnce('第二个回答').mockResolvedValueOnce('新回答');
+    render(<AiChatPanel />);
+    for (const [question, answer] of [['第一问', '原回答'], ['第二问', '第二个回答']]) {
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: question } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await screen.findByText(answer);
+    }
+    fireEvent.click(screen.getAllByTitle('重新生成此回答')[0]);
+    await screen.findByText('新回答');
+    expect(stream.mock.calls[2][0]).toEqual([{ role: 'user', content: '第一问' }]);
+    expect(screen.queryByText('原回答')).toBeNull();
+    expect(screen.getByText('第二个回答')).toBeInTheDocument();
+    expect(screen.getAllByTitle('复制提问')).toHaveLength(2);
   });
 });

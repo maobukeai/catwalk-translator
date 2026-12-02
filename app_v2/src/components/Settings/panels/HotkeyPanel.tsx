@@ -14,7 +14,7 @@ import {
   cmdOfflineUninstall, cmdGetAutoStart, cmdSetAutoStart, cmdOpenQuickWindow,
 } from '../../../services/tauri';
 import type { OfflineEngineStatus } from '../../../services/tauri';
-import { normalizeHotkeyForCompare } from '../../../services/hotkeys';
+import { normalizeHotkeyForCompare, recordedKey } from '../../../services/hotkeys';
 import { buildCaptureEngineChoices, findEngineOption } from '../../../services/engineOptions';
 import { LlmProviderConfigCard } from './LlmProviderConfigCard';
 import { GlassSelect } from '../../Common/GlassSelect';
@@ -96,14 +96,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
       if (e.shiftKey) keys.push('Shift');
       if (e.metaKey) keys.push('Win');
 
-      let mainKey = e.key.toUpperCase();
-      if (e.code.startsWith('Key')) {
-        mainKey = e.code.replace('Key', '');
-      } else if (e.code.startsWith('Digit')) {
-        mainKey = e.code.replace('Digit', '');
-      } else if (e.code.startsWith('F') && e.code.length <= 4) {
-        mainKey = e.code;
-      }
+      const mainKey = recordedKey(e);
 
       if (mainKey && !['CONTROL', 'ALT', 'SHIFT', 'META'].includes(mainKey)) {
         if (!keys.includes(mainKey)) {

@@ -42,6 +42,7 @@ export const GlossaryPanel: React.FC = () => {
 
   const [entries, setEntries] = useState<UserGlossaryEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [operationError, setOperationError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [visibleCount, setVisibleCount] = useState(50);
@@ -79,11 +80,12 @@ export const GlossaryPanel: React.FC = () => {
   // 加载术语库
   const loadGlossary = async () => {
     setLoading(true);
+    setOperationError(null);
     try {
       const list = await cmdGetCustomGlossary();
       setEntries(list || []);
     } catch (err) {
-      console.error('Failed to load custom glossary:', err);
+      setOperationError(`读取术语库失败：${String(err)}`);
     } finally {
       setLoading(false);
     }
@@ -106,12 +108,12 @@ export const GlossaryPanel: React.FC = () => {
 
   // 过滤后的列表
   const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return entries.filter((e) => {
       if (selectedCategory !== 'all' && e.category !== selectedCategory) {
         return false;
       }
-      if (!searchQuery.trim()) return true;
-      const q = searchQuery.toLowerCase();
+      if (!q) return true;
       return (
         e.source.toLowerCase().includes(q) ||
         e.target.toLowerCase().includes(q) ||
@@ -123,6 +125,7 @@ export const GlossaryPanel: React.FC = () => {
 
   // 处理文件拖拽解析并导入
   const processFile = async (file: File) => {
+    if (isImporting) return;
     setIsImporting(true);
     setImportSummary(null);
     setImportError(null);
@@ -177,8 +180,8 @@ export const GlossaryPanel: React.FC = () => {
         for (let i = startRow; i < rawData.length; i++) {
           const row = rawData[i];
           if (!row || !Array.isArray(row)) continue;
-          const src = String(row[sourceCol] || '').trim();
-          const tgt = String(row[targetCol] || '').trim();
+          const src = String(row[sourceCol] ?? '').trim();
+          const tgt = String(row[targetCol] ?? '').trim();
           if (!src || !tgt) continue;
 
           const cat = categoryCol >= 0 ? String(row[categoryCol] || '').trim() : '通用';
@@ -216,7 +219,7 @@ export const GlossaryPanel: React.FC = () => {
       await loadGlossary();
     } catch (err: any) {
       console.error('Import error:', err);
-      setImportError(err?.message || '导入文件时发生错误');
+      setImportError(typeof err === 'string' ? err : err?.message || '导入文件时发生错误');
     } finally {
       setIsImporting(false);
     }
@@ -241,6 +244,7 @@ export const GlossaryPanel: React.FC = () => {
   const handleSaveEntry = async () => {
     if (!editEntry || !editEntry.source?.trim() || !editEntry.target?.trim()) return;
     setIsSavingEntry(true);
+    setOperationError(null);
     try {
       const entry: UserGlossaryEntry = {
         id: editEntry.id || `entry_${Date.now()}`,
@@ -254,7 +258,7 @@ export const GlossaryPanel: React.FC = () => {
       setEditEntry(null);
       await loadGlossary();
     } catch (err) {
-      console.error('Save entry failed:', err);
+      setOperationError(`保存词条失败：${String(err)}`);
     } finally {
       setIsSavingEntry(false);
     }
@@ -262,27 +266,30 @@ export const GlossaryPanel: React.FC = () => {
 
   // 删除单个条目
   const handleDeleteEntry = async (id: string) => {
+    setOperationError(null);
     try {
       await cmdDeleteCustomGlossaryEntry(id);
       setEntries((prev) => prev.filter((e) => e.id !== id));
     } catch (err) {
-      console.error('Delete entry failed:', err);
+      setOperationError(`删除词条失败：${String(err)}`);
     }
   };
 
   // 清空全部
   const handleClearAll = async () => {
+    setOperationError(null);
     try {
       await cmdClearCustomGlossary();
       setEntries([]);
       setShowClearConfirm(false);
     } catch (err) {
-      console.error('Clear glossary failed:', err);
+      setOperationError(`清空术语库失败：${String(err)}`);
     }
   };
 
   // 导出
   const handleExport = async (format: 'csv' | 'json') => {
+    setOperationError(null);
     try {
       const content = format === 'json' ? JSON.stringify(entries, null, 2) : await cmdExportCustomGlossary();
       const mime = format === 'json' ? 'application/json' : 'text/csv;charset=utf-8;';
@@ -296,7 +303,7 @@ export const GlossaryPanel: React.FC = () => {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
     } catch (err) {
-      console.error('Export failed:', err);
+      setOperationError(`导出失败：${String(err)}`);
     }
   };
 
@@ -326,7 +333,7 @@ export const GlossaryPanel: React.FC = () => {
         version: 0,
         decks: [],
         models: [],
-        message: err?.message || '连接失败',
+        message: typeof err === 'string' ? err : err?.message || '连接失败',
       });
     } finally {
       setCheckingAnki(false);
@@ -341,8 +348,15 @@ export const GlossaryPanel: React.FC = () => {
     });
   };
 
+  const errorNotice = operationError && (
+    <p role="alert" className="rounded-xl border border-rose-400/40 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300">
+      {operationError}
+    </p>
+  );
+
   return (
     <div className="space-y-6">
+      {!editEntry && !showClearConfirm && errorNotice}
       {/* 1. 头部介绍与术语库能力说明 */}
       <div
         className={`settings-glass-card p-5 ${
@@ -379,7 +393,7 @@ export const GlossaryPanel: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
             <button
               type="button"
-              onClick={() => setEditEntry({ source: '', target: '', category: '通用' })}
+              onClick={() => { setOperationError(null); setEditEntry({ source: '', target: '', category: '通用' }); }}
               className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-sm transition cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -645,7 +659,7 @@ export const GlossaryPanel: React.FC = () => {
             {entries.length > 0 && (
               <button
                 type="button"
-                onClick={() => setShowClearConfirm(true)}
+                onClick={() => { setOperationError(null); setShowClearConfirm(true); }}
                 className="flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-rose-500 hover:bg-rose-500/10 border border-rose-500/30 transition cursor-pointer"
                 title="清空全部自定义术语库"
               >
@@ -707,7 +721,7 @@ export const GlossaryPanel: React.FC = () => {
                       <div className="flex items-center justify-end space-x-1.5">
                         <button
                           type="button"
-                          onClick={() => setEditEntry({ ...entry })}
+                          onClick={() => { setOperationError(null); setEditEntry({ ...entry }); }}
                           className="p-1 rounded hover:bg-blue-500/10 text-blue-500 cursor-pointer"
                           title="编辑词条"
                         >
@@ -914,6 +928,7 @@ export const GlossaryPanel: React.FC = () => {
             </div>
 
             <div className="p-5 space-y-3.5 text-xs">
+              {errorNotice}
               <div className="space-y-1">
                 <label className="font-semibold text-slate-700 dark:text-zinc-300">
                   原词 (Source Term) *
@@ -1017,6 +1032,7 @@ export const GlossaryPanel: React.FC = () => {
               <AlertCircle className="h-5 w-5" />
               <span>清空全部术语库</span>
             </div>
+            {errorNotice}
             <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
               确定要清空全部 {entries.length} 条专业术语词库吗？此操作不可撤销，建议在清空前先导出备份。
             </p>

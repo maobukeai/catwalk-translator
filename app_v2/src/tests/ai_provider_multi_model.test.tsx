@@ -135,6 +135,18 @@ describe('AI Provider (1) ➔ Models (N) Architecture Test Suite', () => {
   });
 
   describe('useSettingsStore Provider & Multi-Model Actions', () => {
+    it('drops deleted credentials and stops routing to a provider when its last model is disabled', () => {
+      const store = useSettingsStore.getState();
+      const first = { ...defaultAiProviders[0], id: 'gateway-a', models: [{ id: 'model-a', modelId: 'chat', enabled: true }] };
+      const second = { ...defaultAiProviders[1], id: 'gateway-b', models: [{ id: 'model-b', modelId: 'chat', enabled: true }] };
+      store.setAiProviders([first, second]);
+      store.setActiveLlmConfig('model-a');
+      store.deleteAiProvider('gateway-a');
+      expect(useSettingsStore.getState().settings.llmConfig?.endpoint).toBe(second.endpoint);
+      store.toggleModelEnabled('gateway-b', 'chat');
+      expect(useSettingsStore.getState().settings.llmConfig).toBeNull();
+    });
+
     it('updateAiProvider updates credentials and immediately synchronizes to llmConfigs', () => {
       const store = useSettingsStore.getState();
       store.updateAiProvider('provider-deepseek', {

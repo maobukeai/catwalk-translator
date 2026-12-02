@@ -82,7 +82,8 @@ fn test_m3_query_text_detail_word_card() {
         assert!(res.word_detail.is_some());
         let detail = res.word_detail.unwrap();
         assert!(detail.definition.contains("Nanite"));
-        assert!(!detail.examples.is_empty());
+        // 无真实词典例句时不得伪造虚假英文模板例句
+        assert!(detail.examples.is_empty());
         assert!(!res.results.is_empty());
     });
 }
@@ -99,7 +100,7 @@ fn test_m3_query_text_detail_chinese_suppresses_phonetics() {
         assert_eq!(detail.phonetic_us, "");
         assert_eq!(detail.phonetic_uk, "");
         assert_eq!(detail.pos, "常用词条 / 表达");
-        assert!(detail.examples.iter().any(|ex| ex.contains("你好")));
+        assert!(detail.examples.is_empty());
     });
 }
 

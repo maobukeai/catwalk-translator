@@ -127,7 +127,17 @@ export function PinChatView({
 }: PinChatViewProps) {
   const { isLight: hookIsLight } = useAppTheme();
   const isLight = propIsLight ?? hookIsLight;
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PIN_CHAT_SESSION_KEY) || "[]");
+      return Array.isArray(saved) ? saved.filter(m =>
+        m && typeof m.id === "string" && typeof m.content === "string" &&
+        (m.role === "assistant" || m.role === "user")
+      ) : [];
+    } catch {
+      return [];
+    }
+  });
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [streamingId, setStreamingId] = useState<string | null>(null);
@@ -136,10 +146,9 @@ export function PinChatView({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [collapsedReasoning, setCollapsedReasoning] = useState<Record<string, boolean>>({});
 
-  const abortRef = useRef(false);
+  const requestIdRef = useRef(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const initializedRef = useRef(false);
 
   const curSettings = useSettingsStore((s) => s.settings);
   const setLlmConfig = useSettingsStore((s) => s.setLlmConfig);
@@ -179,25 +188,10 @@ export function PinChatView({
 
   const isCurrentConfigured = activeLlm ? isModelConfigured(activeLlm) : false;
 
-  // 挂载时从 localStorage 读取会话历史
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(PIN_CHAT_SESSION_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setMessages(parsed);
-        }
-      }
-    } catch {
-      // 容错降级
-    }
-    initializedRef.current = true;
-  }, []);
+  useEffect(() => () => { ++requestIdRef.current; }, []);
 
   // 消息变更时持久化至 localStorage
   useEffect(() => {
-    if (!initializedRef.current) return;
     try {
       if (messages.length === 0) {
         localStorage.removeItem(PIN_CHAT_SESSION_KEY);
@@ -270,7 +264,7 @@ export function PinChatView({
       if (!textToSend) setInput("");
       setIsLoading(true);
       setStreamingId(aiMsgId);
-      abortRef.current = false;
+      const requestId = ++requestIdRef.current;
 
       // 准备发往 LLM 的对话上下文
       const effectiveMsgs = [...messages, userMsg];
@@ -323,19 +317,20 @@ export function PinChatView({
 
         try {
           replyText = await cmdChatLlmStream(apiMessages, activeLlm, (delta, reasoning) => {
-            if (abortRef.current) return;
+            if (requestId !== requestIdRef.current) return;
             if (delta) pendingDelta += delta;
             if (reasoning) pendingReasoning += reasoning;
             flushDelta();
           });
+          if (requestId !== requestIdRef.current) return;
           flushDelta(true);
         } catch (streamErr) {
-          if (abortRef.current) return;
+          if (requestId !== requestIdRef.current) return;
           console.warn("Streaming failed in pin chat, falling back to non-stream:", streamErr);
           replyText = await cmdChatLlm(apiMessages, activeLlm);
         }
 
-        if (abortRef.current) return;
+        if (requestId !== requestIdRef.current) return;
 
         // 如果包含 <think> 思考标签，拆分出思路文本
         let finalContent = replyText;
@@ -358,7 +353,7 @@ export function PinChatView({
           )
         );
       } catch (err) {
-        if (!abortRef.current) {
+        if (requestId === requestIdRef.current) {
           console.error("Pin chat error:", err);
           setMessages((prev) =>
             prev.map((m) =>
@@ -372,8 +367,10 @@ export function PinChatView({
           );
         }
       } finally {
-        setIsLoading(false);
-        setStreamingId(null);
+        if (requestId === requestIdRef.current) {
+          setIsLoading(false);
+          setStreamingId(null);
+        }
       }
     },
     [input, isLoading, activePresetId, activeLlm, messages]
@@ -381,23 +378,25 @@ export function PinChatView({
 
   // 中断生成
   const handleStop = useCallback(() => {
-    abortRef.current = true;
+    ++requestIdRef.current;
     setIsLoading(false);
     setStreamingId(null);
   }, []);
 
   // 清空对话
   const handleClear = useCallback(() => {
+    handleStop();
     setMessages([]);
-    localStorage.removeItem(PIN_CHAT_SESSION_KEY);
     if (onClearContextTerm) onClearContextTerm();
-  }, [onClearContextTerm]);
+  }, [handleStop, onClearContextTerm]);
 
   // 复制单条消息
-  const handleCopyMessage = useCallback((text: string, msgId: string) => {
-    navigator.clipboard.writeText(text).catch(() => undefined);
-    setCopiedMsgId(msgId);
-    setTimeout(() => setCopiedMsgId((curr) => (curr === msgId ? null : curr)), 1500);
+  const handleCopyMessage = useCallback(async (text: string, msgId: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId((curr) => (curr === msgId ? null : curr)), 1500);
+    } catch { setCopiedMsgId(null); }
   }, []);
 
   // 删除单条消息

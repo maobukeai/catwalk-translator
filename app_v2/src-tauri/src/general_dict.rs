@@ -65,6 +65,7 @@ type DictMap = HashMap<String, (String, Vec<String>)>;
 
 /// 内存词典：None = 未安装或未加载；首次查询时惰性加载
 static DICT: OnceLock<RwLock<Option<DictMap>>> = OnceLock::new();
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn dict_cell() -> &'static RwLock<Option<DictMap>> {
     DICT.get_or_init(|| RwLock::new(None))
@@ -75,6 +76,8 @@ fn ensure_loaded(app: &tauri::AppHandle) {
     if dict_cell().read().map(|c| c.is_some()).unwrap_or(false) {
         return;
     }
+    let Ok(mut cell) = dict_cell().write() else { return };
+    if cell.is_some() { return; }
     let path = cache_path(app);
     if !path.exists() {
         return;
@@ -95,9 +98,7 @@ fn ensure_loaded(app: &tauri::AppHandle) {
             ),
         );
     }
-    if let Ok(mut cell) = dict_cell().write() {
-        *cell = Some(map);
-    }
+    *cell = Some(map);
 }
 
 /// 词典查询（大小写不敏感；未安装/未命中返回 None）
@@ -107,6 +108,15 @@ pub fn lookup(app: &tauri::AppHandle, word: &str) -> Option<GeneralDictHit> {
         return None;
     }
     ensure_loaded(app);
+    lookup_loaded(w)
+}
+
+/// 仅查询已加载到内存的 ECDICT 词典（无需 AppHandle）。
+pub fn lookup_loaded(word: &str) -> Option<GeneralDictHit> {
+    let w = word.trim();
+    if w.is_empty() || w.split_whitespace().count() > 3 {
+        return None;
+    }
     let cell = dict_cell().read().ok()?;
     let map = cell.as_ref()?;
     let key = w.to_lowercase();
@@ -137,9 +147,14 @@ pub async fn cmd_general_dict_status(app: tauri::AppHandle) -> Result<GeneralDic
 
 #[tauri::command]
 pub async fn cmd_general_dict_uninstall(app: tauri::AppHandle) -> Result<(), String> {
-    let _ = std::fs::remove_file(cache_path(&app));
-    let _ = std::fs::remove_file(meta_path(&app));
-    if let Ok(mut cell) = dict_cell().write() {
+    let _operation = INSTALL_LOCK.try_lock().map_err(|_| "词典操作正在进行，请稍后再试")?;
+    let mut cell = dict_cell().write().map_err(|e| e.to_string())?;
+    for path in [cache_path(&app), meta_path(&app)] {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("移除 {} 失败: {error}", path.display()));
+            }
+        }
         *cell = None;
     }
     Ok(())
@@ -169,6 +184,7 @@ pub async fn cmd_general_dict_install(
 ) -> Result<GeneralDictStatus, String> {
     use futures_util::StreamExt;
 
+    let _operation = INSTALL_LOCK.try_lock().map_err(|_| "词典操作正在进行，请稍后再试")?;
     let temp_csv = std::env::temp_dir().join(format!("ecdict_{}.csv", std::process::id()));
 
     // ── 阶段 1：流式下载完整 CSV（63MB，进度实时上报，支持国内镜像故障转移） ──
@@ -288,8 +304,9 @@ pub async fn cmd_general_dict_install(
                     break;
                 }
             }
-            let json = serde_json::to_string(&entries).map_err(|e| format!("序列化缓存失败: {}", e))?;
-            std::fs::write(&cache_file, json).map_err(|e| format!("写入缓存失败: {}", e))?;
+            if entries.is_empty() { return Err("下载的词典没有有效词条，请重试".into()); }
+            let json = serde_json::to_vec(&entries).map_err(|e| format!("序列化缓存失败: {}", e))?;
+            crate::persistence::write_atomic(&cache_file, &json)?;
             Ok(entries.len())
         })
         .await
@@ -309,10 +326,7 @@ pub async fn cmd_general_dict_install(
         entries: count,
         installed_at: chrono_like_now(),
     };
-    let _ = std::fs::write(
-        meta_path(&app),
-        serde_json::to_string_pretty(&status).unwrap_or_default(),
-    );
+    crate::persistence::write_json(&meta_path(&app), &status)?;
 
     let _ = on_progress.send(DictProgress {
         downloaded: final_total,

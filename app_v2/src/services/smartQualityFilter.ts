@@ -1,4 +1,6 @@
-﻿/**
+﻿import { isSuccessfulLlmTier } from './pipelineDiagnostics';
+
+/**
  * 优质生词智能甄选引擎 (Smart Vocabulary Quality Filter)
  *
  * 自动识别真正具备学习与收藏价值的优质专业术语、行业表达与 AI 精翻短语，
@@ -71,11 +73,12 @@ export function evaluateTranslationQuality(
     return { isQuality: true, category: 'cg_term', reason: '行业专业词库精准命中' };
   }
 
-  // 3. 高优先级优质标准 ②：大模型 AI 深度润色精翻（包含 ✨ 且长度合理）
-  if (tier.includes('✨') || tier.includes('AI 精翻') || tier.includes('LLM')) {
+  // 3. 高优先级优质标准 ②：大模型 AI 深度润色精翻（严格要求成功 AI 档位，排除 Failed/Fallback）
+  if (isSuccessfulLlmTier(tier)) {
     const wordCount = orig.split(/\s+/).length;
-    // 短语或有学习价值的精练句子（2 ~ 12 个词）
-    if (wordCount >= 2 && wordCount <= 15) {
+    const cjkChars = (orig.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g) || []).length;
+    const nonSpaceLen = orig.replace(/\s+/g, '').length;
+    if ((wordCount >= 2 && wordCount <= 15) || (cjkChars >= 3 && nonSpaceLen >= 4 && nonSpaceLen <= 40)) {
       return { isQuality: true, category: 'ai_refined', reason: 'AI 深度精翻高价值短语' };
     }
   }

@@ -156,8 +156,10 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
   const matrixSlider = useSlidingIndicator<HTMLDivElement>(matrixFilter, [isLight]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     onUpdateDownloadProgress((p) => {
+      if (disposed) return;
       setDownloadProgress(p);
       if (p.stage === "installing") {
         setDownloadStatus("下载完成，正在自动覆盖升级并重启...");
@@ -166,9 +168,11 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
         setIsDownloadingUpdate(false);
       }
     }).then((u) => {
-      unlisten = u;
+      if (disposed) u();
+      else unlisten = u;
     }).catch(() => {});
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -198,9 +202,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
     if (!updateResult?.latest) return;
     const assets = updateResult.latest.assets || [];
     // 优先选择 Windows 安装包 (.exe)
-    const setupAsset =
-      assets.find((a) => a.name.toLowerCase().endsWith("-setup.exe") || a.name.toLowerCase().endsWith(".exe")) ||
-      assets[0];
+    const setupAsset = assets.find((a) => a.name.toLowerCase().endsWith("-setup.exe"));
 
     const targetUrl = setupAsset?.url || updateResult.latest.download_url;
     if (!targetUrl || !targetUrl.startsWith("http")) {
@@ -220,7 +222,10 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
 
     const isSilent = useSettingsStore.getState().settings.autoSilentUpdate ?? false;
     try {
-      await cmdDownloadAndInstallUpdate(targetUrl, isSilent);
+      await cmdDownloadAndInstallUpdate(targetUrl, isSilent, {
+        sha256: setupAsset?.sha256 ?? updateResult.latest.sha256,
+        expectedSize: setupAsset?.size,
+      });
       setDownloadStatus(isSilent ? "正在全自动静默安装并重启..." : "安装程序已启动，正在关闭当前应用进行升级...");
     } catch (err) {
       setDownloadStatus(null);

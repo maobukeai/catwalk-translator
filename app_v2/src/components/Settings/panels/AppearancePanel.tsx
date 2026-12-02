@@ -36,6 +36,7 @@ const DEFAULT_APPEARANCE_FALLBACK: AppearanceSettings = {
 
 /** 外观与个性化：主题、磨砂玻璃、透明度、字体 */
 export const AppearancePanel: React.FC = () => {
+  const [geometryError, setGeometryError] = useState<string | null>(null);
   const { isLight } = useAppTheme();
   const {
     settings,
@@ -404,10 +405,11 @@ export const AppearancePanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={async () => {
+                    setGeometryError(null);
                     try {
                       await cmdResetWindowSize();
                     } catch (e) {
-                      console.warn('Reset window size failed:', e);
+                      setGeometryError(`恢复窗口尺寸失败：${String(e)}`);
                     }
                   }}
                   className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border shadow-xs transition-colors cursor-pointer ${
@@ -421,6 +423,7 @@ export const AppearancePanel: React.FC = () => {
                   <span>恢复默认尺寸 (960×720)</span>
                 </button>
               </div>
+              {geometryError && <p role="alert" className="text-xs text-rose-500">{geometryError}</p>}
             </div>
           </div>
         </div>

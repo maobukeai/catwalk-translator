@@ -128,6 +128,26 @@ describe('OcrModelsCard (v6 Small / Tiny / Medium)', () => {
     await waitFor(() => expect(useSettingsStore.getState().settings.ocrVersion).toBe('v6m'));
   });
 
+  it('refreshes completed files after a later batch download fails', async () => {
+    const models = STATUS.map((m) => ({ ...m, installed: false }));
+    (getActiveHarness()!.invokeMock as any).mockImplementation(async (cmd: string, args: { id?: string }) => {
+      if (cmd === 'cmd_offline_models_status') return models.map((m) => ({ ...m }));
+      if (cmd === 'cmd_get_active_ocr_version') return 'v6';
+      if (cmd === 'cmd_download_offline_model') {
+        if (args.id === 'ppocrv6-rec') throw new Error('镜像不可用');
+        models.find((m) => m.id === args.id)!.installed = true;
+        return true;
+      }
+    });
+    render(<OcrModelsCard />);
+    await screen.findByTestId('ocr-status-ppocrv6-det');
+    expect(screen.queryByText('当前默认并使用')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '一键下载整套' }));
+    expect(await screen.findByText('镜像不可用')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('ocr-status-ppocrv6-det')).toHaveTextContent('已安装'));
+    expect(screen.getByTestId('ocr-status-ppocrv6-rec')).toHaveTextContent('未下载');
+  });
+
   it('can re-enable the already selected model when WinRT was forced', async () => {
     const calls = wireStatus(STATUS.map((m) => ({ ...m, installed: true })));
     act(() => {

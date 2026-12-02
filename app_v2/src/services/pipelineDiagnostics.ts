@@ -1,4 +1,5 @@
 import type { OverlayBlock, TranslationResult } from './types';
+import { isTranslationFailure } from './translationStatus';
 
 export interface PipelineDiagnosticsData {
   captureMs?: number;
@@ -53,8 +54,7 @@ export function shouldRefineCandidate(block: Pick<OverlayBlock, 'original' | 'so
 
 /** Rust preserves the original text on total failure; that is not a success. */
 export function hasUsableTranslation(result: Pick<TranslationResult, 'translated' | 'sourceTier'> | null | undefined): boolean {
-  if (!result?.translated?.trim()) return false;
-  return !/翻译失败|untranslated|auth error|quota error|config required|online \(retry\)|online \(unconfigured\)/i.test(result.sourceTier || '');
+  return !!result && !isTranslationFailure(result.translated || '', result.sourceTier);
 }
 
 export function summarizeTranslationSources(blocks: Pick<OverlayBlock, 'sourceTier' | 'translationFailed'>[]): Array<{ name: string; count: number }> {

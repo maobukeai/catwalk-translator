@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bot, RotateCcw, Power, Trash2, Plus, Eye, EyeOff, Check,
   Star, Sparkles, Server, CheckCircle2, AlertCircle, Layers
@@ -49,6 +49,11 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
   const [newModelId, setNewModelId] = useState('');
   const [newModelDisplayName, setNewModelDisplayName] = useState('');
   const [selectedRemoteModel, setSelectedRemoteModel] = useState('');
+  useEffect(() => {
+    setSelectedRemoteModel('');
+    setNewModelId('');
+    setNewModelDisplayName('');
+  }, [currentProvider?.id, currentProvider?.endpoint]);
   const [showAddProviderModal, setShowAddProviderModal] = useState(false);
   const [showTemplateMenu, setShowTemplateMenu] = useState(false);
   const [customProvName, setCustomProvName] = useState('');
@@ -73,7 +78,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
   };
 
   const handleAddRemoteModel = () => {
-    if (!selectedRemoteModel) return;
+    if (!fetchedModels.includes(selectedRemoteModel)) return;
     handleAddModelToCurrentProvider(selectedRemoteModel);
     setSelectedRemoteModel('');
   };
@@ -117,7 +122,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
           <button
             type="button"
             onClick={handleFetchModels}
-            disabled={isFetchingModels || !currentProvider || !currentProvider.endpoint}
+            disabled={isFetchingModels || isTestingLlm || !currentProvider?.endpoint}
             className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40 transition flex items-center gap-1.5 cursor-pointer ${
               isLight
                 ? 'bg-slate-100 border-slate-300 text-blue-700 hover:bg-slate-200'
@@ -132,7 +137,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
           <button
             type="button"
             onClick={handleTestLlmConnection}
-            disabled={isTestingLlm || !currentProvider || !currentProvider.endpoint}
+            disabled={isTestingLlm || isFetchingModels || !currentProvider?.endpoint}
             className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40 transition flex items-center gap-1.5 cursor-pointer ${
               isLight
                 ? 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
@@ -291,7 +296,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                       key: 'configured',
                       label: '已配置服务商',
                       options: providers.map((p) => ({
-                        value: p.providerType || p.name,
+                        value: p.id,
                         label: p.name,
                       })),
                     },
@@ -312,11 +317,9 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                     <GlassSelect
                       ariaLabel="服务提供商"
                       selectTestId="provider-select"
-                      value={currentProvider.providerType || currentProvider.name}
+                      value={currentProvider.id}
                       groups={providerGroups}
-                      onChange={(val) =>
-                        handleProviderChange({ target: { value: val } } as React.ChangeEvent<HTMLSelectElement>)
-                      }
+                      onChange={handleProviderChange}
                       size="sm"
                       menuMinWidth={220}
                     />
@@ -658,7 +661,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                 <button
                   type="button"
                   onClick={handleAddRemoteModel}
-                  disabled={!selectedRemoteModel}
+                  disabled={!fetchedModels.includes(selectedRemoteModel)}
                   className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
                 >
                   + 挂载

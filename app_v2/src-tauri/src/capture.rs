@@ -443,8 +443,25 @@ pub fn capture_region_bmp(rect: PhysicalRect) -> Result<(Vec<u8>, u32, u32, f64)
             return Err("GetDC failed".to_string());
         }
 
+        let monitor_dpi_scale = {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let cx = rect.x + (rect.width as i32) / 2;
+            let cy = rect.y + (rect.height as i32) / 2;
+            let monitor = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+            let mut dpi_x: u32 = 96;
+            let mut _dpi_y: u32 = 96;
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut _dpi_y).is_ok()
+                && dpi_x >= 48
+            {
+                Some(dpi_x as f64 / 96.0)
+            } else {
+                None
+            }
+        };
         let dpi = GetDeviceCaps(screen_dc, LOGPIXELSX);
-        let scale_factor = (dpi as f64) / 96.0;
+        let scale_factor = monitor_dpi_scale.unwrap_or_else(|| (dpi as f64) / 96.0);
 
         let rx = rect.x;
         let ry = rect.y;
@@ -617,20 +634,28 @@ pub fn refresh_capture_region_quietly(hwnd_raw: isize, rect: PhysicalRect) -> Re
                 (vx, vy)
             };
 
-            // rect 传入的是相对于截屏 BMP 的局部坐标，转换为桌面屏幕物理绝对坐标
-            let screen_rect = PhysicalRect {
-                x: rect.x + vx,
-                y: rect.y + vy,
-                width: rect.width,
-                height: rect.height,
-            };
-
-            let (region_bmp, rw, rh, _sf) = capture_region_bmp(screen_rect)?;
             let (mut full_bmp, bmp_w, bmp_h, stored_scale) = get_latest_capture()
                 .ok_or_else(|| "No desktop capture available in memory".to_string())?;
 
+            // Clamp rect to [0, bmp_w) x [0, bmp_h) BEFORE mapping back to screen coords
+            // so negative rect.x/y never shift screen_rect vs copy_w.
             let rx = (rect.x.max(0) as u32).min(bmp_w);
             let ry = (rect.y.max(0) as u32).min(bmp_h);
+            let clamped_w = rect.width.min(bmp_w.saturating_sub(rx));
+            let clamped_h = rect.height.min(bmp_h.saturating_sub(ry));
+            if clamped_w == 0 || clamped_h == 0 {
+                return Ok(());
+            }
+
+            // rect 传入的是相对于截屏 BMP 的局部坐标，转换为桌面屏幕物理绝对坐标
+            let screen_rect = PhysicalRect {
+                x: (rx as i32) + vx,
+                y: (ry as i32) + vy,
+                width: clamped_w,
+                height: clamped_h,
+            };
+
+            let (region_bmp, rw, rh, _sf) = capture_region_bmp(screen_rect)?;
             let copy_w = rw.min(bmp_w.saturating_sub(rx));
 
             // Patch rows in place — both BMPs are top-down 32bpp with a 54-byte header

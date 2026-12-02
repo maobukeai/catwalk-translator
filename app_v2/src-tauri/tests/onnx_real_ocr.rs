@@ -1,24 +1,22 @@
 // Real-model integration test for the Rust-native ONNX OCR engine.
-// Requires the PP-OCRv6 Small models under src-tauri/models/ and runs the full
+// Requires the PP-OCRv6 Small models under CATWALK_OCR_MODELS_DIR or src-tauri/models/ and runs the full
 // det -> cls -> rec pipeline against a synthetic BMP. Marked #[ignore] so
 // normal `cargo test` runs skip it; run explicitly with:
 //
-//   cargo test --test onnx_real_model -- --ignored --nocapture
+//   cargo test --test onnx_real_ocr -- --ignored --nocapture
 
 #[test]
 #[ignore = "requires PP-OCRv6 Small onnx models on disk"]
 fn onnx_engine_recognizes_synthetic_bmp() {
-    // Skipped unless the models dir is present (CI / offline machines).
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let models = std::path::Path::new(&manifest).join("models");
-    if !models.join("ch_PP-OCRv6_det_infer.onnx").exists() {
-        eprintln!("[skip] ONNX models not found under {}", models.display());
-        return;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    if std::env::var_os("CATWALK_OCR_MODELS_DIR").is_none() {
+        std::env::set_var("CATWALK_OCR_MODELS_DIR", &fixtures);
     }
-    std::env::set_var("CATWALK_OCR_MODELS_DIR", &models);
+    assert!(app_v2_lib::onnx_ocr::resolve_models_dir_for_version("v6").is_some(),
+        "set CATWALK_OCR_MODELS_DIR to the directory containing the v6 Small models");
     app_v2_lib::onnx_ocr::set_active_version("v6");
 
-    let bmp = std::fs::read(models.join("test_image.bmp")).expect("test bitmap");
+    let bmp = std::fs::read(fixtures.join("test_image.bmp")).expect("test bitmap");
     let engine = app_v2_lib::onnx_ocr::OnnxOcrEngine::new();
     assert!(engine.ensure_loaded().is_ok(), "engine must load with models present");
 

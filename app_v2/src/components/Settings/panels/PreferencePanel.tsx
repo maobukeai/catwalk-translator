@@ -101,22 +101,30 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
 
   // 开机自启是 OS 级注册表/启动项状态（不存 settings.json），挂载时查询真实状态
   const [autoStartEnabled, setAutoStartEnabled] = useState(false);
+  const [autoStartBusy, setAutoStartBusy] = useState(true);
+  const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const ocrEngineSlider = useSlidingIndicator<HTMLDivElement>(settings.ocrEngine ?? 'auto', [isLight]);
   const primaryEngineSlider = useSlidingIndicator<HTMLDivElement>(settings.primaryTranslationEngine ?? 'auto', [isLight]);
   const closeActionSlider = useSlidingIndicator<HTMLDivElement>(settings.closeAction ?? 'ask', [isLight]);
   const miniCloseSlider = useSlidingIndicator<HTMLDivElement>(settings.miniWindowCloseAction ?? 'hide', [isLight]);
   useEffect(() => {
     let cancelled = false;
-    cmdGetAutoStart().then((v) => { if (!cancelled) setAutoStartEnabled(v); });
+    cmdGetAutoStart().then((v) => { if (!cancelled) setAutoStartEnabled(v); })
+      .catch((err) => { if (!cancelled) setAutoStartError(String(err)); })
+      .finally(() => { if (!cancelled) setAutoStartBusy(false); });
     return () => { cancelled = true; };
   }, []);
   const handleToggleAutoStart = async (enabled: boolean) => {
     setAutoStartEnabled(enabled);
+    setAutoStartBusy(true);
+    setAutoStartError(null);
     try {
       await cmdSetAutoStart(enabled);
     } catch (err) {
-      console.warn('设置开机自启失败:', err);
+      setAutoStartError(`设置开机自启失败：${String(err)}`);
       setAutoStartEnabled(!enabled);
+    } finally {
+      setAutoStartBusy(false);
     }
   };
 
@@ -678,6 +686,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                           <input
                             type="checkbox"
                             checked={autoStartEnabled}
+                            disabled={autoStartBusy}
                             onChange={(e) => { void handleToggleAutoStart(e.target.checked); }}
                             className="sr-only peer"
                             data-testid="autostart-toggle"
@@ -685,6 +694,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                           <div className="w-9 h-5 bg-zinc-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"></div>
                         </label>
                       </div>
+                      {autoStartError && <p role="alert" className="text-xs text-rose-500">{autoStartError}</p>}
 
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">

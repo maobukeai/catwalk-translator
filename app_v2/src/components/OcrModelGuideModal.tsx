@@ -67,28 +67,29 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
     };
   }, [checkedOnce, suppressed]);
 
-  const close = (forever: boolean) => {
+  const close = () => {
     setOpen(false);
-    if (forever && typeof window !== 'undefined') {
-      window.localStorage.setItem(DISMISS_KEY, '1');
+    if (dismissForever) {
+      try { window.localStorage.setItem(DISMISS_KEY, '1'); } catch { /* 本次会话仍可关闭 */ }
     }
   };
 
-  if (!open) return null;
+  if (!open || suppressed) return null;
 
   return (
     <div className="fixed inset-0 z-[500] flex items-center justify-center p-4" data-testid="ocr-model-guide">
-      <div className="vision-modal-backdrop absolute inset-0" onClick={() => close(false)} />
+      <div className="vision-modal-backdrop absolute inset-0" onClick={close} />
       <div
         className={`vision-modal-shell vision-modal-enter relative w-full max-w-md rounded-[26px] p-6 overflow-hidden ${
           isLight ? 'text-slate-800' : 'text-zinc-100'
         }`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby="ocr-guide-heading"
       >
         <button
           type="button"
-          onClick={() => close(false)}
+          onClick={close}
           className={`absolute top-4 right-4 p-1.5 rounded-full transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
             isLight ? 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700' : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
           }`}
@@ -104,7 +105,7 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)] mb-2">
             首次使用提示
           </div>
-          <h2 className="text-base font-bold leading-snug text-[var(--g-text-1)]">尚未安装本地 OCR 识别模型</h2>
+          <h2 id="ocr-guide-heading" className="text-base font-bold leading-snug text-[var(--g-text-1)]">尚未安装本地 OCR 识别模型</h2>
         </div>
 
         <div
@@ -145,7 +146,7 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
         <div className="mt-4 flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => close(dismissForever)}
+            onClick={close}
             className={`flex-1 px-4 py-2 rounded-full text-xs font-semibold border transition cursor-pointer active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
                 ? 'bg-white/85 border-slate-200/90 text-slate-600 hover:bg-white'
@@ -159,8 +160,7 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
             type="button"
             data-testid="ocr-guide-download"
             onClick={() => {
-              if (dismissForever && typeof window !== 'undefined') window.localStorage.setItem(DISMISS_KEY, '1');
-              setOpen(false);
+              close();
               onGoDownload();
             }}
             className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-[var(--accent)] to-indigo-600 text-white hover:brightness-110 transition cursor-pointer shadow-sm shadow-sky-500/20 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"

@@ -106,14 +106,14 @@ impl WebdavConn {
                     "创建远端目录 {} 失败：HTTP {} {}",
                     part,
                     status,
-                    truncate(&body, 200)
+                    crate::commands_chat::truncate_utf8(&body, 200)
                 ));
             }
         }
         Ok(())
     }
 
-    async fn propfind(&self, url: &str, depth: &str) -> Result<String, String> {
+    async fn propfind(&self, url: &str, depth: &str) -> Result<Vec<(String, u64, Option<String>)>, String> {
         let method = reqwest::Method::from_bytes(b"PROPFIND")
             .map_err(|e| format!("构造 PROPFIND 请求失败：{e}"))?;
         let resp = crate::translator::send_request_with_retry(|| {
@@ -132,7 +132,8 @@ impl WebdavConn {
             let body = resp.text().await.unwrap_or_default();
             return Err(webdav_status_error(status, &body));
         }
-        resp.text().await.map_err(|e| format!("读取响应失败：{e}"))
+        let body = resp.text().await.map_err(|e| format!("读取响应失败：{e}"))?;
+        parse_multistatus(&body)
     }
 
     async fn put(&self, url: &str, bytes: Vec<u8>) -> Result<(), String> {
@@ -194,15 +195,16 @@ impl WebdavConn {
     /// PROPFIND Depth:1 列出远端目录内容，过滤出本应用的备份 zip。
     async fn list(&self, remote_dir: &str) -> Result<Vec<RemoteBackupEntry>, String> {
         let url = join_url(&self.base_url, &[remote_dir]);
-        let body = self.propfind(&url, "1").await?;
+        let listing = self.propfind(&url, "1").await?;
         let mut entries = Vec::new();
-        for (href, size, modified) in parse_multistatus(&body) {
+        for (href, size, modified) in listing {
             // href 形如 /dav/MaobuTranslator/maobu_backup_....zip，取最后一段并解码
             let Some(raw_name) = href.rsplit('/').next() else {
                 continue;
             };
             let name = percent_decode(raw_name);
-            if name.starts_with(backup::BACKUP_FILE_PREFIX) && name.ends_with(".zip") {
+            if name.starts_with(backup::BACKUP_FILE_PREFIX) && name.ends_with(".zip")
+                && backup::sanitize_backup_name(&name).is_ok() {
                 entries.push(RemoteBackupEntry {
                     name,
                     size_bytes: size,
@@ -216,11 +218,12 @@ impl WebdavConn {
 }
 
 /// 解析 WebDAV multistatus XML（忽略命名空间前缀，按本地标签名匹配）。
-fn parse_multistatus(body: &str) -> Vec<(String, u64, Option<String>)> {
+fn parse_multistatus(body: &str) -> Result<Vec<(String, u64, Option<String>)>, String> {
     let mut out = Vec::new();
-    let Ok(doc) = roxmltree::Document::parse(body) else {
-        return out;
-    };
+    let doc = roxmltree::Document::parse(body).map_err(|e| format!("WebDAV 返回无效的 XML：{e}"))?;
+    if doc.root_element().tag_name().name() != "multistatus" {
+        return Err("服务地址未返回 WebDAV 目录，请检查 WebDAV 地址和登录状态".into());
+    }
     for response in doc.descendants().filter(|n| n.tag_name().name() == "response") {
         let mut href: Option<String> = None;
         let mut size: u64 = 0;
@@ -243,7 +246,7 @@ fn parse_multistatus(body: &str) -> Vec<(String, u64, Option<String>)> {
             out.push((href, size, modified));
         }
     }
-    out
+    Ok(out)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -265,14 +268,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max])
-    }
-}
-
 fn webdav_network_error(e: reqwest::Error) -> String {
     if e.is_timeout() {
         "连接 WebDAV 服务器超时，请检查网络或代理设置".to_string()
@@ -286,9 +281,9 @@ fn webdav_network_error(e: reqwest::Error) -> String {
 fn webdav_status_error(status: u16, body: &str) -> String {
     match status {
         401 => "认证失败（HTTP 401）：请核对 WebDAV 账号与应用密码（坚果云需使用「应用密码」而非登录密码）".to_string(),
-        403 => format!("无权限访问（HTTP 403）：请确认账号对该目录有读写权限 {body}"),
+        403 => format!("无权限访问（HTTP 403）：请确认账号对该目录有读写权限 {}", crate::commands_chat::truncate_utf8(body, 300)),
         404 => "远端路径不存在（HTTP 404）：请检查服务地址与远端目录".to_string(),
-        _ => format!("WebDAV 服务器返回 HTTP {status}：{}", truncate(body, 300)),
+        _ => format!("WebDAV 服务器返回 HTTP {status}：{}", crate::commands_chat::truncate_utf8(body, 300)),
     }
 }
 
@@ -375,14 +370,14 @@ fn update_webdav_state(
 
 /// 以文件名中的 YYYYMMDD 计算备份距今的天数。
 fn filename_age_days(name: &str, today_days: i64) -> Option<i64> {
-    let digits = name.trim_start_matches(backup::BACKUP_FILE_PREFIX);
-    if digits.len() < 8 {
-        return None;
-    }
-    let y: i64 = digits[0..4].parse().ok()?;
+    let digits = name.strip_prefix(backup::BACKUP_FILE_PREFIX)?.get(..8)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let y: i64 = digits[..4].parse().ok()?;
     let m: u32 = digits[4..6].parse().ok()?;
-    let d: u32 = digits[6..8].parse().ok()?;
-    Some(today_days - backup::days_from_civil(y, m, d))
+    let d: u32 = digits[6..].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None; }
+    let days = backup::days_from_civil(y, m, d);
+    (backup::civil_from_days(days) == (y, m, d)).then_some(today_days - days)
 }
 
 fn today_days() -> i64 {
@@ -513,4 +508,28 @@ pub async fn cmd_webdav_delete(
     let remote_dir = cfg.remote_dir.clone().unwrap_or_default();
     conn.delete(&conn.remote_file_url(&remote_dir, &name))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_remote_files_are_excluded_from_retention() {
+        let today = backup::days_from_civil(2024, 3, 1);
+        let age = |date| filename_age_days(&format!("{}{date}_120000.zip", backup::BACKUP_FILE_PREFIX), today);
+        assert_eq!(age("20240229"), Some(1));
+        for date in ["2024旧备份", "20240300", "20230229", "20240431", "20241301"] {
+            assert_eq!(age(date), None);
+        }
+    }
+
+    #[test]
+    fn webdav_responses_require_a_directory_listing() {
+        assert!(parse_multistatus("<html>login</html>").is_err());
+        assert!(parse_multistatus("<invalid").is_err());
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a.zip</d:href></d:response></d:multistatus>"#;
+        assert_eq!(parse_multistatus(xml).unwrap(), [("/a.zip".to_string(), 0, None)]);
+        assert!(webdav_status_error(500, &format!("x{}", "错".repeat(105))).ends_with("..."));
+    }
 }

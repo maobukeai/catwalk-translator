@@ -338,6 +338,13 @@ pub fn recognize_bmp(bmp: &[u8]) -> Result<OcrResult, String> {
     engine.recognize_bmp(bmp)
 }
 
+/// Lightweight recognition helper for local rescue sub-crops (skips nested
+/// post-reviews and secondary ensemble cold-loads).
+pub fn recognize_bmp_plain(bmp: &[u8]) -> Result<OcrResult, String> {
+    let engine = get_engine();
+    engine.recognize_bmp_plain(bmp)
+}
+
 fn ensemble_engine(version: &str) -> Option<&'static OnnxOcrEngine> {
     match normalize_version(version) {
         "v6" => Some(ENSEMBLE_V6_ENGINE.get_or_init(|| OnnxOcrEngine::new_for_version("v6"))),
@@ -741,7 +748,16 @@ impl OnnxOcrEngine {
 
     /// Run the full pipeline over a crop passed as 32bpp (BGRA) BMP bytes.
     pub fn recognize_bmp(&self, bmp: &[u8]) -> Result<OcrResult, String> {
-        let first = self.recognize_bmp_once(bmp);
+        self.recognize_bmp_with_mode(bmp, true)
+    }
+
+    /// Run DET + REC without nested toolbar/suspicious/ensemble post-reviews.
+    pub fn recognize_bmp_plain(&self, bmp: &[u8]) -> Result<OcrResult, String> {
+        self.recognize_bmp_with_mode(bmp, false)
+    }
+
+    fn recognize_bmp_with_mode(&self, bmp: &[u8], run_post_review: bool) -> Result<OcrResult, String> {
+        let first = self.recognize_bmp_once(bmp, run_post_review);
         let should_retry_cpu = matches!(self.accel_info().map(|info| info.ep), Some(Accelerator::DirectML))
             && first.as_ref().err().is_some_and(|error| {
                 error.contains("inference failed") || error.contains("output extract failed")
@@ -765,10 +781,10 @@ impl OnnxOcrEngine {
         if let Ok(mut status) = self.accel.lock() {
             *status = Some(info);
         }
-        self.recognize_bmp_once(bmp)
+        self.recognize_bmp_once(bmp, run_post_review)
     }
 
-    fn recognize_bmp_once(&self, bmp: &[u8]) -> Result<OcrResult, String> {
+    fn recognize_bmp_once(&self, bmp: &[u8], run_post_review: bool) -> Result<OcrResult, String> {
         self.ensure_loaded()?;
         let (w, h) = decode_bmp_size(bmp)?;
         if w == 0 || h == 0 {
@@ -839,7 +855,7 @@ impl OnnxOcrEngine {
         let vertical_rotated: Vec<(Vec<u8>, u32, u32)> = crops_all
             .iter()
             .filter_map(|(crop, cw, ch)| {
-                if *cw < *ch && !crop.is_empty() {
+                if (*ch as f32) >= (*cw as f32) * 1.6 && !crop.is_empty() {
                     let rot = rotate90_cw_bgr(crop, *cw, *ch);
                     Some((rot, *ch, *cw))
                 } else {
@@ -856,7 +872,7 @@ impl OnnxOcrEngine {
         let mut vert_iter = vertical_rotated.into_iter();
 
         for (crop, cw, ch) in crops_all {
-            let (final_crop, final_w, final_h) = if cw < ch {
+            let (final_crop, final_w, final_h) = if (ch as f32) >= (cw as f32) * 1.6 {
                 let (rot90, rw, rh) = vert_iter
                     .next()
                     .unwrap_or_else(|| (rotate90_cw_bgr(&crop, cw, ch), ch, cw));
@@ -940,17 +956,19 @@ impl OnnxOcrEngine {
         // important: a window title such as "Blender 5.2.1 LTS" is also wide
         // and shallow, but must remain intact; a dense CJK menu string such as
         // "文件编辑渲染窗口帮助" should be re-cut at real visual gutters.
-        blocks = refine_dense_toolbar_blocks(sessions, &bgr, img_w, img_h, blocks)?;
-        blocks = trim_edge_icons_and_tighten_boxes(sessions, &bgr, img_w, img_h, blocks)?;
-        let dense_toolbar = is_dense_toolbar_scene(&blocks);
-        if self.fixed_version.is_none() {
-            if dense_toolbar {
-                blocks = ensemble_dense_ui_blocks(bmp, &sessions.version, blocks);
-            } else {
-                blocks = review_suspicious_blocks(&bgr, img_w, img_h, &sessions.version, blocks);
+        if run_post_review {
+            blocks = refine_dense_toolbar_blocks(sessions, &bgr, img_w, img_h, blocks)?;
+            blocks = trim_edge_icons_and_tighten_boxes(sessions, &bgr, img_w, img_h, blocks)?;
+            let dense_toolbar = is_dense_toolbar_scene(&blocks);
+            if self.fixed_version.is_none() {
+                if dense_toolbar {
+                    blocks = ensemble_dense_ui_blocks(bmp, &sessions.version, blocks);
+                } else {
+                    blocks = review_suspicious_blocks(&bgr, img_w, img_h, &sessions.version, blocks);
+                }
             }
+            blocks = collapse_overlapping_ocr_blocks(blocks);
         }
-        blocks = collapse_overlapping_ocr_blocks(blocks);
 
         if timing {
             let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
@@ -2052,7 +2070,7 @@ fn run_detection(
     if max_side > DET_MAX_SIDE_LEN {
         ratio = DET_MAX_SIDE_LEN / max_side;
     } else if min_side < 48.0 {
-        ratio = (48.0 / min_side).clamp(1.0, 2.0);
+        ratio = (48.0 / min_side).clamp(1.0, 2.0).min(DET_MAX_SIDE_LEN / max_side);
     }
     let rw = (((w as f32 * ratio) / 32.0).round() as u32).max(1) * 32;
     let rh = (((h as f32 * ratio) / 32.0).round() as u32).max(1) * 32;
@@ -2254,8 +2272,8 @@ fn postprocess_db_for_version(
         // Map back into source image coordinates, clipped.
         let sx = ((ex0 as f32 / mw as f32) * src_w as f32).round() as i64;
         let sy = ((ey0 as f32 / mh as f32) * src_h as f32).round() as i64;
-        let sw = ((ex1 as f32 / mw as f32) * src_w as f32).round() as i64 - sx;
-        let sh = ((ey1 as f32 / mh as f32) * src_h as f32).round() as i64 - sy;
+        let sw = (((ex1 + 1) as f32 / mw as f32) * src_w as f32).round() as i64 - sx;
+        let sh = (((ey1 + 1) as f32 / mh as f32) * src_h as f32).round() as i64 - sy;
         let cx = sx.clamp(0, src_w as i64) as u32;
         let cy = sy.clamp(0, src_h as i64) as u32;
         let cw = sw.clamp(1, src_w as i64 - cx as i64) as u32;
@@ -2605,6 +2623,9 @@ fn recognize_prepared_batch(
                 let src = c * (h * w) + y * w;
                 let dst = b * (3 * plane) + c * plane + y * max_w;
                 scratch[dst..dst + w].copy_from_slice(&data[src..src + w]);
+                if w < max_w {
+                    scratch[dst + w..dst + max_w].fill(0.0);
+                }
             }
         }
     }
@@ -3364,6 +3385,28 @@ mod tests {
         assert!(!is_plausible_dropped_icon_prefix("16 个环境", "个环境", 0.99, 0.98));
         assert!(!is_plausible_dropped_icon_prefix("1. 网络与代理", "网络与代理", 0.99, 0.85));
         assert!(!is_plausible_dropped_icon_prefix("3 个选项", "个选项", 0.99, 0.96));
+    }
+
+    #[test]
+    fn test_narrow_strip_upscale_ratio_respects_det_max_side_len() {
+        // 窄长条截图 (e.g. 1200x20): min_side < 48 时，放大比例必须受 DET_MAX_SIDE_LEN / max_side 约束
+        let w = 1200u32;
+        let h = 20u32;
+        let min_side = w.min(h) as f32;
+        let max_side = w.max(h) as f32;
+        let ratio = (48.0 / min_side).clamp(1.0, 2.0).min(DET_MAX_SIDE_LEN / max_side);
+        assert!(max_side * ratio <= DET_MAX_SIDE_LEN + 0.01);
+        assert!((ratio - (DET_MAX_SIDE_LEN / 1200.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_vertical_rotation_threshold_requires_1_6x_aspect_ratio() {
+        // 单字或近似方框 (e.g. 20x26 -> 1.3x) 不触发竖排 90° 旋转，真正竖排 (20x40 -> 2.0x) 触发
+        let is_vertical = |cw: u32, ch: u32| (ch as f32) >= (cw as f32) * 1.6;
+        assert!(!is_vertical(20, 26));
+        assert!(!is_vertical(20, 30));
+        assert!(is_vertical(20, 32));
+        assert!(is_vertical(20, 48));
     }
 }
 

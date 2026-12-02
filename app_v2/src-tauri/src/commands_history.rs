@@ -9,6 +9,34 @@ pub const MAX_CAPTURE_SESSIONS: usize = 200;
 /// 生词本与查词历史最大上限（从 200 条大幅解封扩容至 2000 条）
 pub const MAX_HISTORY_CAPACITY: usize = 2000;
 
+fn insert_history(history: &mut Vec<HistoryItem>, mut item: HistoryItem) {
+    // A quick lookup and the main translator can save the same word concurrently.
+    if let Some(existing) = history.iter().find(|entry| entry.original == item.original) {
+        item.id = existing.id.clone();
+    }
+    history.retain(|entry| {
+        if entry.original == item.original {
+            item.is_favorite |= entry.is_favorite;
+            false
+        } else {
+            entry.id != item.id
+        }
+    });
+    history.insert(0, item);
+
+    // Evict the oldest temporary queries first. Explicitly saved words stay in the vocabulary.
+    if history.len() > MAX_HISTORY_CAPACITY {
+        let favorites = history.iter().filter(|entry| entry.is_favorite).count();
+        let mut temporary_slots = MAX_HISTORY_CAPACITY.saturating_sub(favorites);
+        history.retain(|entry| {
+            if entry.is_favorite { return true; }
+            if temporary_slots == 0 { return false; }
+            temporary_slots -= 1;
+            true
+        });
+    }
+}
+
 /// Persist a capture-translation session (id-deduped, newest first, capped at 200)
 /// so it can be replayed later from the vocabulary/history view.
 #[tauri::command]
@@ -80,26 +108,7 @@ pub async fn cmd_add_history(
         .lock()
         .map_err(|e| format!("Failed to lock history: {}", e))?;
     let mut lock = guard.clone();
-    lock.retain(|i| i.id != item.id);
-    lock.insert(0, item);
-
-    // 智能淘汰保护算法：当总数超过 2000 条时，优先从后往前剔除「未收藏」的最旧记录
-    // 用户收藏过星标 ⭐ 的生词终身保全，绝不误删！
-    if lock.len() > MAX_HISTORY_CAPACITY {
-        let mut to_remove = lock.len() - MAX_HISTORY_CAPACITY;
-        let mut idx = lock.len();
-        while idx > 0 && to_remove > 0 {
-            idx -= 1;
-            if !lock[idx].is_favorite {
-                lock.remove(idx);
-                to_remove -= 1;
-            }
-        }
-        // 如果未收藏项已全部剔除（全库收藏数仍大于 2000），才做硬截断兜底
-        if lock.len() > MAX_HISTORY_CAPACITY {
-            lock.truncate(MAX_HISTORY_CAPACITY);
-        }
-    }
+    insert_history(&mut lock, item);
     save_history_file(&app_handle, &lock)?;
     *guard = lock;
     Ok(())
@@ -249,6 +258,28 @@ pub async fn cmd_export_anki(items: Vec<HistoryItem>) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_queries_preserve_saved_words_and_their_ids() {
+        let word = |id: usize| HistoryItem {
+            id: id.to_string(),
+            original: format!("word {id}"),
+            translated: "译文".into(),
+            source_tier: "dict".into(),
+            timestamp: "12:00".into(),
+            is_favorite: true,
+        };
+        let mut history: Vec<_> = (0..MAX_HISTORY_CAPACITY).map(word).collect();
+        insert_history(&mut history, word(MAX_HISTORY_CAPACITY));
+        assert_eq!(history.len(), MAX_HISTORY_CAPACITY + 1);
+        let mut repeated = word(0);
+        repeated.id = "second-window".into();
+        repeated.is_favorite = false;
+        insert_history(&mut history, repeated);
+        assert_eq!(history.len(), MAX_HISTORY_CAPACITY + 1);
+        assert_eq!(history[0].id, "0");
+        assert!(history[0].is_favorite);
+    }
 
     #[test]
     fn test_batch_delete_and_favorite_logic() {

@@ -101,8 +101,11 @@ export const OcrModelsCard: React.FC = () => {
   const [isBatchDownloading, setIsBatchDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const initializedSelection = useRef(false);
+  const refreshSequence = useRef(0);
+  const localDownloads = useRef(new Set<string>());
 
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     try {
       const fetchedModels = await cmdOfflineModelsStatus();
       let activeVer: string = 'v6';
@@ -115,6 +118,7 @@ export const OcrModelsCard: React.FC = () => {
         activeVer = 'v6';
       }
 
+      if (sequence !== refreshSequence.current) return;
       setModels(fetchedModels || []);
 
       let cleanActive: OcrVersion = 'v6';
@@ -129,41 +133,27 @@ export const OcrModelsCard: React.FC = () => {
         initializedSelection.current = true;
       }
 
-      // If only one supported version is returned, show that version immediately.
-      // align activeVersion and selectedTab to that version so they are instantly visible.
-      if (fetchedModels && fetchedModels.length > 0) {
-        const versionsPresent = Array.from(
-          new Set(fetchedModels.map((m) => getModelVersion(m)).filter((v): v is OcrVersion => v !== null))
-        );
-        if (versionsPresent.length === 1) {
-          cleanActive = versionsPresent[0];
-          setSelectedTab(versionsPresent[0]);
-        } else {
-          const hasSelectedModels = fetchedModels.some(
-            (m) => getModelVersion(m) === selectedTab
-          );
-          if (!hasSelectedModels) {
-            setSelectedTab(cleanActive);
-          }
-        }
-      }
-
       setActiveVersion(cleanActive);
     } catch (err) {
-      console.warn('OCR model status failed:', err);
+      if (sequence === refreshSequence.current) setError(`读取模型状态失败：${String(err)}`);
     }
-  }, [selectedTab]);
+  }, []);
 
   useEffect(() => {
     void refresh();
     if (!isTauri()) return;
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     try {
       listen<{ modelId: string; received: number; total: number; done?: boolean }>(
         'model-download-progress',
         (event) => {
           const p = event.payload;
-          if (!p?.modelId) return;
+          if (!p?.modelId || disposed) return;
+          if (!localDownloads.current.has(p.modelId)) {
+            if (p.done) void refresh();
+            return;
+          }
           setProgress((prev) => ({
             ...prev,
             [p.modelId]: { received: p.received, total: p.total, done: p.done },
@@ -171,31 +161,44 @@ export const OcrModelsCard: React.FC = () => {
         }
       )
         .then((u) => {
-          unlisten = u;
+          if (disposed) u();
+          else unlisten = u;
         })
         .catch(() => {});
     } catch {
       // ignore
     }
     return () => {
+      disposed = true;
+      ++refreshSequence.current;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [refresh]);
 
-  const handleDownload = async (id: string) => {
-    setError(null);
+  const downloadFile = async (id: string) => {
+    localDownloads.current.add(id);
     setProgress((prev) => ({ ...prev, [id]: { received: 0, total: 0 } }));
     try {
-      await cmdDownloadOfflineModel(id);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message.slice(0, 120) : String(err));
+      const installed = await cmdDownloadOfflineModel(id);
+      if (!installed) throw new Error('模型正在下载，完成后会自动刷新');
     } finally {
+      localDownloads.current.delete(id);
       setProgress((prev) => {
         const next = { ...prev };
         delete next[id];
         return next;
       });
+    }
+  };
+
+  const handleDownload = async (id: string) => {
+    setError(null);
+    try {
+      await downloadFile(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      await refresh();
     }
   };
 
@@ -235,21 +238,12 @@ export const OcrModelsCard: React.FC = () => {
     setError(null);
     try {
       for (const m of toDownload) {
-        setProgress((prev) => ({ ...prev, [m.id]: { received: 0, total: 0 } }));
-        try {
-          await cmdDownloadOfflineModel(m.id);
-        } finally {
-          setProgress((prev) => {
-            const next = { ...prev };
-            delete next[m.id];
-            return next;
-          });
-        }
+        await downloadFile(m.id);
       }
-      await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      await refresh();
       setIsBatchDownloading(false);
     }
   };
@@ -258,7 +252,7 @@ export const OcrModelsCard: React.FC = () => {
   const activeTabInstalledCount = activeTabModels.filter((m) => m.installed).length;
   const isActiveTabFullyInstalled =
     activeTabModels.length > 0 && activeTabInstalledCount === activeTabModels.length;
-  const isCurrentTabActive = activeVersion === selectedTab && ocrEngine !== 'winrt';
+  const isCurrentTabActive = isActiveTabFullyInstalled && activeVersion === selectedTab && ocrEngine !== 'winrt';
   const versionTabSlider = useSlidingIndicator<HTMLDivElement>(selectedTab, [models.length, activeVersion]);
 
   const currentTabConfig =
@@ -300,7 +294,7 @@ export const OcrModelsCard: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => void refresh()}
+          onClick={() => { setError(null); void refresh(); }}
           className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 transition cursor-pointer hover:bg-white/5"
           title="刷新模型状态"
         >
@@ -441,7 +435,7 @@ export const OcrModelsCard: React.FC = () => {
           {!isActiveTabFullyInstalled && (
             <button
               type="button"
-              disabled={isBatchDownloading}
+              disabled={isBatchDownloading || activeTabModels.length === 0}
               onClick={() => void handleDownloadAll(selectedTab)}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-violet-600 hover:bg-violet-500 text-white transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
               title="仅下载 det + rec + cls；下载完成后可手动设为默认"

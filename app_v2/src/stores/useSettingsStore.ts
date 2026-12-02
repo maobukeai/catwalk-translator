@@ -31,6 +31,7 @@ interface SettingsState {
   initialSettings: AppSettings;
   isDirty: boolean;
   isLoading: boolean;
+  hasLoadedSettings: boolean;
   isSaving: boolean;
   toastMessage: string | null;
   toastKind: 'success' | 'error';
@@ -135,6 +136,15 @@ function checkIsDirty(current: AppSettings, initial: AppSettings): boolean {
   return JSON.stringify(current) !== JSON.stringify(initial);
 }
 
+function selectActiveModel(pool: LlmConfig[], previous?: LlmConfig | null): LlmConfig | null {
+  const enabled = pool.filter((config) => config.enabled !== false);
+  if (!previous) return enabled[0] ?? null;
+  return enabled.find((config) => config.model === previous.model && config.provider === previous.provider && config.endpoint === previous.endpoint)
+    ?? enabled.find((config) => config.model === previous.model && config.provider === previous.provider)
+    ?? enabled.find((config) => config.id && config.id === previous.id)
+    ?? enabled[0] ?? null;
+}
+
 let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const debouncedSaveSettings = (get: () => SettingsState) => {
@@ -149,6 +159,7 @@ const debouncedSaveSettings = (get: () => SettingsState) => {
 
 export const useSettingsStore = create<SettingsState>((set, get) => {
   let saveInFlight: Promise<void> | null = null;
+  let writingSnapshot: AppSettings | null = null;
   let saveRequested = false;
   let fetchEpoch = 0;
   /**
@@ -175,6 +186,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
   initialSettings: DEFAULT_SETTINGS,
   isDirty: false,
   isLoading: false,
+  hasLoadedSettings: false,
   isSaving: false,
   toastMessage: null,
   toastKind: 'success',
@@ -224,7 +236,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
         quickWindowHotkeyEnabled: fetched.quickWindowHotkeyEnabled ?? false,
         appearance: initialAppearance,
         aiProviders: providers,
-        llmConfig: fetched.llmConfig || fetchedPool[0] || null,
+        llmConfig: selectActiveModel(fetchedPool, fetched.llmConfig),
         llmConfigs: fetchedPool,
         overlayViewMode: fetched.overlayViewMode || 'cover',
         enableAabbAvoidance: fetched.enableAabbAvoidance !== undefined ? fetched.enableAabbAvoidance : true,
@@ -252,6 +264,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
         proxyBypassDomestic: fetched.proxyBypassDomestic ?? true,
         retryPreset: fetched.retryPreset || 'balanced',
         backupSettings: {
+          ...fetched.backupSettings,
           autoBackupEnabled: fetched.backupSettings?.autoBackupEnabled ?? false,
           intervalHours: fetched.backupSettings?.intervalHours ?? 24,
           maxLocalBackups: fetched.backupSettings?.maxLocalBackups ?? 10,
@@ -268,6 +281,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
         initialSettings: settingsWithAppearance,
         isDirty: false,
         isLoading: false,
+        hasLoadedSettings: true,
       });
     } catch (err) {
       console.error('Failed to fetch settings:', err);
@@ -280,34 +294,43 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       clearTimeout(saveDebounceTimer);
       saveDebounceTimer = null;
     }
+    if (saveInFlight) {
+      if (get().settings !== writingSnapshot) saveRequested = true;
+      return saveInFlight;
+    }
     saveRequested = true;
-    if (saveInFlight) return saveInFlight;
     const drain = async () => {
       set({ isSaving: true });
       try {
         while (saveRequested) {
           saveRequested = false;
           const snapshot = get().settings;
+          writingSnapshot = snapshot;
           try {
             // IPC writes cannot be cancelled. Serialize them so an older
             // request cannot replace newer settings on disk.
             await cmdSaveSettings(snapshot);
-            set((state) => ({
-              initialSettings: snapshot,
-              isDirty: checkIsDirty(state.settings, snapshot),
-              toastMessage: checkIsDirty(state.settings, snapshot) ? null : '设置已保存',
-              toastKind: 'success',
-            }));
+            set((state) => {
+              const isDirty = state.settings !== snapshot && checkIsDirty(state.settings, snapshot);
+              return {
+                initialSettings: snapshot,
+                isDirty,
+                toastMessage: isDirty ? null : '设置已保存',
+                toastKind: 'success',
+              };
+            });
           } catch (err) {
             console.error('Failed to save settings:', err);
             set({ isDirty: true, toastMessage: '设置保存失败，请重试', toastKind: 'error' });
           }
         }
       } finally {
+        saveInFlight = null;
+        writingSnapshot = null;
         set({ isSaving: false });
       }
     };
-    saveInFlight = drain().finally(() => { saveInFlight = null; });
+    saveInFlight = drain();
     return saveInFlight;
   },
 
@@ -444,37 +467,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
   },
 
   setAiProviders: (providers: AiProviderConfig[]) => {
-    const { settings, initialSettings } = get();
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(providers);
-    const enabledConfigs = synchronizedLlmConfigs.filter((c) => c.enabled !== false);
-    let newActive = settings.llmConfig;
-    if (newActive) {
-      const match = synchronizedLlmConfigs.find(
-        (c) => c.id === newActive?.id || (c.provider === newActive?.provider && c.model === newActive?.model)
-      );
-      if (match && match.enabled !== false) {
-        newActive = match;
-      } else {
-        newActive = enabledConfigs[0] || match || synchronizedLlmConfigs[0] || null;
-      }
-    } else if (synchronizedLlmConfigs.length > 0) {
-      newActive = enabledConfigs[0] || synchronizedLlmConfigs[0] || null;
-    }
-    const updated: AppSettings = {
-      ...settings,
+    const llmConfigs = flattenAiProvidersToLlmConfigs(providers);
+    applyPatch({
       aiProviders: providers,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: newActive,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+      llmConfigs,
+      llmConfig: selectActiveModel(llmConfigs, get().settings.llmConfig),
+    }, 'debounced');
   },
 
   updateAiProvider: (providerId: string, updates: Partial<AiProviderConfig>) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const updatedProviders = providers.map((p) => {
@@ -484,37 +486,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       return p;
     });
 
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const enabledConfigs = synchronizedLlmConfigs.filter((c) => c.enabled !== false);
-    let newActive = settings.llmConfig;
-    if (newActive) {
-      const match = synchronizedLlmConfigs.find(
-        (c) => c.id === newActive?.id || (c.provider === newActive?.provider && c.model === newActive?.model)
-      );
-      if (match && match.enabled !== false) {
-        newActive = match;
-      } else {
-        newActive = enabledConfigs[0] || match || synchronizedLlmConfigs[0] || null;
-      }
-    } else if (synchronizedLlmConfigs.length > 0) {
-      newActive = enabledConfigs[0] || synchronizedLlmConfigs[0];
-    }
-
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: newActive,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   addAiProvider: (provider: Partial<AiProviderConfig>) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const name = provider.name || provider.providerType || '自定义供应商';
@@ -531,48 +507,19 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     };
 
     const updatedProviders = [...providers, newProvider];
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: settings.llmConfig || synchronizedLlmConfigs[0] || null,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   deleteAiProvider: (providerId: string) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const updatedProviders = providers.filter((p) => p.id !== providerId);
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const enabledConfigs = synchronizedLlmConfigs.filter((c) => c.enabled !== false);
-    let newActive = settings.llmConfig;
-    if (updatedProviders.length === 0) {
-      newActive = null;
-    } else if (newActive && newActive.id && (newActive.id === providerId || newActive.id.startsWith(providerId))) {
-      newActive = enabledConfigs[0] || synchronizedLlmConfigs[0] || null;
-    }
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: newActive,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   addModelToProvider: (providerId: string, model: { modelId: string; displayName?: string; enabled?: boolean }) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const trimmedModelId = model.modelId.trim();
@@ -584,7 +531,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           return p;
         }
         const newModel: AiModelItem = {
-          id: trimmedModelId,
+          id: `${providerId}__${trimmedModelId}`,
           modelId: trimmedModelId,
           displayName: model.displayName?.trim() || trimmedModelId,
           enabled: model.enabled ?? true,
@@ -597,21 +544,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       return p;
     });
 
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   removeModelFromProvider: (providerId: string, modelId: string) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const updatedProviders = providers.map((p) => {
@@ -624,28 +561,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       return p;
     });
 
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const enabledConfigs = synchronizedLlmConfigs.filter((c) => c.enabled !== false);
-    let newActive = settings.llmConfig;
-    if (newActive && (newActive.model === modelId || (newActive.id && newActive.id.includes(modelId)))) {
-      newActive = enabledConfigs[0] || synchronizedLlmConfigs[0] || null;
-    }
-
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: newActive,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   toggleModelEnabled: (providerId: string, modelId: string) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const updatedProviders = providers.map((p) => {
@@ -663,37 +583,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       return p;
     });
 
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const enabledConfigs = synchronizedLlmConfigs.filter((c) => c.enabled !== false);
-    let newActive = settings.llmConfig;
-    if (newActive) {
-      const match = synchronizedLlmConfigs.find(
-        (c) => c.id === newActive?.id || (c.provider === newActive?.provider && c.model === newActive?.model)
-      );
-      if (match && match.enabled !== false) {
-        newActive = match;
-      } else {
-        newActive = enabledConfigs[0] || match || synchronizedLlmConfigs[0] || null;
-      }
-    } else if (synchronizedLlmConfigs.length > 0) {
-      newActive = enabledConfigs[0] || synchronizedLlmConfigs[0] || null;
-    }
-
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-      llmConfig: newActive,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   setDefaultModelForProvider: (providerId: string, modelId: string) => {
-    const { settings, initialSettings } = get();
+    const { settings } = get();
     const providers = settings.aiProviders || [];
 
     const updatedProviders = providers.map((p) => {
@@ -703,17 +597,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       return p;
     });
 
-    const synchronizedLlmConfigs = flattenAiProvidersToLlmConfigs(updatedProviders);
-    const updated: AppSettings = {
-      ...settings,
-      aiProviders: updatedProviders,
-      llmConfigs: synchronizedLlmConfigs,
-    };
-    set({
-      settings: updated,
-      isDirty: checkIsDirty(updated, initialSettings),
-    });
-    debouncedSaveSettings(get);
+    get().setAiProviders(updatedProviders);
   },
 
   setDefaultPreset: (preset: string) => applyPatch({ defaultPreset: preset }, 'none'),
@@ -1100,10 +984,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
 
   resetSettings: () => {
     const { initialSettings } = get();
+    if (saveDebounceTimer) {
+      clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = null;
+    }
     set({
       settings: initialSettings,
       isDirty: false,
     });
+    if (saveInFlight) void get().saveSettings();
   },
 
   setOverlayViewMode: (mode: 'cover' | 'tooltip' | 'panel') => applyPatch({ overlayViewMode: mode }),

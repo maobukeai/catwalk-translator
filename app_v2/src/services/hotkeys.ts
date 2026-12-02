@@ -1,3 +1,11 @@
+/** Names shared by the recorder, the web fallback and the native shortcut parser. */
+export function recordedKey(e: KeyboardEvent): string {
+  if (e.code?.startsWith('Key')) return e.code.slice(3);
+  if (e.code?.startsWith('Digit')) return e.code.slice(5);
+  if (e.key === ' ' || e.code === 'Space') return 'Space';
+  return e.code || e.key.toUpperCase();
+}
+
 /**
  * Shared hotkey string matching ("Ctrl+Alt+D", "Alt+Space", "F4", ...).
  * Used by both the App-level browser fallback listener and the CaptureOverlay
@@ -10,22 +18,19 @@ export function matchesHotkey(e: KeyboardEvent, hotkeyStr?: string): boolean {
   const needCtrl = parts.includes('CTRL') || parts.includes('CONTROL');
   const needAlt = parts.includes('ALT');
   const needShift = parts.includes('SHIFT');
-  const needWin = parts.includes('WIN') || parts.includes('META');
+  const winAliases = ['WIN', 'META', 'SUPER', 'CMD'];
+  const needWin = parts.some((part) => winAliases.includes(part));
 
   if (e.ctrlKey !== needCtrl) return false;
   if (e.altKey !== needAlt) return false;
   if (e.shiftKey !== needShift) return false;
   if (e.metaKey !== needWin) return false;
 
-  const keyParts = parts.filter((p) => !['CTRL', 'CONTROL', 'ALT', 'SHIFT', 'WIN', 'META'].includes(p));
-  if (keyParts.length === 0) return false;
+  const keyParts = parts.filter((p) => !['CTRL', 'CONTROL', 'ALT', 'SHIFT', ...winAliases].includes(p));
+  if (keyParts.length !== 1 || !keyParts[0]) return false;
 
   const targetKey = keyParts[0];
-  let pressedKey = e.key.toUpperCase();
-  if (e.code.startsWith('Key')) pressedKey = e.code.replace('Key', '');
-  else if (e.code.startsWith('Digit')) pressedKey = e.code.replace('Digit', '');
-
-  return pressedKey === targetKey || e.key.toUpperCase() === targetKey;
+  return recordedKey(e).toUpperCase() === targetKey || e.key.toUpperCase() === targetKey;
 }
 
 /**
@@ -38,6 +43,7 @@ export function normalizeHotkeyForCompare(hk: string): string {
     .split('+')
     .map((k) => k.trim().toLowerCase())
     .map((k) => (['meta', 'cmd', 'super'].includes(k) ? 'win' : k))
+    .map((k) => (k === 'control' ? 'ctrl' : k))
     .filter(Boolean)
     .sort((a, b) => {
       const ai = MODS.indexOf(a);

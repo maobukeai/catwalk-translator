@@ -187,7 +187,6 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
             let _ = win.show();
             let _ = win.set_focus();
             let _ = win.emit_to(PIN_QUICK_LABEL, "quick-window-triggered", ());
-            let _ = app.emit("trigger-quick-window", ());
             return Ok(());
         }
 
@@ -220,8 +219,6 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
 
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = win.emit_to(PIN_QUICK_LABEL, "quick-window-triggered", ());
-    let _ = app.emit("trigger-quick-window", ());
     Ok(())
 }
 

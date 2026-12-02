@@ -2,6 +2,41 @@
 //! (多端点兼容、鉴权注入、响应解析与密钥脱敏)。
 
 use crate::models::LlmConfig;
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
+
+static ACTIVE_CHAT_STREAMS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+
+fn active_chat_streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    ACTIVE_CHAT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StreamCancelGuard {
+    id: Option<String>,
+}
+
+impl Drop for StreamCancelGuard {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            if let Ok(mut map) = active_chat_streams().lock() {
+                map.remove(id);
+            }
+        }
+    }
+}
+
+/// 取消指定 stream_id 的后台 SSE 对话流，立即中断上游 HTTP 响应体读取，停止 Token 消耗。
+#[tauri::command]
+pub fn cmd_cancel_chat_stream(stream_id: String) {
+    if let Ok(map) = active_chat_streams().lock() {
+        if let Some(flag) = map.get(&stream_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Native Rust command to query /models endpoint over network bypassing WebView CORS restrictions.
 #[tauri::command]
@@ -118,7 +153,7 @@ pub async fn cmd_fetch_llm_models(
                 last_error = format!(
                     "网络请求无法连接到: {} ({})",
                     redact_secret(&final_url, &api_key),
-                    e
+                    e.without_url()
                 );
                 continue;
             }
@@ -129,7 +164,7 @@ pub async fn cmd_fetch_llm_models(
 
         if !status.is_success() {
             let err_body = res.text().await.unwrap_or_default();
-            let short_body = truncate_utf8(&err_body, 150);
+            let short_body = truncate_utf8(&redact_secret(&err_body, &api_key), 150);
             last_error = format!(
                 "HTTP {} 错误: {} (路径: {})",
                 status_code,
@@ -144,7 +179,7 @@ pub async fn cmd_fetch_llm_models(
             Err(e) => {
                 last_error = format!(
                     "接口返回无效 JSON ({}) 路径: {}",
-                    e,
+                    e.without_url(),
                     redact_secret(&final_url, &api_key)
                 );
                 continue;
@@ -200,7 +235,7 @@ pub async fn cmd_fetch_llm_models(
         } else {
             last_error = format!(
                 "接口 (200 OK) 返回成功但未找到模型字段。路径: {}",
-                final_url
+                redact_secret(&final_url, &api_key)
             );
         }
     }
@@ -522,11 +557,8 @@ fn format_http_error(
     }
 
     let is_informative = !extracted_msg.is_empty();
-    let detail = if is_informative {
-        extracted_msg
-    } else {
-        truncate_utf8(err_body, 220).to_string()
-    };
+    let raw_detail = if is_informative { &extracted_msg } else { err_body };
+    let detail = truncate_utf8(&redact_secret(raw_detail, api_key), 220);
 
     let formatted = if status_code == 404 && (detail.to_lowercase().contains("not found") || detail.to_lowercase().contains("model")) {
         format!(
@@ -583,7 +615,7 @@ pub async fn cmd_chat_llm(
                 last_err = format!(
                     "网络连接失败 (无法连接到 {}): {}",
                     redact_secret(&final_url, &plan.api_key),
-                    e
+                    e.without_url()
                 );
                 continue;
             }
@@ -612,7 +644,7 @@ pub async fn cmd_chat_llm(
             Err(e) => {
                 last_err = format!(
                     "接口返回无效 JSON ({}) 路径: {}",
-                    e,
+                    e.without_url(),
                     redact_secret(&final_url, &plan.api_key)
                 );
                 continue;
@@ -633,6 +665,18 @@ pub async fn cmd_chat_llm(
     })
 }
 
+// HTTP chunks may end inside a UTF-8 character. Decode only after collecting a
+// whole SSE data line, then pass it to the same parser for either provider.
+fn visit_sse_lines(pending: &mut Vec<u8>, bytes: &[u8], mut visit: impl FnMut(&[u8])) {
+    for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+        pending.extend_from_slice(part);
+        if part.ends_with(b"\n") {
+            visit(pending);
+            pending.clear();
+        }
+    }
+}
+
 /// 流式 LLM 对话：OpenAI 兼容端点走 SSE 增量解析并经 Channel 推送 delta；
 /// Gemini 原生端点或不支持流式的端点自动回退为一次性返回（单 delta 发完）。
 /// 返回值 = 完整回复文本（与非流式 cmd_chat_llm 一致，便于上层回退）。
@@ -641,8 +685,19 @@ pub async fn cmd_chat_llm_stream(
     messages: Vec<ChatMessagePayload>,
     config: LlmConfig,
     on_delta: Channel<ChatStreamDelta>,
+    stream_id: Option<String>,
 ) -> Result<String, String> {
     use futures_util::StreamExt;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _stream_guard = if let Some(ref sid) = stream_id {
+        if let Ok(mut map) = active_chat_streams().lock() {
+            map.insert(sid.clone(), Arc::clone(&cancel_flag));
+        }
+        StreamCancelGuard { id: Some(sid.clone()) }
+    } else {
+        StreamCancelGuard { id: None }
+    };
 
     let plan = plan_chat_endpoints(&config)?;
 
@@ -651,6 +706,9 @@ pub async fn cmd_chat_llm_stream(
     let mut last_err = String::new();
 
     for target_url in &plan.candidate_urls {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("已取消生成".to_string());
+        }
         let final_url = finalize_chat_url(&plan, target_url);
         let is_native_gemini_endpoint = final_url.contains(":generateContent");
 
@@ -680,7 +738,7 @@ pub async fn cmd_chat_llm_stream(
                 last_err = format!(
                     "网络连接失败 (无法连接到 {}): {}",
                     redact_secret(&req_url, &plan.api_key),
-                    e
+                    e.without_url()
                 );
                 continue;
             }
@@ -713,33 +771,48 @@ pub async fn cmd_chat_llm_stream(
 
         if is_sse {
             let mut stream = res.bytes_stream();
-            let mut buf = String::new();
+            let mut pending_line = Vec::new();
             let mut full = String::new();
             let mut full_reasoning = String::new();
             let mut stream_err: Option<String> = None;
-
-            while let Some(chunk) = stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        stream_err = Some(format!("流式读取中断: {}", e));
+            let mut done = false;
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    stream_err = Some("已取消生成".to_string());
+                    break;
+                }
+                let next_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    stream.next(),
+                )
+                .await;
+                let chunk = match next_res {
+                    Ok(Some(Ok(c))) => Some(c),
+                    Ok(Some(Err(e))) => {
+                        stream_err = Some(format!("流式读取中断: {}", e.without_url()));
+                        break;
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        stream_err = Some("流式响应空闲超时 (25s 无数据)".to_string());
                         break;
                     }
                 };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-
-                // 逐行解析 SSE：`data: {json}`，`data: [DONE]` 结束
-                while let Some(pos) = buf.find('\n') {
-                    let line: String = buf.drain(..=pos).collect();
-                    let line = line.trim_end();
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
+                if cancel_flag.load(Ordering::SeqCst) {
+                    stream_err = Some("已取消生成".to_string());
+                    break;
+                }
+                // Some compatible endpoints omit the final newline.
+                let bytes = chunk.as_deref().unwrap_or(b"\n");
+                visit_sse_lines(&mut pending_line, bytes, |line| {
+                    let Some(data) = line.strip_prefix(b"data:") else { return };
+                    let data = data.trim_ascii();
+                    if data == b"[DONE]" {
+                        done = true;
+                        return;
                     }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    if done { return; }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
                         // 1. OpenAI 兼容流式解析 (choices[0].delta)
                         let delta_obj = v
                             .get("choices")
@@ -791,11 +864,15 @@ pub async fn cmd_chat_llm_stream(
 
                         if content_opt.is_some() || reasoning_opt.is_some() {
                             let c_str = content_opt.unwrap_or_default();
-                            let _ = on_delta.send(ChatStreamDelta {
+                            if on_delta.send(ChatStreamDelta {
                                 delta: c_str.clone(),
                                 reasoning: reasoning_opt.clone(),
                                 done: false,
-                            });
+                            }).is_err() {
+                                cancel_flag.store(true, Ordering::SeqCst);
+                                done = true;
+                                return;
+                            }
                             if !c_str.is_empty() {
                                 full.push_str(&c_str);
                             }
@@ -804,7 +881,16 @@ pub async fn cmd_chat_llm_stream(
                             }
                         }
                     }
-                }
+                });
+                if done || chunk.is_none() { break; }
+            }
+
+            if let Some(error) = stream_err {
+                // Retrying after the first delta would append a second reply to
+                // the partial one already delivered to the UI.
+                if !full.is_empty() || !full_reasoning.is_empty() { return Err(error); }
+                last_err = error;
+                continue;
             }
 
             if !full.trim().is_empty() || !full_reasoning.trim().is_empty() {
@@ -821,8 +907,7 @@ pub async fn cmd_chat_llm_stream(
                     return Ok(format!("<think>\n{}\n</think>", full_reasoning.trim()));
                 }
             }
-            last_err = stream_err
-                .unwrap_or_else(|| "流式响应结束但未产出文本".to_string());
+            last_err = "流式响应结束但未产出文本".to_string();
             continue;
         }
 
@@ -832,7 +917,7 @@ pub async fn cmd_chat_llm_stream(
             Err(e) => {
                 last_err = format!(
                     "接口返回无效 JSON ({}) 路径: {}",
-                    e,
+                    e.without_url(),
                     redact_secret(&final_url, &plan.api_key)
                 );
                 continue;
@@ -866,6 +951,22 @@ pub async fn cmd_chat_llm_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_stream_preserves_multibyte_text() {
+        let wire = "data: 你好🪴\r\n\ndata: 世界\n".as_bytes();
+        let mut pending = Vec::new();
+        let mut lines = Vec::new();
+        for byte in wire.chunks(1) {
+            visit_sse_lines(&mut pending, byte, |line| {
+                if let Some(data) = line.strip_prefix(b"data:") {
+                    lines.push(std::str::from_utf8(data).unwrap().trim().to_owned());
+                }
+            });
+        }
+        assert_eq!(lines, ["你好🪴", "世界"]);
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn test_plan_chat_endpoints_google_gemini() {

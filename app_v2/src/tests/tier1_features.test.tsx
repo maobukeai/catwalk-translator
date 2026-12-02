@@ -149,7 +149,7 @@ describe('Tier 1 Feature Coverage Test Suite', () => {
 
     it('F1-5: Settings Dashboard renders loading spinner when isLoading is true', () => {
       act(() => {
-        useSettingsStore.setState({ isLoading: true, fetchSettings: async () => {} });
+        useSettingsStore.setState({ isLoading: true, hasLoadedSettings: false, fetchSettings: async () => {} });
       });
       render(<SettingsDashboard />);
 

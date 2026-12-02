@@ -38,7 +38,7 @@ import {
   cmdWebdavRestore,
   cmdWebdavDelete,
 } from '../../services/tauri';
-import type { RemoteBackupEntry, WebdavConfig } from '../../services/types';
+import type { RemoteBackupEntry } from '../../services/types';
 
 export interface BackupScopeItem {
   id: string;
@@ -100,6 +100,15 @@ export const ITEM_NAME_MAP: Record<string, string> = {
 
 const errText = (err: unknown): string =>
   typeof err === 'string' ? err : (err as Error)?.message || '操作失败，请重试';
+
+async function persistPendingSettings() {
+  const state = useSettingsStore.getState();
+  if (!state.isDirty && !state.isSaving) return;
+  await state.saveSettings();
+  if (useSettingsStore.getState().isDirty) {
+    throw new Error('设置尚未保存，请重试');
+  }
+}
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 
@@ -169,7 +178,7 @@ export const BackupSyncPanel: React.FC = () => {
   const [wdUrl, setWdUrl] = useState('');
   const [wdUser, setWdUser] = useState('');
   const [wdPass, setWdPass] = useState('');
-  const [showWdPass, setShowWdPass] = useState(true);
+  const [showWdPass, setShowWdPass] = useState(false);
   const [wdDir, setWdDir] = useState('MaobuTranslator');
   const [wdDays, setWdDays] = useState(15);
   const [wdHasSavedPass, setWdHasSavedPass] = useState(false);
@@ -202,9 +211,15 @@ export const BackupSyncPanel: React.FC = () => {
     );
   }, [webdavConfig]);
 
+  useEffect(() => {
+    setRemoteEntries(null);
+    setRemoteExpanded(false);
+  }, [wdUrl, wdUser, wdPass, wdDir]);
+
   // 恢复/导入完成后由 Rust 广播，兜底刷新界面
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     import('@tauri-apps/api/event')
       .then(({ listen }) =>
@@ -213,12 +228,14 @@ export const BackupSyncPanel: React.FC = () => {
         })
       )
       .then((u) => {
-        unlisten = u;
+        if (disposed) u();
+        else unlisten = u;
       })
       .catch(() => {
         /* event channel unavailable in browser mode */
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [fetchSettings]);
@@ -271,6 +288,7 @@ export const BackupSyncPanel: React.FC = () => {
   const handleExport = async () => {
     setBusy('export');
     try {
+      await persistPendingSettings();
       const b64 = await cmdExportBackupBase64();
       const binary = atob(b64);
       const bytes = new Uint8Array(binary.length);
@@ -306,6 +324,7 @@ export const BackupSyncPanel: React.FC = () => {
         try {
           const buffer = await file.arrayBuffer();
           const b64 = arrayBufferToBase64(buffer);
+          await persistPendingSettings();
           const summary = await cmdImportBackupBase64(b64);
           notify('ok', restoreSummaryText(summary));
           await fetchSettings();
@@ -320,24 +339,28 @@ export const BackupSyncPanel: React.FC = () => {
 
   // ── WebDAV 云端同步 ──
 
-  const buildWebdavPatch = (): Partial<WebdavConfig> => {
-    const patch: Partial<WebdavConfig> = {
-      url: wdUrl.trim(),
-      username: wdUser.trim(),
+  const buildWebdavPatch = () => {
+    const url = wdUrl.trim();
+    const username = wdUser.trim();
+    const password = wdPass.trim();
+    if (!url || !username || !password) {
+      throw new Error('请填写 WebDAV 服务地址、账号与应用密码');
+    }
+    return {
+      url,
+      username,
+      password,
       remoteDir: wdDir.trim() || 'MaobuTranslator',
       retentionDays: wdDays,
     };
-    if (wdPass.trim()) {
-      patch.password = wdPass.trim();
-    }
-    return patch;
   };
 
   const handleSaveWebdav = async () => {
     setBusy('webdav-save');
     try {
-      const result = await cmdWebdavTest(wdUrl, wdUser, wdPass);
-      setWebdavConfig(buildWebdavPatch());
+      const patch = buildWebdavPatch();
+      const result = await cmdWebdavTest(patch.url, patch.username, patch.password);
+      await ensureWebdavSaved(patch);
       notify('ok', `配置已保存，${result}`);
     } catch (err) {
       notify('err', errText(err));
@@ -346,25 +369,23 @@ export const BackupSyncPanel: React.FC = () => {
     }
   };
 
-  const ensureWebdavSaved = async (): Promise<boolean> => {
-    const patch = buildWebdavPatch();
+  const ensureWebdavSaved = async (patch = buildWebdavPatch()) => {
     const changed =
       patch.url !== (webdavConfig?.url || '') ||
       patch.username !== (webdavConfig?.username || '') ||
       patch.remoteDir !== (webdavConfig?.remoteDir || '') ||
       patch.retentionDays !== (webdavConfig?.retentionDays ?? 15) ||
-      (patch.password !== undefined && patch.password !== webdavConfig?.password);
+      patch.password !== webdavConfig?.password;
     if (changed) {
       setWebdavConfig(patch);
-      await new Promise((r) => setTimeout(r, 450));
     }
-    return true;
+    await persistPendingSettings();
   };
 
   const handleWebdavUpload = async () => {
-    await ensureWebdavSaved();
     setBusy('webdav-upload');
     try {
+      await ensureWebdavSaved();
       const result = await cmdWebdavUpload();
       const extra = result.deletedOld > 0 ? `，清理了 ${result.deletedOld} 份过期云端备份` : '';
       notify('ok', `已上传 ${result.name}（${formatSize(result.sizeBytes)}）${extra}`);
@@ -376,9 +397,10 @@ export const BackupSyncPanel: React.FC = () => {
     }
   };
 
-  const loadRemoteList = useCallback(async () => {
+  const loadRemoteList = async () => {
     setBusy('webdav-list');
     try {
+      await ensureWebdavSaved();
       setRemoteEntries(await cmdWebdavList());
     } catch (err) {
       setRemoteEntries([]);
@@ -386,7 +408,7 @@ export const BackupSyncPanel: React.FC = () => {
     } finally {
       setBusy(null);
     }
-  }, [notify]);
+  };
 
   const toggleRemoteList = async () => {
     const next = !remoteExpanded;
@@ -395,11 +417,11 @@ export const BackupSyncPanel: React.FC = () => {
   };
 
   const handleSyncFromCloud = async () => {
-    await ensureWebdavSaved();
     setBusy('webdav-sync');
     try {
-      const entries = (remoteEntries?.length ?? 0) > 0 ? remoteEntries! : await cmdWebdavList();
-      if (!remoteEntries) setRemoteEntries(entries);
+      await ensureWebdavSaved();
+      const entries = await cmdWebdavList();
+      setRemoteEntries(entries);
       if (entries.length === 0) {
         notify('err', '云端还没有备份，请先「立即生成并上传」');
         return;
@@ -412,6 +434,7 @@ export const BackupSyncPanel: React.FC = () => {
         action: async () => {
           setBusy(`webdav-restore:${latest.name}`);
           try {
+            await persistPendingSettings();
             const summary = await cmdWebdavRestore(latest.name);
             notify('ok', restoreSummaryText(summary));
             await fetchSettings();
@@ -437,6 +460,7 @@ export const BackupSyncPanel: React.FC = () => {
       action: async () => {
         setBusy(`webdav-restore:${entry.name}`);
         try {
+          await persistPendingSettings();
           const summary = await cmdWebdavRestore(entry.name);
           notify('ok', restoreSummaryText(summary));
           await fetchSettings();
@@ -495,11 +519,7 @@ export const BackupSyncPanel: React.FC = () => {
       : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/15 hover:text-white'
   }`;
 
-  const spinner = (key: string) => (
-    <Loader2
-      className={`h-3.5 w-3.5 animate-spin ${busy === key ? 'opacity-100' : 'opacity-0'}`}
-    />
-  );
+  const spinner = <Loader2 className="h-3.5 w-3.5 animate-spin" />;
 
   const activePresetKey =
     currentIncludedItems.length === 5
@@ -537,7 +557,7 @@ export const BackupSyncPanel: React.FC = () => {
       )}
 
       {/* ── 卡片 1：备份内容清单（细粒度勾选） ── */}
-      <div className={cardCls}>
+      <fieldset className={cardCls} disabled={busy !== null}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="flex items-center space-x-2 text-sm font-bold">
@@ -632,10 +652,12 @@ export const BackupSyncPanel: React.FC = () => {
             const active = currentIncludedItems.includes(item.id);
             const Icon = item.icon;
             return (
-              <div
+              <button
                 key={item.id}
+                type="button"
+                aria-pressed={active}
                 onClick={() => handleToggleScopeItem(item.id)}
-                className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer select-none transition-all ${
+                className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer select-none text-left transition-all ${
                   active
                     ? isLight
                       ? 'bg-cyan-50/70 border-cyan-300 shadow-xs'
@@ -704,11 +726,11 @@ export const BackupSyncPanel: React.FC = () => {
                     {item.desc}
                   </div>
                 </div>
-              </div>
+              </button>
             );
           })}
         </div>
-      </div>
+      </fieldset>
 
       {/* ── 卡片 2：WebDAV 云同步 ── */}
       <div className={cardCls}>
@@ -736,7 +758,7 @@ export const BackupSyncPanel: React.FC = () => {
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <fieldset disabled={busy !== null} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="sm:col-span-2">
             <label className={labelCls}>服务地址</label>
             <input
@@ -810,7 +832,7 @@ export const BackupSyncPanel: React.FC = () => {
               }))}
             />
           </div>
-        </div>
+        </fieldset>
 
         <p className={`text-[10px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
           坚果云用户请前往
@@ -833,7 +855,7 @@ export const BackupSyncPanel: React.FC = () => {
             disabled={!desktop || busy !== null}
             className={secondaryBtnCls}
           >
-            {busy === 'webdav-save' ? spinner('save') : <Save className="h-3.5 w-3.5 shrink-0" />}
+            {busy === 'webdav-save' ? spinner : <Save className="h-3.5 w-3.5 shrink-0" />}
             <span>测试 / 保存配置</span>
           </button>
           <button
@@ -842,7 +864,7 @@ export const BackupSyncPanel: React.FC = () => {
             disabled={!desktop || busy !== null || currentIncludedItems.length === 0}
             className={primaryBtnCls}
           >
-            {busy === 'webdav-upload' ? spinner('upload') : <CloudUpload className="h-3.5 w-3.5 shrink-0" />}
+            {busy === 'webdav-upload' ? spinner : <CloudUpload className="h-3.5 w-3.5 shrink-0" />}
             <span>立即生成并上传</span>
           </button>
           <button
@@ -852,7 +874,7 @@ export const BackupSyncPanel: React.FC = () => {
             className={secondaryBtnCls}
             title={webdavReady ? '下载云端最新备份并恢复到本机' : '请先填写并保存 WebDAV 配置'}
           >
-            {busy === 'webdav-sync' ? spinner('sync') : <CloudDownload className="h-3.5 w-3.5 shrink-0" />}
+            {busy === 'webdav-sync' ? spinner : <CloudDownload className="h-3.5 w-3.5 shrink-0" />}
             <span>从云端同步配置</span>
           </button>
         </div>
@@ -964,10 +986,10 @@ export const BackupSyncPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={handleExport}
-                disabled={!desktop || busy === 'export' || currentIncludedItems.length === 0}
+                disabled={!desktop || busy !== null || currentIncludedItems.length === 0}
                 className={primaryBtnCls + ' shrink-0'}
               >
-                {busy === 'export' ? spinner('export') : <Download className="h-3.5 w-3.5 shrink-0" />}
+                {busy === 'export' ? spinner : <Download className="h-3.5 w-3.5 shrink-0" />}
                 <span>导出</span>
               </button>
             </div>
@@ -983,10 +1005,10 @@ export const BackupSyncPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={!desktop || busy === 'import'}
+                disabled={!desktop || busy !== null}
                 className={secondaryBtnCls + ' shrink-0'}
               >
-                {busy === 'import' ? spinner('import') : <Upload className="h-3.5 w-3.5 shrink-0" />}
+                {busy === 'import' ? spinner : <Upload className="h-3.5 w-3.5 shrink-0" />}
                 <span>导入</span>
               </button>
               <input

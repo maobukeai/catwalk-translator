@@ -225,8 +225,7 @@ pub async fn sync_notes_to_anki(
                 for (k, v) in item.fields {
                     let k_lower = k.to_lowercase();
                     if k_lower == "front" || k_lower == "正面" || k_lower == "word" || k_lower == "单词" {
-                        let clean = v.value.replace("<br>", "").replace("<br/>", "").trim().to_lowercase();
-                        existing_front_set.insert(clean);
+                        existing_front_set.insert(anki_front_key(&v.value));
                     }
                 }
             }
@@ -268,12 +267,12 @@ pub async fn sync_notes_to_anki(
 
     for item in notes {
         let orig_clean = item.original.trim();
-        if orig_clean.is_empty() {
+        if orig_clean.is_empty() || item.translated.trim().is_empty() {
             skipped += 1;
             continue;
         }
 
-        if existing_front_set.contains(&orig_clean.to_lowercase()) {
+        if !existing_front_set.insert(orig_clean.to_lowercase()) {
             skipped += 1;
             continue;
         }
@@ -349,6 +348,7 @@ pub async fn sync_notes_to_anki(
     }
 
     // 批量执行 addNotes
+    let submitted = notes_to_add.len();
     let results: Vec<Option<u64>> = invoke_anki(
         &client,
         endpoint,
@@ -358,13 +358,18 @@ pub async fn sync_notes_to_anki(
     .await?;
 
     let added_count = results.iter().filter(|r| r.is_some()).count();
-    let failed_count = results.len() - added_count;
+    if results.len() != submitted {
+        return Err(format!("Anki 返回了 {} 张卡片的结果，实际提交 {submitted} 张，请检查牌组后重试", results.len()));
+    }
+    let failed_count = submitted - added_count;
 
     Ok(AnkiSyncResult {
         total: notes.len(),
         added: added_count,
-        skipped: skipped + failed_count,
-        errors: vec![],
+        skipped,
+        errors: if failed_count == 0 { vec![] } else {
+            vec![format!("Anki 未添加 {failed_count} 张卡片，请检查是否重复或模板字段是否匹配。")]
+        },
     })
 }
 
@@ -426,11 +431,12 @@ pub fn format_anki_tsv_export(notes: &[AnkiNotePayload]) -> String {
         if let Some(cat) = &note.category {
             tags.push(format!("Catwalk::{}", cat.trim().replace(' ', "_")));
         }
-        let tag_str = tags.join(" ");
+        let tag_str = tags.join(" ").replace(['\t', '\r', '\n'], " ");
 
         // 单行 TSV：Front \t Back \t Tags
-        let front_flat = front.replace('\t', " ").replace('\n', "");
-        let back_flat = back.replace('\t', " ").replace('\n', "");
+        let flatten = |value: &str| value.replace("\r\n", "\n").replace(['\n', '\r'], "<br>").replace('\t', " ");
+        let front_flat = flatten(&front);
+        let back_flat = flatten(&back);
         out.push_str(&format!("{front_flat}\t{back_flat}\t{tag_str}\n"));
     }
 
@@ -445,9 +451,32 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+// The front of a Catwalk note contains the original text in its first div.
+// Keep optional phonetics/category labels out of comparisons on later syncs.
+fn anki_front_key(front: &str) -> String {
+    let value = front.trim();
+    if value.starts_with("<div") {
+        if let Some((head, _)) = value.split_once("</div>") {
+            let first_field = format!("{head}</div>");
+            if let Ok(doc) = roxmltree::Document::parse(&first_field) {
+                if let Some(text) = doc.root_element().text() {
+                    return text.trim().to_lowercase();
+                }
+            }
+        }
+    }
+    value.replace("<br>", "").replace("<br/>", "").trim().to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previously_synced_front_matches_original_without_category_labels() {
+        assert_eq!(anki_front_key("<div style='font-size: 24px;'>A &amp; B</div><span>CG</span>"), "a & b");
+        assert_eq!(anki_front_key(" Roughness "), "roughness");
+    }
 
     #[test]
     fn test_format_anki_tsv_export() {

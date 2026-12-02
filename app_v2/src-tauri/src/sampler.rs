@@ -22,7 +22,7 @@ impl ColorSampler {
         let mut g_vals = Vec::new();
         let mut b_vals = Vec::new();
 
-        let border = border_px.min(width / 2).min(height / 2);
+        let border = border_px.min(width).min(height).max(1);
 
         for y in 0..height {
             for x in 0..width {
@@ -103,31 +103,55 @@ impl ColorSampler {
         let py = bbox.y.max(0) as u32;
         let pw = bbox.width.min(full_w.saturating_sub(px)).max(1);
         let ph = bbox.height.min(full_h.saturating_sub(py)).max(1);
-        let border = border_px.min(pw / 2).min(ph / 2).max(1);
+        let pad = border_px.max(1);
 
         let mut r_vals: Vec<u8> = Vec::new();
         let mut g_vals: Vec<u8> = Vec::new();
         let mut b_vals: Vec<u8> = Vec::new();
 
-        for dy in 0..ph {
-            for dx in 0..pw {
-                let is_edge = dx < border || dx >= pw - border || dy < border || dy >= ph - border;
-                if !is_edge {
-                    continue;
-                }
-                let abs_x = px + dx;
-                let abs_y = py + dy;
-                if abs_x >= full_w || abs_y >= full_h {
+        // Sample the outer ring (1..=pad pixels *outside* bbox) first so tight
+        // ink-shrunk OCR boxes do not contaminate the background with glyph strokes.
+        let x0 = px.saturating_sub(pad);
+        let y0 = py.saturating_sub(pad);
+        let x1 = (px + pw + pad).min(full_w);
+        let y1 = (py + ph + pad).min(full_h);
+        for abs_y in y0..y1 {
+            for abs_x in x0..x1 {
+                if abs_x >= px && abs_x < px + pw && abs_y >= py && abs_y < py + ph {
                     continue;
                 }
                 let idx = ((abs_y * full_w + abs_x) * 4) as usize;
                 if idx + 2 >= pixels.len() {
                     continue;
                 }
-                // BMP 32bpp is BGRA
                 b_vals.push(pixels[idx]);
                 g_vals.push(pixels[idx + 1]);
                 r_vals.push(pixels[idx + 2]);
+            }
+        }
+
+        // Fallback to inner border only if the bbox spans the entire canvas.
+        if r_vals.is_empty() {
+            let border = border_px.min(pw / 2).min(ph / 2).max(1);
+            for dy in 0..ph {
+                for dx in 0..pw {
+                    let is_edge = dx < border || dx >= pw - border || dy < border || dy >= ph - border;
+                    if !is_edge {
+                        continue;
+                    }
+                    let abs_x = px + dx;
+                    let abs_y = py + dy;
+                    if abs_x >= full_w || abs_y >= full_h {
+                        continue;
+                    }
+                    let idx = ((abs_y * full_w + abs_x) * 4) as usize;
+                    if idx + 2 >= pixels.len() {
+                        continue;
+                    }
+                    b_vals.push(pixels[idx]);
+                    g_vals.push(pixels[idx + 1]);
+                    r_vals.push(pixels[idx + 2]);
+                }
             }
         }
 
@@ -140,5 +164,45 @@ impl ColorSampler {
         b_vals.sort_unstable();
         let mid = r_vals.len() / 2;
         [r_vals[mid], g_vals[mid], b_vals[mid]]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ColorSampler;
+    use crate::models::BoundingBox;
+
+    fn make_solid_bmp_with_inner_text(w: u32, h: u32, bbox: BoundingBox, bg_rgb: [u8; 3], fg_rgb: [u8; 3]) -> Vec<u8> {
+        let mut bmp = vec![0u8; 54 + (w * h * 4) as usize];
+        bmp[0..2].copy_from_slice(b"BM");
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (x as i32) >= bbox.x
+                    && (x as i32) < bbox.x + bbox.width as i32
+                    && (y as i32) >= bbox.y
+                    && (y as i32) < bbox.y + bbox.height as i32;
+                let rgb = if inside { fg_rgb } else { bg_rgb };
+                let idx = 54 + ((y * w + x) * 4) as usize;
+                bmp[idx] = rgb[2];
+                bmp[idx + 1] = rgb[1];
+                bmp[idx + 2] = rgb[0];
+                bmp[idx + 3] = 255;
+            }
+        }
+        bmp
+    }
+
+    #[test]
+    fn sampler_prefers_outer_ring_over_tight_inner_glyphs_and_handles_1px_canvas() {
+        let bbox = BoundingBox { x: 10, y: 10, width: 20, height: 10 };
+        let bmp = make_solid_bmp_with_inner_text(50, 40, bbox, [24, 32, 48], [240, 240, 240]);
+        let sampled = ColorSampler::sample_from_full_bmp(&bmp, 50, 40, bbox, 4);
+        assert_eq!(sampled, [24, 32, 48], "紧贴字迹的框必须优先取外圈干净底色");
+
+        // 极端 1x1 画布不除零/越界崩溃
+        let tiny_box = BoundingBox { x: 0, y: 0, width: 1, height: 1 };
+        let tiny_bmp = make_solid_bmp_with_inner_text(1, 1, tiny_box, [12, 34, 56], [12, 34, 56]);
+        let tiny_sampled = ColorSampler::sample_from_full_bmp(&tiny_bmp, 1, 1, tiny_box, 4);
+        assert_eq!(tiny_sampled, [12, 34, 56]);
     }
 }

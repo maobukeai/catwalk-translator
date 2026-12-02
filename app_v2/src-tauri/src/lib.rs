@@ -799,6 +799,7 @@ pub fn run() {
             commands::cmd_fetch_llm_models,
             commands::cmd_chat_llm,
             commands::cmd_chat_llm_stream,
+            commands::cmd_cancel_chat_stream,
             commands::cmd_offline_install,
             commands::cmd_offline_uninstall,
             commands::cmd_offline_status,

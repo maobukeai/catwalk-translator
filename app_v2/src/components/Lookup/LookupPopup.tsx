@@ -3,7 +3,9 @@ import { X, Copy, Check, Volume2 } from 'lucide-react';
 import { cmdGetLookupPayload, cmdHideLookupPopup, isTauri } from '../../services/tauri';
 import { speakText } from '../../services/tts';
 import { detectSpeechLang } from '../../services/langDetect';
+import { isTranslationFailure } from '../../services/translationStatus';
 import { useAppTheme } from '../../hooks/useAppTheme';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 import type { WordDetail, MultiEngineTranslation } from '../../services/types';
 
 /** 无感查词浮窗(load = lookup_popup 窗口):划词句子翻译 / 悬停词卡。
@@ -24,6 +26,7 @@ export const LookupPopupApp: React.FC = () => {
   const { isLight } = useAppTheme();
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isHoveringRef = useRef(false);
 
   const hide = useCallback(() => {
     cmdHideLookupPopup().catch(() => undefined);
@@ -40,26 +43,44 @@ export const LookupPopupApp: React.FC = () => {
   // 初次挂载拉取 + 监听更新(浮窗常驻隐藏,新取词复用窗口)
   useEffect(() => {
     if (!isTauri()) return;
-    cmdGetLookupPayload()
-      .then((p) => {
-        if (p) setPayload(p as LookupPayload);
-      })
-      .catch(() => undefined);
-    let unlisten: (() => void) | null = null;
-    import('@tauri-apps/api/event')
-      .then(({ listen }) => listen('lookup-updated', (event) => setPayload(event.payload as LookupPayload)))
-      .then((u) => {
-        unlisten = u;
-      })
-      .catch(() => undefined);
+    let disposed = false;
+    let receivedUpdate = false;
+    const unlisteners: (() => void)[] = [];
+    const track = (unlisten: () => void) => {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    };
+    const refreshSettings = () => { if (!disposed) void useSettingsStore.getState().fetchSettings(); };
+    const subscribe = async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        if (disposed) return;
+        void listen('settings-updated', refreshSettings).then(track).catch(() => {});
+        track(await listen<LookupPayload>('lookup-updated', ({ payload }) => {
+          if (disposed) return;
+          receivedUpdate = true;
+          setPayload(payload);
+        }));
+      } finally {
+        if (!disposed) {
+          refreshSettings();
+          const initial = await cmdGetLookupPayload();
+          if (!disposed && !receivedUpdate && initial) setPayload(initial as LookupPayload);
+        }
+      }
+    };
+    void subscribe().catch(console.warn);
     return () => {
-      unlisten?.();
+      disposed = true;
+      unlisteners.forEach(unlisten => unlisten());
     };
   }, []);
 
   // 12 秒无操作自动收起(每次新 payload 重置)
   useEffect(() => {
+    if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    setCopied(false);
     if (payload) {
       hideTimerRef.current = setTimeout(hide, 12_000);
     }
@@ -68,9 +89,20 @@ export const LookupPopupApp: React.FC = () => {
     };
   }, [payload, hide]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') hide(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hide]);
+
   const handleCopy = async () => {
     if (!payload) return;
-    const text = payload.kind === 'selection' ? payload.translation || payload.text : payload.text;
+    const detail = payload.wordDetail ?? null;
+    const firstEngine = (payload.engines ?? []).find((e) => e.translated?.trim())?.translated;
+    const text =
+      payload.kind === 'hover'
+        ? detail?.definition || firstEngine || payload.text
+        : payload.translation || payload.text;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -92,20 +124,29 @@ export const LookupPopupApp: React.FC = () => {
   const isHover = payload.kind === 'hover';
   const detail = payload.wordDetail ?? null;
   const engines = (payload.engines ?? []).filter((e) => e.translated?.trim()).slice(0, 3);
+  const selectionFailed = !isHover && isTranslationFailure(payload.translation || '', payload.sourceTier || '');
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden p-2 select-none"
+      className="h-screen w-screen overflow-hidden p-2"
       onMouseEnter={() => {
+        isHoveringRef.current = true;
         if (leaveTimerRef.current) {
           clearTimeout(leaveTimerRef.current);
           leaveTimerRef.current = null;
         }
+        if (hideTimerRef.current) {
+          clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
       }}
       onMouseLeave={() => {
+        isHoveringRef.current = false;
         // 移出浮窗 400ms 后收起(避免擦过边缘立即消失)
         if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = setTimeout(() => hide(), 400);
+        if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = setTimeout(hide, 12_000);
       }}
     >
       <div
@@ -123,7 +164,7 @@ export const LookupPopupApp: React.FC = () => {
               <>
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
-                    className={`text-base font-bold leading-snug break-words tracking-tight ${
+                    className={`text-base font-bold leading-snug break-words tracking-tight select-text ${
                       isLight ? 'text-slate-900' : 'text-zinc-50'
                     }`}
                   >
@@ -178,18 +219,22 @@ export const LookupPopupApp: React.FC = () => {
                   </span>
                   {payload.sourceTier && (
                     <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono border ${
-                        isLight
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono border select-none ${
+                        selectionFailed
+                          ? isLight
+                            ? 'bg-rose-50/90 text-rose-700 border-rose-200/80'
+                            : 'bg-rose-500/15 text-rose-300 border-rose-400/30'
+                          : isLight
                           ? 'bg-emerald-50/90 text-emerald-700 border-emerald-200/80'
                           : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25'
                       }`}
                     >
-                      {payload.sourceTier}
+                      {selectionFailed ? `⚠ ${payload.sourceTier}` : payload.sourceTier}
                     </span>
                   )}
                 </div>
                 <div
-                  className={`text-xs leading-snug break-words line-clamp-2 ${
+                  className={`text-xs leading-snug break-words line-clamp-2 select-text ${
                     isLight ? 'text-slate-600' : 'text-zinc-300'
                   }`}
                 >
@@ -198,7 +243,7 @@ export const LookupPopupApp: React.FC = () => {
               </>
             )}
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1 shrink-0 select-none">
             <button
               type="button"
               onClick={handleSpeak}
@@ -239,7 +284,7 @@ export const LookupPopupApp: React.FC = () => {
         </div>
 
         {/* 主体 */}
-        <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-sm">
+        <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-sm select-text">
           {isHover ? (
             <>
               {detail && (detail.pos || detail.definition || detail.cgDomainNote) && (
@@ -305,18 +350,27 @@ export const LookupPopupApp: React.FC = () => {
             <div className="space-y-1.5">
               <div
                 className={`font-semibold leading-relaxed break-words text-[14.5px] ${
-                  isLight ? 'text-slate-900' : 'text-white'
+                  selectionFailed
+                    ? 'text-rose-500 text-xs'
+                    : isLight
+                    ? 'text-slate-900'
+                    : 'text-white'
                 }`}
               >
                 {payload.translation || '翻译中…'}
               </div>
+              {selectionFailed && (
+                <div className={`text-[11px] ${isLight ? 'text-amber-700' : 'text-amber-300/90'}`}>
+                  建议切换主窗口引擎或检查网络连接后重新划词
+                </div>
+              )}
             </div>
           )}
         </div>
 
         {/* 底部提示 */}
         <div
-          className={`px-3.5 py-1.5 border-t border-[var(--g-hairline)] text-[10px] flex items-center justify-between ${
+          className={`px-3.5 py-1.5 border-t border-[var(--g-hairline)] text-[10px] flex items-center justify-between select-none ${
             isLight ? 'text-slate-400' : 'text-zinc-500'
           }`}
         >

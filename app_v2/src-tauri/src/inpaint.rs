@@ -321,13 +321,24 @@ pub fn build_erased_patch_png(
     bbox: BoundingBox,
     avoid: &[BoundingBox],
 ) -> Option<(String, u32, u32)> {
+    build_erased_patch_png_with_rect(bmp, full_w, full_h, bbox, avoid)
+        .map(|(b64, _x0, _y0, w, h)| (b64, w, h))
+}
+
+pub fn build_erased_patch_png_with_rect(
+    bmp: &[u8],
+    full_w: u32,
+    full_h: u32,
+    bbox: BoundingBox,
+    avoid: &[BoundingBox],
+) -> Option<(String, i32, i32, u32, u32)> {
     if bmp.len() <= BMP_HEADER || full_w == 0 || full_h == 0 {
         return None;
     }
     let (x0, y0, x1, y1) = erased_patch_rect(bbox, full_w, full_h, avoid, bmp);
     let w = (x1 - x0 + 1).max(1) as u32;
     let h = (y1 - y0 + 1).max(1) as u32;
-    if w < 2 || h < 1 || w > 4096 || h > 512 {
+    if w < 2 || h < 1 || w > 4096 || h > 2048 {
         return None;
     }
 
@@ -344,16 +355,30 @@ pub fn build_erased_patch_png(
             }
         }
     }
+    let mut tb_pixels = Vec::new();
+    if left_col_pixels.is_empty() && right_col_pixels.is_empty() {
+        for x in x0..=x1 {
+            for s in 1..=3 {
+                if let Some(p) = get_px(bmp, full_w, x, y0 - s) {
+                    tb_pixels.push(px(p));
+                }
+                if let Some(p) = get_px(bmp, full_w, x, y1 + s) {
+                    tb_pixels.push(px(p));
+                }
+            }
+        }
+    }
+    let right_col_median_opt = (!right_col_pixels.is_empty()).then(|| median3(right_col_pixels));
     let left_col_median = if !left_col_pixels.is_empty() {
         median3(left_col_pixels)
+    } else if let Some(r_med) = right_col_median_opt {
+        r_med
+    } else if !tb_pixels.is_empty() {
+        median3(tb_pixels)
     } else {
         [245, 245, 245]
     };
-    let right_col_median = if !right_col_pixels.is_empty() {
-        median3(right_col_pixels)
-    } else {
-        left_col_median
-    };
+    let right_col_median = right_col_median_opt.unwrap_or(left_col_median);
 
     // Use a local vertical median for each row. A whole-column median mistakes
     // the top/bottom of a steep vertical gradient for ink and paints a flat
@@ -487,6 +512,8 @@ pub fn build_erased_patch_png(
     use base64::Engine as _;
     Some((
         base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        x0,
+        y0,
         w,
         h,
     ))
@@ -852,5 +879,47 @@ mod ink_shrink_tests {
         // pad_y = 2 + 10*0.12 ≈ 3 → 顶 37 底 53;断言没有收缩
         assert!(y0 <= 37, "干净背景上 padding 不应收缩,得到 y0={}", y0);
         assert!(y1 >= 53, "干净背景上 padding 不应收缩,得到 y1={}", y1);
+    }
+
+    #[test]
+    fn dark_left_edge_box_falls_back_to_right_or_vertical_ambient_and_allows_tall_patch() {
+        use base64::Engine;
+        // 深色底 [20, 24, 28]，左侧紧贴图像左边缘 x=0，左侧列无采样像素
+        let (bw, bh) = (180u32, 660u32);
+        let mut bmp = vec![0u8; 54 + (bw * bh * 4) as usize];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(bw as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-(bh as i32)).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        for y in 0..bh {
+            for x in 0..bw {
+                let is_text = (2..60).contains(&x) && (20..620).contains(&y);
+                let [b, g, r] = if is_text { [230u8, 230, 230] } else { [28u8, 24, 20] };
+                let idx = 54 + ((y * bw + x) * 4) as usize;
+                bmp[idx] = b;
+                bmp[idx + 1] = g;
+                bmp[idx + 2] = r;
+                bmp[idx + 3] = 255;
+            }
+        }
+        let bbox = BoundingBox { x: 0, y: 20, width: 60, height: 600 };
+        let res = build_erased_patch_png_with_rect(&bmp, bw, bh, bbox, &[]);
+        let (b64, _px, _py, pw, ph) = res.expect("高度 600px 且左贴边的深色区域应成功生成擦除补丁");
+        assert!(ph >= 600);
+        let img = image::load_from_memory_with_format(
+            &base64::engine::general_purpose::STANDARD.decode(b64).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        let mid = img.get_pixel(pw / 2, ph / 2);
+        assert!(
+            mid[0] < 60 && mid[1] < 60 && mid[2] < 60,
+            "左边缘空采样不应回退成 [245,245,245] 白块，实际中心像素={:?}",
+            mid
+        );
     }
 }

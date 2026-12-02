@@ -1,10 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSettingsStore } from '../../../stores/useSettingsStore';
 import { cmdFetchLlmModels } from '../../../services/tauri';
 import { defaultAiProviders, migrateLlmConfigsToAiProviders, PRESET_AI_PROVIDER_TEMPLATES } from '../../../services/defaultSettings';
 import type { LlmConfig, AiProviderConfig, AiModelItem } from '../../../services/types';
-
-const isTestEnv = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
 
 export const PROVIDER_DEFAULT_ENDPOINTS: Record<string, { endpoint: string; model: string }> = {
   DeepSeek: {
@@ -120,6 +118,18 @@ export function useLlmPanelState() {
 
   const currentModels: AiModelItem[] = currentProvider?.models || [];
 
+  const providerRevision = useRef(0);
+  useEffect(() => {
+    setFetchedModels([]);
+    setFetchModelNotice(null);
+    setTestStatus(null);
+    setTestSuccess(null);
+    setTestLatency(null);
+    setIsTestingLlm(false);
+    setIsFetchingModels(false);
+    return () => { providerRevision.current += 1; };
+  }, [currentProvider?.id, currentProvider?.apiKey, currentProvider?.endpoint]);
+
   // Legacy fallback compatibility
   const llm = (settings.llmConfig as (LlmConfig & { availableModels?: string[] })) || {
     provider: currentProvider?.name || '未添加模型',
@@ -174,7 +184,7 @@ export function useLlmPanelState() {
       enabled: true,
       models: [
         {
-          id: 'default-model',
+          id: `${id}__default-model`,
           modelId: 'default-model',
           displayName: '默认模型',
           enabled: true,
@@ -203,7 +213,9 @@ export function useLlmPanelState() {
   };
 
   const handleTestLlmConnection = async () => {
+    const revision = providerRevision.current;
     setIsTestingLlm(true);
+    setFetchModelNotice(null);
     setTestLatency(null);
     setTestStatus(null);
     setTestSuccess(null);
@@ -219,18 +231,10 @@ export function useLlmPanelState() {
       return;
     }
 
-    if (isTestEnv) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      setTestLatency(Math.round(performance.now() - start));
-      setTestSuccess(true);
-      setTestStatus('模拟环境：测试通过');
-      setIsTestingLlm(false);
-      return;
-    }
-
     try {
       const modelList = await cmdFetchLlmModels(endpoint, apiKey);
-      const elapsed = Math.max(12, Math.round(performance.now() - start));
+      if (revision !== providerRevision.current) return;
+      const elapsed = Math.round(performance.now() - start);
       setTestLatency(elapsed);
       setTestSuccess(true);
       setTestStatus(`连接成功 (延迟 ${elapsed}ms，识别到 ${modelList.length} 个可用模型)`);
@@ -238,22 +242,27 @@ export function useLlmPanelState() {
         setFetchedModels(modelList);
       }
     } catch (err) {
+      if (revision !== providerRevision.current) return;
       setTestSuccess(false);
       setTestLatency(null);
       const rawMsg = typeof err === 'string' ? err : (err as Error)?.message || '网络连接失败';
       setTestStatus(`连接失败：${rawMsg}`);
     } finally {
-      setIsTestingLlm(false);
+      if (revision === providerRevision.current) setIsTestingLlm(false);
     }
   };
 
   const handleFetchModels = async () => {
-    const endpoint = currentProvider.endpoint || llm.endpoint;
-    const apiKey = currentProvider.apiKey ?? llm.apiKey;
+    if (!currentProvider) return;
+    const revision = providerRevision.current;
+    const { endpoint, apiKey } = currentProvider;
 
     if (!endpoint) return;
     setIsFetchingModels(true);
     setFetchModelNotice(null);
+    setTestStatus(null);
+    setTestSuccess(null);
+    setFetchedModels([]);
 
     const isLocal = endpoint.includes('localhost') || endpoint.includes('127.0.0.1');
     if (!apiKey && !isLocal) {
@@ -264,6 +273,7 @@ export function useLlmPanelState() {
 
     try {
       const modelList = await cmdFetchLlmModels(endpoint, apiKey);
+      if (revision !== providerRevision.current) return;
       if (modelList && modelList.length > 0) {
         setFetchedModels(modelList);
         setFetchModelNotice(`已成功拉取 ${modelList.length} 个可用模型！`);
@@ -271,6 +281,7 @@ export function useLlmPanelState() {
         setFetchModelNotice('获取成功，但未解析到模型列表');
       }
     } catch (err) {
+      if (revision !== providerRevision.current) return;
       console.warn('Fetch models failed:', err);
       const rawMsg = typeof err === 'string' ? err : (err as Error)?.message || '';
       let friendly = '网络连接异常';
@@ -285,46 +296,37 @@ export function useLlmPanelState() {
       }
       setFetchModelNotice(`⚠️ 拉取失败: ${friendly}`);
     } finally {
-      setIsFetchingModels(false);
+      if (revision === providerRevision.current) setIsFetchingModels(false);
     }
   };
 
   // Legacy compat functions
-  const handleProviderChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const rawVal = e.target.value;
-    const newProvider = rawVal.replace(/^\+\s*/, '');
-    let matchedProvider = providers.find((p) => p.providerType === newProvider || p.name === newProvider);
-    const defaults = PROVIDER_DEFAULT_ENDPOINTS[newProvider] || PROVIDER_DEFAULT_ENDPOINTS.Custom;
-    const endpoint = matchedProvider?.endpoint || defaults.endpoint;
-    const model = matchedProvider?.defaultModelId || matchedProvider?.models?.[0]?.modelId || defaults.model;
-    const apiKey = matchedProvider?.apiKey || '';
+  const handleProviderChange = (newProvider: string) => {
+    let matchedProvider = providers.find((p) => p.id === newProvider);
 
     if (!matchedProvider) {
       const template = PRESET_AI_PROVIDER_TEMPLATES.find(
         (t) => t.providerType === newProvider || t.name === newProvider
       );
-      const newProvConfig: AiProviderConfig = {
-        id: template ? template.id : `provider-${Date.now().toString(36)}`,
-        name: template ? template.name : newProvider,
-        providerType: template ? template.providerType : newProvider,
-        endpoint,
-        apiKey,
+      const defaults = PROVIDER_DEFAULT_ENDPOINTS[newProvider] || PROVIDER_DEFAULT_ENDPOINTS.Custom;
+      const id = `provider-${Date.now().toString(36)}`;
+      matchedProvider = template ?? {
+        id,
+        name: newProvider,
+        providerType: newProvider,
+        endpoint: defaults.endpoint,
+        apiKey: '',
         enabled: true,
-        defaultModelId: model,
-        models: template ? template.models : [{ id: model, modelId: model, displayName: model, enabled: true }],
+        defaultModelId: defaults.model,
+        models: [{ id: `${id}__${defaults.model}`, modelId: defaults.model, displayName: defaults.model, enabled: true }],
       };
-      setAiProviders([...providers, newProvConfig]);
-      setSelectedProviderId(newProvConfig.id);
-    } else {
-      setSelectedProviderId(matchedProvider.id);
+      setAiProviders([...providers, matchedProvider]);
     }
-
-    setLlmConfig({
-      provider: newProvider,
-      endpoint,
-      model,
-      apiKey,
-    });
+    setSelectedProviderId(matchedProvider.id);
+    const models = matchedProvider.models.filter((model) => model.enabled);
+    const preferred = matchedProvider.defaultModelId;
+    const model = models.find((candidate) => candidate.modelId === preferred) ?? models[0];
+    if (matchedProvider.enabled && model) setActiveLlmConfig(model.id);
   };
 
   const handleAddModel = (providerName: string) => {

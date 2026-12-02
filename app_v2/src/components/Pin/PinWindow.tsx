@@ -34,6 +34,7 @@ import {
 } from "../../services/tauri";
 import { PinBlock, PinPayload, PinEngineOption, LlmConfig } from "../../services/types";
 import { speakText } from "../../services/tts";
+import { isTranslationFailure } from "../../services/translationStatus";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useAppTheme } from "../../hooks/useAppTheme";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
@@ -46,31 +47,6 @@ const QUICK_SCENARIOS = [
   { label: "代码报错", icon: Code2, query: "SyntaxError: Unexpected token" },
   { label: "学术润色", icon: FileText, query: "In this paper, we propose" },
 ];
-
-/**
- * 严格过滤引擎异常、配额耗尽或超时的非正常返回文本，严防污染候选列表
- */
-function isErrorTranslation(text: string): boolean {
-  if (!text) return true;
-  const t = text.trim();
-  return (
-    t.includes("点击重试") ||
-    t.includes("网络连接超时") ||
-    t.includes("未配置") ||
-    t.includes("额度不足") ||
-    t.includes("被限流") ||
-    t.includes("检查账户配额") ||
-    t.includes("API Key 无效") ||
-    t.includes("鉴权失败") ||
-    t.includes("需配置") ||
-    t.includes("It's not working...") ||
-    t.startsWith("[API 额度") ||
-    t.startsWith("[需配置") ||
-    t.startsWith("[鉴权") ||
-    t.startsWith("[配额") ||
-    t.startsWith("[连接超时")
-  );
-}
 
 /**
  * 获取当前全局设置中激活可用的 LLM 配置
@@ -282,6 +258,8 @@ export function PinWindowApp() {
       const trimmed = text.trim();
       if (!trimmed) return;
       const seq = ++transSeqRef.current;
+      let hasFullResult = false;
+      let wroteBlock = false;
       setIsTranslating(true);
       setHasError(false);
 
@@ -292,8 +270,9 @@ export function PinWindowApp() {
       // 1. Stage 0: 闪电先锋快通道 (本地术语表 / 离线词库 / 极速在线秒出 100ms 呈现)
       cmdTranslatePhrasesStyled([trimmed], preset, null, style, "auto")
         .then(([flashRes]) => {
-          if (seq !== transSeqRef.current) return;
-          if (flashRes && flashRes.translated && flashRes.translated.trim()) {
+          if (seq !== transSeqRef.current || hasFullResult) return;
+          if (flashRes && !isTranslationFailure(flashRes.translated, flashRes.sourceTier)) {
+            wroteBlock = true;
             setPayload((prev) => {
               const fastBlock: PinBlock = {
                 original: trimmed,
@@ -329,6 +308,7 @@ export function PinWindowApp() {
           llmConfigs: curSettings.llmConfigs,
           presetDicts: curSettings.presetDicts,
           onlineEngines: curSettings.onlineEngines,
+          translationTiers: curSettings.translationTiers,
           style,
           baiduAppId: curSettings.baiduAppId,
           baiduSecret: curSettings.baiduSecret,
@@ -358,7 +338,7 @@ export function PinWindowApp() {
         }> = [];
 
         // 首选优质/AI精翻主译文
-        if (univRes.mainTranslation && univRes.mainTranslation.trim()) {
+        if (univRes.mainTranslation && !isTranslationFailure(univRes.mainTranslation)) {
           const mainTrimmed = univRes.mainTranslation.trim();
           const mainKey = normalizeKey(mainTrimmed);
           const matchedEng = univRes.engines.find(
@@ -378,7 +358,7 @@ export function PinWindowApp() {
           if (
             !eng.translated ||
             !eng.translated.trim() ||
-            isErrorTranslation(eng.translated)
+            isTranslationFailure(eng.translated, eng.sourceTier)
           ) {
             continue;
           }
@@ -442,6 +422,7 @@ export function PinWindowApp() {
             alternatives: alternatives.length > 0 ? alternatives : undefined,
           };
 
+          hasFullResult = true;
           setPayload((prev) => {
             const prevBlocks = prev?.blocks || [];
             const otherBlocks = prevBlocks.filter((b) => b.original !== trimmed);
@@ -455,10 +436,11 @@ export function PinWindowApp() {
               height: prev?.height || 520,
             };
           });
+          wroteBlock = true;
 
           // 首页同款：异步请求 AI 重点词汇拆解与地道例句，平滑注入卡片
           const activeLlm = resolveActiveLlm();
-          if (activeLlm && primaryGroup.translated && !isErrorTranslation(primaryGroup.translated)) {
+          if (activeLlm) {
             fetchAiDeepTranslationAnalysis(trimmed, primaryGroup.translated, "auto", "auto", activeLlm, false)
               .then((analysis) => {
                 if (analysis && ((analysis.vocabulary && analysis.vocabulary.length > 0) || (analysis.examples && analysis.examples.length > 0))) {
@@ -479,15 +461,15 @@ export function PinWindowApp() {
         }
       } catch (err) {
         console.error("Race translation error:", err);
+        if (seq === transSeqRef.current && !hasFullResult && !wroteBlock) {
+          setHasError(true);
+        }
       } finally {
         if (seq === transSeqRef.current) {
           setIsTranslating(false);
-          setPayload((curr) => {
-            if (!curr || curr.blocks.length === 0) {
-              setHasError(true);
-            }
-            return curr;
-          });
+          if (!wroteBlock && (!payload || payload.blocks.length === 0)) {
+            setHasError(true);
+          }
         }
       }
     },
@@ -544,43 +526,22 @@ export function PinWindowApp() {
     pinIdRef.current = id;
     let disposed = false;
 
-    if (id === "quick" || id === "pin_quick") {
-      // 桌面贴图悬浮小窗模式
-      cmdGetPinPayload(id).then((p) => {
-        if (!disposed) {
-          if (p) {
-            setPayload(p);
-            if (p.title && p.title !== "翻译结果" && p.title !== "贴图") setQuery(p.title);
-          } else {
-            setPayload({
-              id: "quick",
-              title: "贴图",
-              blocks: [],
-              x: 0,
-              y: 0,
-              width: 460,
-              height: 520,
-            });
-          }
-          void probeClipboard();
-        }
-      });
-    } else {
-      // 普通独立贴图模式
-      cmdGetPinPayload(id).then((p) => {
-        if (!disposed && p) setPayload(p);
-      });
-    }
-
-    // 独立窗体挂载即刻拉取全局设置，拉取成功后再探测剪贴板，确保凭据完全就绪
-    useSettingsStore
-      .getState()
-      .fetchSettings()
-      .finally(() => {
-        if (!disposed && (id === "quick" || id === "pin_quick")) {
-          void probeClipboard();
-        }
-      });
+    // 先恢复窗口内容与翻译设置，再用剪贴板启动一次查询。
+    Promise.all([
+      cmdGetPinPayload(id).catch(() => null),
+      useSettingsStore.getState().fetchSettings(),
+    ]).then(([p]) => {
+      if (disposed) return;
+      if (p) {
+        setPayload(p);
+        if (isQuick && p.title && p.title !== "翻译结果" && p.title !== "贴图") setQuery(p.title);
+      } else if (isQuick) {
+        setPayload({ id: "quick", title: "贴图", blocks: [], x: 0, y: 0, width: 460, height: 520 });
+      }
+      // 截图贴图/已有块内容打开时不覆盖原图翻译内容，仅空 quick 查词窗探测剪贴板
+      const hasPinnedBlocks = !!(p && p.blocks && p.blocks.length > 0);
+      if (isQuick && !hasPinnedBlocks) void probeClipboard();
+    }).catch(console.warn);
 
     // 监听 Tauri 事件：贴图内容更新、快捷查词再次唤醒、全局设置热变更
     let unlistenUpdated: (() => void) | null = null;
@@ -611,7 +572,7 @@ export function PinWindowApp() {
             setIsHoverExpanded(false);
             isHoverExpandedRef.current = false;
             await useSettingsStore.getState().fetchSettings();
-            void probeClipboard();
+            if (!disposed) void probeClipboard();
           }
         }).then((u) => {
           if (disposed) u();
@@ -631,6 +592,7 @@ export function PinWindowApp() {
 
     return () => {
       disposed = true;
+      transSeqRef.current++;
       if (unlistenUpdated) unlistenUpdated();
       if (unlistenTriggered) unlistenTriggered();
       if (unlistenSettings) unlistenSettings();
@@ -640,6 +602,7 @@ export function PinWindowApp() {
   // ── 模式与内容自适应窗口大小（翻译与对话模式窗口尺寸统一保持一致，均以对话窗口尺寸 460x520 起步，切换模式绝不缩放跳变） ──
   useEffect(() => {
     if (!isTauri() || typeof window === "undefined") return;
+    if (dockEdgeRef.current && !isHoverExpandedRef.current) return;
 
     if (collapsed) {
       import("@tauri-apps/api/window").then(({ getCurrentWindow, LogicalSize }) => {
@@ -724,24 +687,28 @@ export function PinWindowApp() {
   }, [handleClose]);
 
   // ── 复制全部译文 ──
-  const handleCopyAll = useCallback(() => {
+  const handleCopyAll = useCallback(async () => {
     if (!payload || payload.blocks.length === 0) return;
     const all = payload.blocks
       .map((b) => b.translated || b.original)
       .filter(Boolean)
       .join("\n");
     if (!all) return;
-    navigator.clipboard.writeText(all).catch(() => undefined);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(all);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { setCopied(false); }
   }, [payload]);
 
   // ── 逐条复制 ──
-  const handleCopyBlock = useCallback((text: string, index: number) => {
+  const handleCopyBlock = useCallback(async (text: string, index: number) => {
     if (!text) return;
-    navigator.clipboard.writeText(text).catch(() => undefined);
-    setCopiedBlockIdx(index);
-    setTimeout(() => setCopiedBlockIdx((curr) => (curr === index ? null : curr)), 1500);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedBlockIdx(index);
+      setTimeout(() => setCopiedBlockIdx((curr) => (curr === index ? null : curr)), 1500);
+    } catch { setCopiedBlockIdx(null); }
   }, []);
 
   // ── 滚轮调整字号（需配合 Ctrl 键，避免劫持并阻断译文/对话文本正常上下滚动） ──
@@ -779,6 +746,9 @@ export function PinWindowApp() {
   }, [payload?.blocks.length, isTranslating, activeTab]);
 
   const handleClearTranslateHistory = useCallback(() => {
+    ++transSeqRef.current;
+    setIsTranslating(false);
+    setHasError(false);
     setPayload((p) => (p ? { ...p, blocks: [] } : null));
     setQuery("");
     inputRef.current?.focus();

@@ -1,21 +1,21 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "name": "猫步翻译",
-  "release_date": "2026-11-27",
+  "release_date": "2026-12-02",
   "download_url": "https://github.com/maobukeai/catwalk-translator/releases",
-  "release_notes": "1. 全软件九大界面与交互全面升级为 Vision Liquid Glass 液态玻璃体系，支持浅色透光与深邃夜景切换；\n2. 统一全站所有下拉菜单（GlassSelect）与按钮/选项卡平滑弹性滑动指示器（SlidingHighlight）；\n3. 升级桌面常驻贴图窗、AI 对话浮窗、划词取词浮窗及靠边微胶囊安全区防裁切工艺；\n4. 升级 Mac 极简艺廊关于页、四大统一灵动 Sheet 弹窗及高对比度剪贴板速译通知；\n5. 增强离线 OCR、流式翻译与窗口状态记忆稳定性（前端 606 项与后端 263 项测试全部通过）。",
+  "release_notes": "1. 截图翻译显示全面升级：修复原位卡片划选防误拖、高对比阴影与动态边界避让；新增按住 Alt 透视原图与工具栏微调选区入口；有道面板升级为逐行成对排版并支持单段重试；长图导出支持换行与英文按词折行且解除 12 段静默截断；\n2. OCR 识别与擦除精度提升：修复批处理缓冲零填充、竖排 1.6x 旋转阈值、窄条检测缩放钳制、高分屏大标题行距与英文标点空格；背景采样改用外圈中位数并修复深色左边缘擦除回退；\n3. 核心翻译管线与多引擎加固：修复火山翻译 v4 HMAC-SHA256 签名、DeepL Free/Pro 路由、Bing Token 缓存与 CJK 防护；LLM 批处理升级数字 ID JSON 协议与按模型/风格/词库隔离缓存；打通 AI 对话真实 SSE 流式中止与图片翻译目标语种透传；\n4. 质量保障：修复既有设置面板遗留测试并新增前后端专项回归，前端 79/79 套件与后端全量 Rust 单元测试 100% 通过。",
   "assets": [
     {
-      "name": "MaobuTranslator_0.4.0_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.0/MaobuTranslator_0.4.0_x64-setup.exe",
-      "size": 9257206,
-      "sha256": "098337dfb2c716acff6a6bc7c840f9724f00f6edacdea68e590278e112e2d201"
+      "name": "MaobuTranslator_0.4.1_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/MaobuTranslator_0.4.1_x64-setup.exe",
+      "size": 0,
+      "sha256": null
     },
     {
-      "name": "猫步翻译_0.4.0_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.0/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.0_x64-setup.exe",
-      "size": 9257206,
-      "sha256": "098337dfb2c716acff6a6bc7c840f9724f00f6edacdea68e590278e112e2d201"
+      "name": "猫步翻译_0.4.1_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.1_x64-setup.exe",
+      "size": 0,
+      "sha256": null
     }
   ]
 }

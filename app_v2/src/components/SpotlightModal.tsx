@@ -8,6 +8,8 @@ import {
   cmdTranslatePhrasesStyled,
 } from "../services/tauri";
 import { speakText } from "../services/tts";
+import { detectSpeechLang } from "../services/langDetect";
+import { isTranslationFailure } from "../services/translationStatus";
 import type { TextQueryResponse, AppSettings, HistoryItem, LlmConfig } from "../services/types";
 import { useAppTheme } from "../hooks/useAppTheme";
 
@@ -43,6 +45,7 @@ function resolveSpotlightLlm(settings: AppSettings): LlmConfig | null {
 export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose, settings }) => {
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [result, setResult] = useState<TextQueryResponse | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [isFavorite, setIsFavorite] = useState(false);
@@ -62,6 +65,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     }
     ++querySeqRef.current;
     setLoading(false);
+    setError("");
     setQuery("");
     setResult(null);
     setIsFavorite(false);
@@ -118,6 +122,10 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     const seq = ++querySeqRef.current;
     let mainResolved = false;
     setLoading(true);
+    setError("");
+    setResult(null);
+    setIsFavorite(false);
+    setCopiedIndex(null);
 
     // Stage-0 闪电先锋快通道：毫秒级先行展示首屏释义
     const hasChinese = /[\u4e00-\u9fa5]/.test(q);
@@ -132,15 +140,9 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       .then(([flash]) => {
         if (mainResolved || seq !== querySeqRef.current) return;
         const trans = flash?.translated?.trim();
-        if (
-          !trans ||
-          trans.includes("点击重试") ||
-          trans.includes("网络连接超时") ||
-          trans.includes("未配置")
-        ) {
-          return;
-        }
+        if (!trans || isTranslationFailure(trans, flash.sourceTier)) return;
         const isShort = hasChinese ? q.length <= 15 : q.split(/\s+/).length <= 5;
+        setError("");
         setResult({
           original: q,
           wordDetail: isShort
@@ -174,10 +176,13 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         style: settings.translationStyle,
       });
       if (seq !== querySeqRef.current) return;
-      mainResolved = true;
-
-      setResult(res);
       setLoading(false);
+      if (!res.results.length) {
+        setError("未取得完整释义，请检查翻译源后重试。");
+        return;
+      }
+      mainResolved = true;
+      setResult(res);
 
       cmdGetHistory()
         .then(async (current) => {
@@ -188,7 +193,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
           if (res.results.length > 0 && !existed) {
             const topResult = res.results[0];
             const newHist: HistoryItem = {
-              id: `hist_${Date.now()}`,
+              id: `hist_${crypto.randomUUID()}`,
               original: res.original,
               translated: topResult.translated,
               sourceTier: topResult.sourceTier,
@@ -203,6 +208,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       if (seq !== querySeqRef.current) return;
       mainResolved = true;
       console.error("Spotlight search error:", err);
+      setError("查词失败，请稍后重试。");
       setLoading(false);
     }
   };
@@ -210,11 +216,12 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
   const handleSpeech = (text: string) => {
     if (!text) return;
     setIsSpeaking(true);
-    speakText(text, { lang: "en-US", onEnd: () => setIsSpeaking(false) });
+    speakText(text, { lang: detectSpeechLang(text), onEnd: () => setIsSpeaking(false) });
   };
 
   const handleToggleFavorite = async () => {
     if (!result || result.results.length === 0) return;
+    const seq = querySeqRef.current;
     try {
       const current = await cmdGetHistory();
       const existed = current.find((i) => i.original === result.original);
@@ -224,7 +231,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       } else {
         const topResult = result.results[0];
         const newHist: HistoryItem = {
-          id: `hist_${Date.now()}`,
+          id: `hist_${crypto.randomUUID()}`,
           original: result.original,
           translated: result.wordDetail?.definition || topResult.translated,
           sourceTier: topResult.sourceTier,
@@ -234,6 +241,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         await cmdAddHistory(newHist);
         fav = true;
       }
+      if (seq !== querySeqRef.current) return;
       setIsFavorite(fav);
       if (fav) setStarAnimKey((k) => k + 1);
     } catch (err) {
@@ -241,17 +249,21 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     }
   };
 
-  const handleCopy = (text: string, idx: number) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
+  const handleCopy = async (text: string, idx: number) => {
+    const seq = querySeqRef.current;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (seq !== querySeqRef.current) return;
+      setCopiedIndex(idx);
+      setTimeout(() => { if (seq === querySeqRef.current) setCopiedIndex(null); }, 1800);
+    } catch {
+      if (seq === querySeqRef.current) setError("复制失败，请选择译文后手动复制。");
     }
-    setCopiedIndex(idx);
-    setTimeout(() => setCopiedIndex(null), 1800);
   };
 
   if (!isOpen) return null;
 
-  const isExpanded = Boolean(result || loading);
+  const isExpanded = Boolean(result || loading || error);
   const quickSuggestions = recentTerms.length > 0 ? recentTerms : SPOTLIGHT_FALLBACK_TERMS;
 
   return (
@@ -303,7 +315,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") handleSearch();
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) handleSearch();
               }}
               placeholder="键入英文词条/短语，按 Enter 瞬间检索..."
               className={`w-full bg-transparent text-sm font-medium outline-none pr-7 ${
@@ -316,6 +328,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
                 onClick={() => {
                   ++querySeqRef.current;
                   setLoading(false);
+                  setError("");
                   setQuery("");
                   setResult(null);
                   setIsFavorite(false);
@@ -353,6 +366,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         </div>
 
         {/* 展开后的加载态或结果区 */}
+        {error && <p role="alert" className="select-text text-xs text-rose-500">{error}</p>}
         {isExpanded && (
           <div className="animate-spotlight-expand space-y-4">
             {loading ? (

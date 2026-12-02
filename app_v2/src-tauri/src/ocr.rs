@@ -1,7 +1,7 @@
 pub use crate::models::{BoundingBox, OcrResult, PhysicalRect, TextBlock};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // ─── Runtime status tracking ──────────────────────────────────────────────────
@@ -9,6 +9,8 @@ use std::sync::{Mutex, OnceLock};
 static OCR_RUNTIME_STATE: AtomicU8 = AtomicU8::new(0);
 // Rust-native ONNX engine: 0 = not attempted, 1 = warming, 2 = ready, 3 = failed
 static ONNX_RUNTIME_STATE: AtomicU8 = AtomicU8::new(0);
+// Process-level circuit breaker once legacy Python daemon fails to launch/handshake
+static DAEMON_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_ocr_warming() {
     OCR_RUNTIME_STATE.store(1, Ordering::SeqCst);
@@ -464,7 +466,10 @@ pub(crate) fn clean_ocr_text(raw: &str) -> String {
     }
     let chars: Vec<char> = trimmed.chars().collect();
     let mut cleaned = String::with_capacity(trimmed.len());
-    let is_ideograph = |c: char| matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}');
+    let is_ideograph = |c: char| matches!(
+        c,
+        '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    );
     let is_cjk_punctuation = |c: char| matches!(c,
         '\u{3001}'..='\u{303F}' | '\u{FF01}'..='\u{FF60}' | '“' | '”' | '‘' | '’'
     );
@@ -597,6 +602,9 @@ pub fn execute_native_ocr(crop_bmp_bytes: &[u8]) -> Result<OcrResult, String> {
 /// daemon 死亡后的重启重试有硬上限（1 次）。无上限的"重启即递归"会在
 /// daemon 持续秒退的环境（无 python / 脚本缺失）里无限递归直到栈溢出。
 fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> Result<OcrResult, String> {
+    let mut any_native_succeeded = false;
+    let mut last_err: Option<String> = None;
+
     // 0: Rust native ONNX first. The settings UI promises this order, and
     // accepting the first non-empty WinRT result used to turn partial OCR into
     // a false "complete" success with no chance for ONNX to recover missed rows.
@@ -613,10 +621,12 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
                 return Ok(rescue_fragmented_onnx(crop_bmp_bytes, res));
             }
             Ok(_) => {
-                eprintln!("[OCR] ONNX OCR 返回空结果，尝试 RapidOCR daemon...");
+                any_native_succeeded = true;
+                eprintln!("[OCR] ONNX OCR 返回空结果，尝试 WinRT...");
             }
             Err(e) => {
-                eprintln!("[OCR] ONNX OCR 错误 ({})，降级 RapidOCR daemon...", e);
+                eprintln!("[OCR] ONNX OCR 错误 ({})，降级 WinRT...", e);
+                last_err = Some(format!("ONNX OCR error: {}", e));
             }
         }
     }
@@ -626,9 +636,27 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
     {
         match execute_winrt_ocr(crop_bmp_bytes) {
             Ok(res) if !res.blocks.is_empty() => return Ok(res),
-            Ok(_) => eprintln!("[OCR] WinRT OCR 返回空结果，尝试 RapidOCR daemon..."),
-            Err(e) => eprintln!("[OCR] WinRT OCR 失败: {}，尝试 RapidOCR daemon...", e),
+            Ok(_) => {
+                any_native_succeeded = true;
+                eprintln!("[OCR] WinRT OCR 返回空结果");
+            }
+            Err(e) => {
+                eprintln!("[OCR] WinRT OCR 失败: {}", e);
+                if last_err.is_none() {
+                    last_err = Some(format!("WinRT OCR error: {}", e));
+                }
+            }
         }
+    }
+
+    // If a native engine succeeded cleanly with 0 blocks (truly blank crop), do
+    // not burn 3.5s spawning a legacy Python daemon.
+    if any_native_succeeded {
+        return Ok(OcrResult { blocks: vec![] });
+    }
+
+    if DAEMON_UNAVAILABLE.load(Ordering::SeqCst) {
+        return Err(last_err.unwrap_or_else(|| "所有本地 OCR 引擎均不可用".to_string()));
     }
 
     let b64 = crate::capture::encode_base64(crop_bmp_bytes);
@@ -648,11 +676,12 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
             }
             Err(e) => {
                 eprintln!(
-                    "[OCR] Daemon launch failed: {}. Degraded to empty blocks.",
+                    "[OCR] Daemon launch failed: {}. Marking daemon unavailable.",
                     e
                 );
+                DAEMON_UNAVAILABLE.store(true, Ordering::SeqCst);
                 mark_ocr_failed();
-                return Ok(OcrResult { blocks: vec![] });
+                return Err(last_err.unwrap_or(e));
             }
         }
     }
@@ -672,7 +701,8 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
         *guard = None;
         drop(guard);
         if restart_depth >= 1 {
-            return Ok(OcrResult { blocks: vec![] });
+            DAEMON_UNAVAILABLE.store(true, Ordering::SeqCst);
+            return Err(last_err.unwrap_or_else(|| format!("OCR daemon write failed: {}", e)));
         }
         return execute_native_ocr_with_retry(crop_bmp_bytes, restart_depth + 1);
     }
@@ -686,7 +716,8 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
             *guard = None;
             drop(guard);
             if restart_depth >= 1 {
-                return Ok(OcrResult { blocks: vec![] });
+                DAEMON_UNAVAILABLE.store(true, Ordering::SeqCst);
+                return Err(last_err.unwrap_or_else(|| "OCR daemon timed out".to_string()));
             }
             return execute_native_ocr_with_retry(crop_bmp_bytes, restart_depth + 1);
         }
@@ -697,7 +728,8 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
             *guard = None;
             drop(guard);
             if restart_depth >= 1 {
-                return Ok(OcrResult { blocks: vec![] });
+                DAEMON_UNAVAILABLE.store(true, Ordering::SeqCst);
+                return Err(last_err.unwrap_or_else(|| "OCR daemon exited unexpectedly".to_string()));
             }
             return execute_native_ocr_with_retry(crop_bmp_bytes, restart_depth + 1);
         }
@@ -1005,7 +1037,7 @@ fn rescue_toolbar_gap_crops(image: &[u8], primary: &OcrResult) -> Option<OcrResu
     let mut additions: Vec<TextBlock> = Vec::new();
     for gap in toolbar_gap_rects(primary, width, height) {
         let Some(crop) = crop_bmp(image, width, height, gap) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         for mut block in found.blocks {
             let label = block.text.trim();
             let chars = label.chars().filter(|c| !c.is_whitespace()).count();
@@ -1310,7 +1342,7 @@ fn rescue_attached_icon_tails(image: &[u8], primary: &OcrResult, alternate: &Ocr
         let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
             x, y, width: (right - x) as u32, height: (bottom - y) as u32,
         }) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if found.blocks.len() != 1 || found.blocks[0].confidence < 0.95
             || !found.blocks[0].text.trim().eq_ignore_ascii_case(prefix)
         { continue; }
@@ -1470,7 +1502,7 @@ fn confirm_alternate_word_in_pixels(
     let Some(crop) = crop_bmp(image, width, signed_height.unsigned_abs(), PhysicalRect {
         x, y, width: (right - x) as u32, height: (bottom - y) as u32,
     }) else { return false };
-    let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { return false };
+    let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { return false };
     found.blocks.len() == 1 && found.blocks[0].confidence >= 0.85
         && found.blocks[0].text.trim().eq_ignore_ascii_case(alternate_word)
 }
@@ -1606,7 +1638,7 @@ fn rescue_mixed_script_urls(image: &[u8], mut primary: OcrResult) -> OcrResult {
         let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
             x, y, width: (right - x) as u32, height: (bottom - y) as u32,
         }) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if found.blocks.len() != 1 || found.blocks[0].confidence < 0.90 {
             continue;
         }
@@ -1723,7 +1755,7 @@ fn rescue_punctuation_tail_artifacts(image: &[u8], mut primary: OcrResult) -> Oc
         let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
             x, y, width: (end_x - x) as u32, height: (end_y - y) as u32,
         }) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if found.blocks.len() != 1 { continue; }
         let row: Vec<&TextBlock> = row_indices.iter().map(|&i| &primary.blocks[i]).collect();
         if confirmed_punctuation_tail_artifact(&row, suspect, &found.blocks[0]) {
@@ -1775,7 +1807,7 @@ fn tighten_unseen_leading_pixels(image: &[u8], mut primary: OcrResult) -> OcrRes
             let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
                 x, y: top, width: (right - x) as u32, height: (bottom - top) as u32,
             }) else { continue };
-            let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+            let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
             if found.blocks.len() != 1 {
                 continue;
             }
@@ -1875,7 +1907,7 @@ fn rescue_overlapping_rows(image: &[u8], mut primary: OcrResult) -> OcrResult {
         let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
             x, y, width: (end_x - x) as u32, height: (end_y - y) as u32,
         }) else { index += 1; continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else {
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else {
             index += 1;
             continue;
         };
@@ -1937,7 +1969,7 @@ fn refine_gap_insert_from_pixels(
     let gap = PhysicalRect { x, y: top, width: (end - x) as u32,
         height: (bottom - top) as u32 };
     let crop = crop_bmp(image, width, height, gap)?;
-    let found = crate::onnx_ocr::recognize_bmp(&crop).ok()?;
+    let found = crate::onnx_ocr::recognize_bmp_plain(&crop).ok()?;
     if found.blocks.len() != 1 {
         return None;
     }
@@ -2052,7 +2084,7 @@ fn refine_line_tail_from_pixels(
     let crop = crop_bmp(image, width, height, PhysicalRect {
         x, y: top, width: (right - x) as u32, height: (bottom - top) as u32,
     })?;
-    let found = crate::onnx_ocr::recognize_bmp(&crop).ok()?;
+    let found = crate::onnx_ocr::recognize_bmp_plain(&crop).ok()?;
     if found.blocks.len() != 1 || found.blocks[0].confidence < 0.78 {
         return None;
     }
@@ -2371,7 +2403,7 @@ fn rescue_colored_icon_suffix(image: &[u8], mut primary: OcrResult) -> OcrResult
         let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
         let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
         let Some(crop) = crop_bmp(image, width, height, crop_rect) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if found.blocks.len() != 1 || found.blocks[0].confidence < 0.90
             || (!geometry_only && found.blocks[0].confidence <= block.confidence + 0.04)
             || found.blocks[0].text.trim() != expected
@@ -2693,7 +2725,7 @@ fn rescue_dark_uncovered_text_rows(image: &[u8], mut primary: OcrResult) -> OcrR
     } else { 0 };
     for row in dark_uncovered_text_rows(image, &primary).into_iter().take(3) {
         let Some(crop) = crop_bmp(image, image_width, image_height, row) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         for mut block in found.blocks {
             let center = row.y + block.box_rect.y + block.box_rect.height as i32 / 2;
             if block.confidence < 0.85 || block.box_rect.height < 6
@@ -2753,7 +2785,7 @@ fn rescue_dark_command_tails(image: &[u8], mut primary: OcrResult) -> OcrResult 
         let ink_right = row.x + row.width as i32 - 8;
         if ink_right - old_right < 20 { continue; }
         let Some(crop) = crop_bmp(image, width, height, row) else { continue };
-        let Ok(result) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(result) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if result.blocks.len() != 1 { continue; }
         let mut candidate = result.blocks.into_iter().next().unwrap();
         // Paddle's CTC decoder can use a mathematical minus for a shell dash;
@@ -2858,7 +2890,7 @@ fn rescue_dark_cjk_fragment_gaps(image: &[u8], mut primary: OcrResult) -> OcrRes
             width: (crop_right - crop_x).max(1) as u32,
             height: (crop_bottom - crop_y).max(1) as u32 };
         let Some(crop) = crop_bmp(image, width, height, crop_rect) else { continue };
-        let Ok(found) = crate::onnx_ocr::recognize_bmp(&crop) else { continue };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         if found.blocks.len() != 1 { continue; }
         let candidate = &found.blocks[0];
         let new_left = crop_x + candidate.box_rect.x;
@@ -2884,7 +2916,11 @@ fn rescue_dark_cjk_fragment_gaps(image: &[u8], mut primary: OcrResult) -> OcrRes
 
 #[cfg(target_os = "windows")]
 fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
+    let rescue_started = std::time::Instant::now();
     let primary = rescue_dark_cjk_fragment_gaps(image, primary);
+    if rescue_started.elapsed().as_millis() >= 250 {
+        return primary;
+    }
     let primary = tighten_unseen_leading_pixels(image, primary);
     let primary = rescue_overlapping_rows(image, primary);
     let primary = rescue_punctuation_tail_artifacts(image, primary);
@@ -2894,6 +2930,9 @@ fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
     // A small user-selected crop may contain only one toolbar label and one
     // icon, so it must not depend on the full-screen dense-toolbar heuristic.
     let primary = rescue_colored_icon_suffix(image, primary);
+    if rescue_started.elapsed().as_millis() >= 250 {
+        return primary;
+    }
     let fragmented = should_review_fragmented_result(&primary);
     let suspicious_gaps = should_review_suspicious_row_gaps(&primary);
     let dense_toolbar = should_review_dense_toolbar(&primary);
@@ -3780,11 +3819,26 @@ pub fn execute_native_ocr_with_engine(
             #[cfg(target_os = "windows")]
             {
                 match execute_winrt_ocr(crop_bmp_bytes) {
-                    Ok(res) if !res.blocks.is_empty() => return Ok(res),
-                    Ok(_) => eprintln!("[OCR] WinRT 返回空结果，降级到 auto"),
-                    Err(e) => eprintln!("[OCR] WinRT 错误: {}，降级到 auto", e),
+                    Ok(res) => return Ok(res),
+                    Err(e) => {
+                        eprintln!("[OCR] WinRT 错误: {}，降级到备用引擎", e);
+                        if onnx_available() || crate::onnx_ocr::model_files_present() {
+                            let eng = crate::onnx_ocr::get_engine();
+                            let onnx_res = eng.recognize_bmp(crop_bmp_bytes);
+                            drop(eng);
+                            if let Ok(res) = onnx_res {
+                                return Ok(if res.blocks.is_empty() {
+                                    res
+                                } else {
+                                    rescue_fragmented_onnx(crop_bmp_bytes, res)
+                                });
+                            }
+                        }
+                        return Err(format!("WinRT OCR 识别失败: {}", e));
+                    }
                 }
             }
+            #[cfg(not(target_os = "windows"))]
             execute_native_ocr(crop_bmp_bytes)
         }
         "onnx" => {
@@ -3796,8 +3850,15 @@ pub fn execute_native_ocr_with_engine(
                     Ok(res) if !res.blocks.is_empty() => {
                         return Ok(rescue_fragmented_onnx(crop_bmp_bytes, res));
                     }
-                    Ok(_) => eprintln!("[OCR] ONNX 返回空结果，降级"),
-                    Err(e) => eprintln!("[OCR] ONNX 错误: {}，降级", e),
+                    Ok(empty) => return Ok(empty),
+                    Err(e) => {
+                        eprintln!("[OCR] ONNX 错误: {}，降级到 WinRT", e);
+                        #[cfg(target_os = "windows")]
+                        if let Ok(res) = execute_winrt_ocr(crop_bmp_bytes) {
+                            return Ok(res);
+                        }
+                        return Err(format!("ONNX OCR 识别失败: {}", e));
+                    }
                 }
             }
             execute_native_ocr(crop_bmp_bytes)

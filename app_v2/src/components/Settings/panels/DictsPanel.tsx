@@ -220,16 +220,18 @@ export const DictsPanel: React.FC = () => {
   // 离线词库引擎：真实文件系统安装状态（Rust 端 offline.rs，无模拟下载）
   const [offlineEngineStatus, setOfflineEngineStatus] = useState<OfflineEngineStatus | null>(null);
   const [offlineBusy, setOfflineBusy] = useState(false);
+  const [offlineError, setOfflineError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     cmdOfflineStatus()
       .then((st) => { if (!cancelled) setOfflineEngineStatus(st); })
-      .catch(() => { if (!cancelled) setOfflineEngineStatus(null); });
+      .catch((err) => { if (!cancelled) setOfflineError(`读取离线引擎状态失败：${String(err)}`); });
     return () => { cancelled = true; };
   }, []);
 
   const handleOfflineInstall = async () => {
+    setOfflineError(null);
     setOfflineBusy(true);
     try {
       const st = await cmdOfflineInstall();
@@ -238,13 +240,14 @@ export const DictsPanel: React.FC = () => {
         installOfflineModel(st.modelId, st.modelName, Math.max(1, Math.round(st.storageBytes / (1024 * 1024))));
       }
     } catch (err) {
-      console.warn('离线引擎安装失败:', err);
+      setOfflineError(`离线引擎安装失败：${String(err)}`);
     } finally {
       setOfflineBusy(false);
     }
   };
 
   const handleOfflineUninstall = async () => {
+    setOfflineError(null);
     setOfflineBusy(true);
     try {
       const st = await cmdOfflineUninstall();
@@ -253,7 +256,7 @@ export const DictsPanel: React.FC = () => {
         uninstallOfflineModel(offlineEngineStatus?.modelId || 'offline-phrase-dict-v1');
       }
     } catch (err) {
-      console.warn('离线引擎卸载失败:', err);
+      setOfflineError(`离线引擎卸载失败：${String(err)}`);
     } finally {
       setOfflineBusy(false);
     }
@@ -436,6 +439,7 @@ export const DictsPanel: React.FC = () => {
                 )}
               </div>
             </div>
+            {offlineError && <p role="alert" className="text-xs text-rose-500">{offlineError}</p>}
           </div>
 
           {/* 1. 内置 6 套 CG/3D 软件专属词库 */}

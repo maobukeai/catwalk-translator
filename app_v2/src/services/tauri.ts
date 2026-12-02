@@ -19,6 +19,7 @@ import type {
   UpdateAssetInfo,
 } from './types';
 import { evaluateTranslationQuality } from './smartQualityFilter';
+import { isTranslationFailure } from './translationStatus';
 
 export const isTauri = (): boolean => {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -674,13 +675,15 @@ export interface ImageTranslateResponse {
 export async function cmdImageOcrTranslate(
   imageBase64: string,
   preset: string,
-  llmConfig: import('./types').LlmConfig | null
+  llmConfig: import('./types').LlmConfig | null,
+  targetLang?: string
 ): Promise<ImageTranslateResponse> {
   if (isTauri()) {
     return await invoke<ImageTranslateResponse>('cmd_image_ocr_translate', {
       imageBase64,
       preset,
       llmConfig: llmConfig ?? null,
+      targetLang: targetLang ?? null,
     });
   }
   // Browser/demo fallback: pretend one line of text was recognised.
@@ -705,25 +708,28 @@ export async function cmdImageOcrTranslate(
 }
 
 export function detectLanguage(text: string): { detected: import('./types').LanguageCode; suggestedTarget: import('./types').LanguageCode } {
-  // Kana must be checked before Han: Japanese commonly contains both.
-  const hasJapanese = /[\u3040-\u30ff]/.test(text);
-  const hasKorean = /[\uac00-\ud7af]/.test(text);
-  if (hasJapanese) {
-    return { detected: 'ja', suggestedTarget: 'zh-CN' };
-  }
-  if (hasKorean) {
-    return { detected: 'ko', suggestedTarget: 'zh-CN' };
-  }
-  // A Chinese caption in an otherwise English screenshot must not flip the
-  // whole transferred document into English. Count the dominant script.
+  const kanaCount = (text.match(/[\u3040-\u30ff]/g) || []).length;
+  const hangulCount = (text.match(/[\uac00-\ud7af]/g) || []).length;
   const hanCount = (text.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g) || []).length;
   const latinCount = (text.match(/[A-Za-z\u00c0-\u024f]/g) || []).length;
   const lowerLatinCount = (text.match(/[a-z]/g) || []).length;
   const cyrillicCount = (text.match(/[\u0400-\u04ff]/g) || []).length;
+  const totalLetters = Math.max(1, kanaCount + hangulCount + hanCount + latinCount + cyrillicCount);
+
+  if (kanaCount >= 2 || (kanaCount > 0 && kanaCount * 100 >= totalLetters * 15)) {
+    return { detected: 'ja', suggestedTarget: 'zh-CN' };
+  }
+  if (hangulCount >= 2 || (hangulCount > 0 && hangulCount * 100 >= totalLetters * 15)) {
+    return { detected: 'ko', suggestedTarget: 'zh-CN' };
+  }
   if (cyrillicCount > Math.max(hanCount, latinCount)) {
     return { detected: 'ru', suggestedTarget: 'zh-CN' };
   }
-  if (hanCount > 0 && (hanCount >= latinCount || (!text.includes('\n') && latinCount <= 12 && lowerLatinCount <= 4))) {
+  // 汉字单字信息密度约为拉丁字母 2 倍；同时保留单行缩写词条（如 "AI 与 MCP"）判定为中文
+  if (
+    hanCount > 0 &&
+    (hanCount * 2 >= latinCount || (!text.includes('\n') && latinCount <= 12 && lowerLatinCount <= 4))
+  ) {
     return { detected: 'zh-CN', suggestedTarget: 'en' };
   }
   return { detected: 'en', suggestedTarget: 'zh-CN' };
@@ -1176,6 +1182,7 @@ export async function fetchLlmTranslate(
     if (!res.ok) throw new Error(`LLM API error ${res.status}`);
     const json = await res.json();
     const content = json?.choices?.[0]?.message?.content?.trim() || '';
+    if (!content) throw new Error('LLM returned an empty translation');
     return {
       trans: content,
       tier: 'LLM API',
@@ -1208,7 +1215,7 @@ export async function cmdUniversalTranslate(
         'cmd_universal_translate',
         { req }
       );
-      if (resp && resp.engines && resp.engines.length > 0) {
+      if (resp && Array.isArray(resp.engines)) {
         return resp;
       }
     } catch (err) {
@@ -1407,28 +1414,7 @@ export async function cmdUniversalTranslate(
   }
 
   const isRetryStatus = (e: import('./types').MultiEngineTranslation) =>
-    e.sourceTier === 'Online (Retry)' ||
-    e.sourceTier === 'LLM (Config Required)' ||
-    e.sourceTier === 'LLM (Auth Error)' ||
-    e.sourceTier === 'LLM (Quota Error)' ||
-    e.sourceTier === 'Online (Unconfigured)' ||
-    e.translated.includes('点击重试') ||
-    e.translated.includes('网络连接超时') ||
-    e.translated.includes('未配置') ||
-    e.translated.includes('需配置') ||
-    e.translated.includes('API Key') ||
-    e.translated.includes('额度不足') ||
-    e.translated.includes('鉴权失败');
-
-  const isRetryTranslation = (text: string) =>
-    !text ||
-    text.includes('点击重试') ||
-    text.includes('网络连接超时') ||
-    text.includes('未配置') ||
-    text.includes('需配置') ||
-    text.includes('API Key') ||
-    text.includes('额度不足') ||
-    text.includes('鉴权失败');
+    isTranslationFailure(e.translated, e.sourceTier);
 
   // 优先保证有效 AI 大模型翻译 (LLM API) 排在最前，其次词库、其他有效在线翻译，待配置/鉴权错误/重试项排在最后
   engines.sort((a, b) => {
@@ -1468,7 +1454,7 @@ export async function cmdUniversalTranslate(
   }
 
   // 智能优先挑选首个有效且非重试态的翻译结果
-  if (isRetryTranslation(mainTranslation)) {
+  if (isTranslationFailure(mainTranslation)) {
     const tiers = req.translationTiers || ['Preset Dictionary', 'LLM API', 'Online Fallback'];
     for (const tier of tiers) {
       const matchedEngine = engines.find((e) => e.sourceTier === tier && !isRetryStatus(e));
@@ -1479,7 +1465,7 @@ export async function cmdUniversalTranslate(
     }
   }
 
-  if (isRetryTranslation(mainTranslation)) {
+  if (isTranslationFailure(mainTranslation)) {
     const valid = engines.find((e) => !isRetryStatus(e));
     if (valid) {
       mainTranslation = valid.translated;
@@ -1538,12 +1524,17 @@ export async function cmdQueryText(
   ]);
 
   const original = (univRes.original || trimmed).trim();
+  const results = univRes.engines.filter(e => !isTranslationFailure(e.translated, e.sourceTier));
+  if (!results.length && dictHit?.definitions?.length) {
+    results.push({ engineName: '通用离线词典', translated: dictHit.definitions.join('\n'), sourceTier: 'Offline Dict' });
+  }
+  const definition = results.find(e => e.translated === univRes.mainTranslation)?.translated || results[0]?.translated;
   const hasChinese = /[\u4e00-\u9fa5]/.test(original);
   const isShortQuery = hasChinese ? original.length <= 15 : original.split(/\s+/).length <= 5;
 
   let wordDetail: import('./types').WordDetail | null = null;
 
-  if (isShortQuery && original.length > 0) {
+  if (isShortQuery && original.length > 0 && definition) {
     let phoneticUs = '';
     let phoneticUk = '';
     let pos = hasChinese ? '常用词条 / 表达' : '通用 / 专业术语';
@@ -1567,18 +1558,18 @@ export async function cmdQueryText(
     const examples = hasChinese
       ? [
           `中文语境：日常交流与软件界面中的常用词汇“${original}”。`,
-          `英文释义：Corresponding English expression is "${univRes.mainTranslation}".`,
+          `英文释义：Corresponding English expression is "${definition}".`,
         ]
       : [
           `语境例句：The parameter "${original}" is configured in the current workflow.`,
-          `中文释义：在专业工作流与用户界面中通常表示“${univRes.mainTranslation}”。`,
+          `中文释义：在专业工作流与用户界面中通常表示“${definition}”。`,
         ];
 
     wordDetail = {
       phoneticUs,
       phoneticUk,
       pos,
-      definition: univRes.mainTranslation,
+      definition,
       examples,
       cgDomainNote: `多源对照 [${preset ? preset.toUpperCase() : 'GENERAL'}]`,
     };
@@ -1587,7 +1578,7 @@ export async function cmdQueryText(
   return {
     original: univRes.original || original,
     wordDetail,
-    results: univRes.engines,
+    results,
   };
 }
 
@@ -1778,12 +1769,13 @@ export async function fetchAiDeepTranslationAnalysis(
     return null;
   }
 
-  // 简单快速哈希生成持久化缓存键
+  // 简单快速哈希生成持久化缓存键（按模型/供应商隔离）
   let hashVal = 0;
   for (let i = 0; i < trimmedSource.length; i++) {
     hashVal = ((hashVal << 5) - hashVal + trimmedSource.charCodeAt(i)) | 0;
   }
-  const cacheKey = `maobu_ai_deep_${sourceLang}_${targetLang}_${hashVal}`;
+  const modelScope = `${config.provider || 'custom'}_${config.model || 'default'}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cacheKey = `maobu_ai_deep_${sourceLang}_${targetLang}_${modelScope}_${hashVal}`;
 
   if (!bypassCache && typeof localStorage !== 'undefined') {
     try {
@@ -1903,6 +1895,27 @@ Schema:
 
       if ((rewrites.length > 0 || vocabulary.length > 0 || examples.length > 0) && typeof localStorage !== 'undefined') {
         try {
+          const prefix = 'maobu_ai_deep_';
+          const existing: { key: string; ts: number }[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k || !k.startsWith(prefix) || k === cacheKey) continue;
+            let ts = 0;
+            try {
+              const parsedItem = JSON.parse(localStorage.getItem(k) || 'null');
+              if (parsedItem && typeof parsedItem.timestamp === 'number') ts = parsedItem.timestamp;
+            } catch {
+              // treat corrupted entries as oldest
+            }
+            existing.push({ key: k, ts });
+          }
+          if (existing.length >= 60) {
+            existing.sort((a, b) => a.ts - b.ts);
+            const dropCount = existing.length - 59;
+            for (let i = 0; i < dropCount; i++) {
+              localStorage.removeItem(existing[i].key);
+            }
+          }
           localStorage.setItem(cacheKey, JSON.stringify(result));
         } catch {
           // ignore cache quota
@@ -1945,10 +1958,7 @@ const DEFAULT_MOCK_HISTORY: import('./types').HistoryItem[] = [
   },
 ];
 
-export async function cmdGetHistory(): Promise<import('./types').HistoryItem[]> {
-  if (isTauri()) {
-    return await invoke<import('./types').HistoryItem[]>('cmd_get_history');
-  }
+function readBrowserHistory(): import('./types').HistoryItem[] {
   const cached = localStorage.getItem(MOCK_HISTORY_KEY);
   if (cached) {
     try {
@@ -1961,13 +1971,19 @@ export async function cmdGetHistory(): Promise<import('./types').HistoryItem[]> 
   return DEFAULT_MOCK_HISTORY;
 }
 
+export async function cmdGetHistory(): Promise<import('./types').HistoryItem[]> {
+  if (isTauri()) {
+    return await invoke<import('./types').HistoryItem[]>('cmd_get_history');
+  }
+  return readBrowserHistory();
+}
+
 export async function cmdDeleteHistoryEntry(id: string): Promise<void> {
   if (isTauri()) {
     await invoke('cmd_delete_history', { id });
     return;
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = readBrowserHistory();
   localStorage.setItem(MOCK_HISTORY_KEY, JSON.stringify(historyList.filter((i) => i.id !== id)));
 }
 
@@ -1975,8 +1991,7 @@ export async function cmdDeleteHistoryEntries(ids: string[]): Promise<number> {
   if (isTauri()) {
     return await invoke<number>('cmd_delete_history_entries', { ids });
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = readBrowserHistory();
   const beforeLen = historyList.length;
   const filtered = historyList.filter((item) => !ids.includes(item.id));
   localStorage.setItem(MOCK_HISTORY_KEY, JSON.stringify(filtered));
@@ -1987,8 +2002,7 @@ export async function cmdBatchSetFavorite(ids: string[], isFavorite: boolean): P
   if (isTauri()) {
     return await invoke<number>('cmd_batch_set_favorite', { ids, isFavorite });
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = readBrowserHistory();
   let count = 0;
   const updated = historyList.map((item) => {
     if (ids.includes(item.id)) {
@@ -2006,8 +2020,7 @@ export async function cmdClearUnfavoritedHistory(): Promise<number> {
   if (isTauri()) {
     return await invoke<number>('cmd_clear_unfavorited_history');
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = readBrowserHistory();
   const beforeLen = historyList.length;
   const filtered = historyList.filter((i) => i.isFavorite);
   localStorage.setItem(MOCK_HISTORY_KEY, JSON.stringify(filtered));
@@ -2019,7 +2032,7 @@ export async function cmdClearHistory(): Promise<void> {
     await invoke('cmd_clear_history');
     return;
   }
-  localStorage.removeItem(MOCK_HISTORY_KEY);
+  localStorage.setItem(MOCK_HISTORY_KEY, '[]');
 }
 
 /// Save a translation entry into history, de-duplicating by original text.
@@ -2031,8 +2044,7 @@ export async function saveTranslationHistory(
 ): Promise<void> {
   const text = original.trim();
   if (!text || !translated.trim()) return;
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = await cmdGetHistory();
   const existing = historyList.find((i) => i.original === text);
 
   // 智能甄选判定是否自动加星标收藏（支持显式指定，或自动评估优质专业词汇）
@@ -2047,13 +2059,13 @@ export async function saveTranslationHistory(
   // 若已存在且未收藏，而新传入判定为优质词汇，更新为收藏状态
   if (existing) {
     if (!existing.isFavorite && isFavorite) {
-      await cmdToggleFavorite(existing.id);
+      await cmdBatchSetFavorite([existing.id], true);
     }
     return;
   }
 
   await cmdAddHistory({
-    id: `hist_${Date.now()}`,
+    id: `hist_${crypto.randomUUID()}`,
     original: text,
     translated,
     sourceTier: sourceTier || 'Online Fallback',
@@ -2074,18 +2086,24 @@ export async function cmdAddHistory(item: import('./types').HistoryItem): Promis
     await invoke('cmd_add_history', { item });
     return;
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
-  const updated = [item, ...historyList.filter((i) => i.original !== item.original)];
-  localStorage.setItem(MOCK_HISTORY_KEY, JSON.stringify(updated.slice(0, 100)));
+  const historyList = readBrowserHistory();
+  const matching = historyList.filter(entry => entry.original === item.original);
+  const saved = {
+    ...item,
+    id: matching[0]?.id ?? item.id,
+    isFavorite: item.isFavorite || matching.some(entry => entry.isFavorite),
+  };
+  const updated = [saved, ...historyList.filter(entry => entry.original !== item.original && entry.id !== saved.id)];
+  let freeSlots = Math.max(0, 2000 - updated.filter(entry => entry.isFavorite).length);
+  const retained = updated.filter(entry => entry.isFavorite || freeSlots-- > 0);
+  localStorage.setItem(MOCK_HISTORY_KEY, JSON.stringify(retained));
 }
 
 export async function cmdToggleFavorite(id: string): Promise<boolean> {
   if (isTauri()) {
     return await invoke<boolean>('cmd_toggle_favorite', { id });
   }
-  const current = await cmdGetHistory();
-  const historyList = Array.isArray(current) ? current : [];
+  const historyList = readBrowserHistory();
   let favState = false;
   const updated = historyList.map((item) => {
     if (item.id === id) {
@@ -2141,10 +2159,18 @@ export interface ChatStreamDelta {
  * 非流式端点（Gemini 原生等）由 Rust 侧合并为单次 onDelta。
  * 浏览器/JSDOM mock 模式下模拟打字机分块推送。
  */
+export async function cmdCancelChatStream(streamId: string): Promise<void> {
+  if (!streamId) return;
+  if (isTauri()) {
+    await invoke('cmd_cancel_chat_stream', { streamId });
+  }
+}
+
 export async function cmdChatLlmStream(
   messages: { role: string; content: string }[],
   config: import('./types').LlmConfig,
-  onDelta: (text: string, reasoning?: string) => void
+  onDelta: (text: string, reasoning?: string) => void,
+  streamId?: string
 ): Promise<string> {
   if (isTauri()) {
     const { Channel } = await import('@tauri-apps/api/core');
@@ -2157,6 +2183,7 @@ export async function cmdChatLlmStream(
     return await invoke<string>('cmd_chat_llm_stream', {
       messages,
       config,
+      streamId: streamId ?? null,
       onDelta: channel,
     });
   }

@@ -378,17 +378,21 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
   containerWidth: number,
   containerHeight: number,
   margin = 4,
-  verticalBounds?: { top: number; bottom: number },
+  bounds?: { top?: number; bottom?: number; left?: number; right?: number },
 ): T[] {
   if (blocks.length === 0) return [];
 
   const getH = (b: T) => Math.max(b.aabbH ?? 0, b.logicalH);
   const getW = (b: T) => Math.max(b.aabbW ?? 0, b.logicalW);
-  const hasBounds = !!verticalBounds
-    && Number.isFinite(verticalBounds.top) && Number.isFinite(verticalBounds.bottom)
-    && Math.floor(Math.min(containerHeight, verticalBounds.bottom)) > Math.ceil(Math.max(0, verticalBounds.top));
-  const top = hasBounds ? Math.ceil(Math.max(0, verticalBounds!.top)) : 0;
-  const bottom = hasBounds ? Math.floor(Math.min(containerHeight, verticalBounds!.bottom)) : containerHeight;
+  const hasBounds = !!bounds
+    && Number.isFinite(bounds.top) && Number.isFinite(bounds.bottom)
+    && Math.floor(Math.min(containerHeight, bounds.bottom!)) > Math.ceil(Math.max(0, bounds.top!));
+  const top = hasBounds ? Math.ceil(Math.max(0, bounds!.top!)) : 0;
+  const bottom = hasBounds ? Math.floor(Math.min(containerHeight, bounds!.bottom!)) : containerHeight;
+  const leftBound = bounds && Number.isFinite(bounds.left)
+    ? Math.max(0, Math.ceil(bounds.left!)) : 0;
+  const rightBound = bounds && Number.isFinite(bounds.right) && bounds.right! > leftBound + 40
+    ? Math.min(containerWidth, Math.floor(bounds.right!)) : containerWidth;
 
   // Sort blocks by logicalY ascending
   const resolved = blocks.map((b) => ({ ...b, logicalY: Math.round(b.logicalY) }))
@@ -444,6 +448,8 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
   }
   const sameRowGroups = [...rowMap.values()].filter((group) => group.length > 1);
 
+  const horizAdjusted = new Array<boolean>(n).fill(false);
+
   for (const group of sameRowGroups) {
     group.sort((a, b) => resolved[a].logicalX - resolved[b].logicalX);
 
@@ -454,16 +460,17 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
       const rightEdge = resolved[cur].logicalX + getW(resolved[cur]) + margin;
       if (rightEdge > resolved[next].logicalX) {
         resolved[next].logicalX = rightEdge;
+        horizAdjusted[next] = true;
       }
     }
 
-    // 若行尾超出容器可用宽度，执行同行等比微缩
+    // 若行尾超出可用边界（选区右界或容器右界），执行同行等比微缩
     const last = group[group.length - 1];
     const rowRight = resolved[last].logicalX + getW(resolved[last]);
-    if (rowRight > containerWidth - margin) {
+    if (rowRight > rightBound - margin) {
       const first = group[0];
       const startX = resolved[first].logicalX;
-      const availableW = Math.max(40, containerWidth - margin - startX);
+      const availableW = Math.max(40, rightBound - margin - startX);
       const totalNeeded = rowRight - startX;
       const scale = Math.max(0.65, availableW / totalNeeded);
 
@@ -472,12 +479,10 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
         const origW = getW(resolved[idx]);
         const newW = Math.round(origW * scale);
         resolved[idx].logicalX = Math.round(curX);
-        // This is a real layout constraint, not merely a smaller collision
-        // claim. OverlayBlockCard derives its font-fit width from logicalW.
-        // Updating only aabbW made the algorithm believe cards had shrunk while
-        // the DOM kept rendering at the original width and still overlapped.
-        resolved[idx].logicalW = newW;
+        resolved[idx].logicalW = Math.min(resolved[idx].logicalW, newW);
+        resolved[idx].layoutMaxWidth = Math.min(resolved[idx].layoutMaxWidth ?? Infinity, newW);
         resolved[idx].aabbW = newW;
+        horizAdjusted[idx] = true;
         curX += newW + margin;
       }
     }
@@ -549,13 +554,25 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
     }
     bi.logicalY = Math.max(Math.round(bi.logicalY), Math.ceil(minY));
   }
-  // Horizontal clamping is unchanged; source rectangles/erase patches remain
-  // anchored separately from these display positions.
+  // Horizontal clamping: pass-0 pushed blocks stay inside [leftBound, rightBound];
+  // unpushed solitary blocks still clamp safely inside [0, viewportWidth - width].
   for (let i = 0; i < n; i++) {
     const width = getW(resolved[i]);
-    resolved[i].logicalX = Math.round(
-      Math.max(0, Math.min(resolved[i].logicalX, Math.max(0, containerWidth - width)))
+    const minX = horizAdjusted[i] ? leftBound : 0;
+    const maxX = horizAdjusted[i] ? rightBound : containerWidth;
+    const clampedX = Math.round(
+      Math.max(minX, Math.min(resolved[i].logicalX, Math.max(minX, maxX - width)))
     );
+    resolved[i].logicalX = clampedX;
+    for (let j = 0; j < i; j++) {
+      const bi = resolved[j];
+      const bj = resolved[i];
+      const overlapY = Math.min(bi.logicalY + getH(bi), bj.logicalY + getH(bj))
+        - Math.max(bi.logicalY, bj.logicalY);
+      if (overlapY > COLLISION_EPS && overlapXOf(getW, bi, bj) > COLLISION_EPS) {
+        bj.logicalY = Math.max(bj.logicalY, Math.ceil(bi.logicalY + getH(bi) + margin));
+      }
+    }
   }
 
   return resolved;

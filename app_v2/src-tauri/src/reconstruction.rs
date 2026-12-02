@@ -40,10 +40,10 @@ impl LineClusterer {
     ///
     /// Use the caller threshold as a floor, with a modest height-aware allowance.
     fn max_line_gap(h_ref: f32, threshold: f32) -> f32 {
-        // Keep the caller's threshold meaningful and scale only modestly with
-        // glyph height. The old 24px floor joined separate short UI labels and
-        // CJK buttons into one sentence.
-        threshold.max(h_ref * 0.80).clamp(6.0, 18.0)
+        // Scale the horizontal gap limit proportionally with font height so
+        // high-DPI/large headings do not split across ordinary word spaces.
+        let max_cap = (h_ref * 1.4).max(18.0).min(80.0);
+        threshold.max(h_ref * 0.85).clamp(6.0, max_cap)
     }
 
     /// Pixel gap between two boxes (0 when they already overlap horizontally).
@@ -322,7 +322,11 @@ impl WordMerger {
             if !text.is_empty() {
                 let previous = text.chars().last().unwrap();
                 let next = block.text.chars().next().unwrap_or_default();
-                if previous.is_ascii_alphanumeric() && next.is_ascii_alphanumeric() {
+                let prev_needs_space = previous.is_ascii_alphanumeric()
+                    || matches!(previous, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']');
+                let next_needs_space = next.is_ascii_alphanumeric()
+                    || matches!(next, '(' | '"' | '\'');
+                if prev_needs_space && next_needs_space {
                     text.push(' ');
                 }
             }
@@ -514,17 +518,21 @@ impl WordMerger {
                 let next_char = b.text.chars().next();
                 let needs_space = match (prev_char, next_char) {
                     (Some(p), Some(n)) => {
-                        let both_non_cjk = !is_cjk_or_fullwidth(p) && !is_cjk_or_fullwidth(n);
-                        let mixed_script = (p.is_ascii_alphanumeric() && is_cjk_or_fullwidth(n))
-                            || (is_cjk_or_fullwidth(p) && n.is_ascii_alphanumeric());
-                        let visible_gap = cluster.get(index - 1).is_some_and(|previous| {
+                        let gap_info = cluster.get(index - 1).map(|previous| {
                             let gap = b.box_rect.x - previous.box_rect.x
                                 - previous.box_rect.width as i32;
                             let h = b.box_rect.height.min(previous.box_rect.height).max(1) as f32;
-                            (gap as f32) >= h * 0.30
+                            (gap as f32, h)
                         });
+                        let both_non_cjk = !is_cjk_or_fullwidth(p) && !is_cjk_or_fullwidth(n);
+                        let non_cjk_gap_ok = gap_info.is_none_or(|(gap, h)| gap >= h * 0.15)
+                            && !matches!(n, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']')
+                            && !matches!(p, '(' | '[' | '/');
+                        let mixed_script = (p.is_ascii_alphanumeric() && is_cjk_or_fullwidth(n))
+                            || (is_cjk_or_fullwidth(p) && n.is_ascii_alphanumeric());
+                        let visible_gap = gap_info.is_some_and(|(gap, h)| gap >= h * 0.30);
                         !p.is_whitespace() && !n.is_whitespace()
-                            && (both_non_cjk || (mixed_script && visible_gap))
+                            && ((both_non_cjk && non_cjk_gap_ok) || (mixed_script && visible_gap))
                     }
                     _ => false,
                 };
@@ -1009,5 +1017,51 @@ mod tests {
         let merged = WordMerger::merge_prose_rows(blocks);
         assert_eq!(merged.len(), 1,
             "English prose fragments must rejoin into one row: {merged:?}");
+    }
+
+    #[test]
+    fn high_dpi_heading_gap_stays_single_line_and_prose_punctuation_spacing_is_accurate() {
+        // 48px 大字号高分屏标题：空格间隙 36px（超过旧固定上限 32px），在新动态上限内应归为同一行
+        let heading_cluster = vec![
+            TextBlock {
+                text: "Hello,".into(),
+                confidence: 0.98,
+                box_rect: BoundingBox { x: 20, y: 20, width: 120, height: 48 },
+            },
+            TextBlock {
+                text: "world".into(),
+                confidence: 0.98,
+                box_rect: BoundingBox { x: 176, y: 20, width: 110, height: 48 },
+            },
+        ];
+        let lines = LineClusterer::cluster_into_lines(heading_cluster, 8.0);
+        assert_eq!(lines.len(), 1, "高字号标题内 36px 词距应归为同一行");
+
+        // 行内分词拼接（22px < 48 * 0.55 = 26.4）：英文标点后应正确保留空格
+        let heading_words = vec![
+            TextBlock {
+                text: "Hello,".into(),
+                confidence: 0.98,
+                box_rect: BoundingBox { x: 20, y: 20, width: 120, height: 48 },
+            },
+            TextBlock {
+                text: "world".into(),
+                confidence: 0.98,
+                box_rect: BoundingBox { x: 162, y: 20, width: 110, height: 48 },
+            },
+        ];
+        let merged = WordMerger::merge_line_segments(heading_words, 30.0);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "Hello, world");
+
+        // 闭合括号前不强行补空格：func(x)
+        let call_expr = vec![
+            TextBlock { text: "func(".into(), confidence: 0.99, box_rect: BoundingBox { x: 10, y: 100, width: 42, height: 18 } },
+            TextBlock { text: "x".into(), confidence: 0.99, box_rect: BoundingBox { x: 52, y: 100, width: 10, height: 18 } },
+            TextBlock { text: ")".into(), confidence: 0.99, box_rect: BoundingBox { x: 63, y: 100, width: 8, height: 18 } },
+        ];
+        let merged_call = WordMerger::merge_line_segments(call_expr, 20.0);
+        assert_eq!(merged_call.len(), 1);
+        assert_eq!(merged_call[0].text, "func(x)");
     }
 }

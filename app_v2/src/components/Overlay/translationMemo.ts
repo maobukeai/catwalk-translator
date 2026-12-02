@@ -11,10 +11,16 @@ export function memoKey(
   lang: string,
   preset: string,
   style?: string,
-  glossaryFp?: string
+  glossaryFp?: string,
+  engineFp?: string,
 ) {
-  // glossaryFp:自定义词库指纹——术语强制表变化后旧缓存自然失效
-  return `${text}||${lang}||${preset}||${style || ''}||${glossaryFp || ''}`;
+  // glossaryFp/engineFp: 自定义词库与通道配置指纹——变化后旧缓存自然失效
+  const base = `${text}||${lang}||${preset}||${style || ''}||${glossaryFp || ''}`;
+  return engineFp ? `${base}||${engineFp}` : base;
+}
+
+export function clearTranslationMemo() {
+  TRANSLATION_MEMO.clear();
 }
 
 export function memoGet(key: string): TranslationResult | undefined {

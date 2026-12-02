@@ -87,6 +87,16 @@ describe('Word Query & SearchPanel Optimization Test Suite', () => {
     expect(res.wordDetail?.examples[1]).toContain('粗糙度');
   });
 
+  it('网络通道不可用时使用真实离线释义，避免将超时提示保存为词义', async () => {
+    getActiveHarness()!.invokeMock.mockResolvedValueOnce({
+      original: 'roughness', detectedLang: 'en', mainTranslation: '[网络连接超时 / 点击重试]',
+      engines: [{ engineName: 'Bing', sourceTier: 'Online (Retry)', translated: '[网络连接超时 / 点击重试]' }],
+    }).mockResolvedValueOnce({ word: 'roughness', definitions: ['n. 粗糙度'] });
+    const res = await tauriService.cmdQueryText('roughness', 'blender', null);
+    expect(res.results).toEqual([{ engineName: '通用离线词典', sourceTier: 'Offline Dict', translated: 'n. 粗糙度' }]);
+    expect(res.wordDetail?.definition).toBe('n. 粗糙度');
+  });
+
   it('SearchPanel does not render dangling "美 " or "英 " when phonetics are empty', async () => {
     const mockQueryRes: TextQueryResponse = {
       original: '你好',

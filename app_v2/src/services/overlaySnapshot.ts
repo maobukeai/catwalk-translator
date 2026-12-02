@@ -96,13 +96,18 @@ export function serializeOverlayRegion(root: HTMLElement, region: OverlaySnapsho
       }
     }
     const clone = cloneContent(source);
+    const renderedW = bounds.width / rootScaleX;
+    const renderedH = bounds.height / rootScaleY;
+    const isNowrapCard = source.matches('.overlay-block') && computed.whiteSpace === 'nowrap';
+    const relLeft = (bounds.left - rootRect.left) / rootScaleX - region.x;
+    const maxSafeW = Math.max(1, region.width - relLeft);
     clone.style.position = 'absolute';
-    clone.style.left = `${(bounds.left - rootRect.left) / rootScaleX - region.x}px`;
+    clone.style.left = `${relLeft}px`;
     clone.style.top = `${(bounds.top - rootRect.top) / rootScaleY - region.y}px`;
     clone.style.right = 'auto';
     clone.style.bottom = 'auto';
-    clone.style.width = `${bounds.width / rootScaleX}px`;
-    clone.style.height = `${bounds.height / rootScaleY}px`;
+    clone.style.width = isNowrapCard ? `${Math.min(maxSafeW, renderedW + 2)}px` : `${renderedW}px`;
+    clone.style.height = `${renderedH}px`;
     clone.style.margin = '0';
     layer.appendChild(clone);
   }

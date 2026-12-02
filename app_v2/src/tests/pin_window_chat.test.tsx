@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
 import { PinWindowApp } from "../components/Pin/PinWindow";
 import { PIN_CHAT_SESSION_KEY } from "../components/Pin/PinChatView";
 import * as tauriService from "../services/tauri";
@@ -186,6 +186,26 @@ describe("PinWindow AI 对话与双模态协同测试", () => {
 
     expect(await screen.findByText("如何烘焙 Normal Map？")).toBeInTheDocument();
     expect(await screen.findByText(/粗糙度是材质表面微观几何粗糙度的量度/)).toBeInTheDocument();
+  });
+
+  it("停止后立即提问时，迟到的上一轮回复不会结束或改写新一轮", async () => {
+    const pending: Array<(text: string) => void> = [];
+    const stream = vi.mocked(tauriService.cmdChatLlmStream);
+    const delayed = () => new Promise<string>(resolve => pending.push(resolve));
+    stream.mockImplementationOnce(delayed).mockImplementationOnce(delayed);
+    render(<PinWindowApp />);
+    fireEvent.click(await screen.findByTestId("tab-chat"));
+    const input = await screen.findByTestId("pin-chat-input");
+    fireEvent.change(input, { target: { value: "第一题" } });
+    fireEvent.click(screen.getByTestId("pin-chat-send"));
+    fireEvent.click(await screen.findByTestId("pin-chat-stop"));
+    fireEvent.change(input, { target: { value: "第二题" } });
+    fireEvent.click(screen.getByTestId("pin-chat-send"));
+    await act(async () => pending[0]("过期回答"));
+    expect(screen.queryByText("过期回答")).toBeNull();
+    expect(screen.getByTestId("pin-chat-stop")).toBeInTheDocument();
+    await act(async () => pending[1]("第二题答案"));
+    expect(screen.getByText("第二题答案")).toBeInTheDocument();
   });
 
   it("快捷预设 Chips 切换与附加指令生效", async () => {

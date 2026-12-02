@@ -4,7 +4,7 @@ import { isDenseProseLayout } from '../../services/overlayDisplayPolicy';
 import { isSuccessfulLlmTier } from '../../services/pipelineDiagnostics';
 
 interface YoudaoResultPanelProps {
-  blocks: import('../../services/types').OverlayBlock[];
+  blocks: OverlayBlock[];
   selectionX: number;
   selectionY: number;
   selectionW: number;
@@ -17,6 +17,7 @@ interface YoudaoResultPanelProps {
   onCopyText: (text: string) => void;
   onSpeech: (text: string) => void;
   onRetranslate: () => void;
+  onRetryBlock?: (index: number) => void;
   onSwitchMode: () => void;
   onPin: () => void;
   onExportImage: () => void;
@@ -37,6 +38,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   onCopyText,
   onSpeech,
   onRetranslate,
+  onRetryBlock,
   onSwitchMode,
   onPin,
   onExportImage,
@@ -65,12 +67,24 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   const left = Math.max(8, Math.min(selectionX, vw - panelW - 8));
 
   const sourceText = blocks.map((b) => b.original).join('\n');
-  const translatedText = blocks.map((b) => b.translated || b.original).join('\n');
-  const allTranslated = blocks.length > 0 && blocks.every((b) => b.translated);
-  // Auto source-language label for the header pill (Youdao shows the pair)
-  const srcHasCJK = blocks.some((b) => /[\u4e00-\u9fff]/.test(b.original));
-  const srcLabel = srcHasCJK ? '中文' : 'English';
-  const targetLabel = targetLang === 'auto' ? (srcHasCJK ? 'English' : '中文') : targetLang;
+  const translatedText = blocks.map((b) => (!b.translationFailed && b.translated) || b.original).join('\n');
+  const allTranslated = blocks.length > 0 && blocks.every((b) => !!b.translated && !b.translationFailed);
+  // Real source-language detection for the header pill (supports CJK / JA / KO / RU / EN)
+  const combinedSource = blocks.map((b) => b.original).join(' ');
+  const srcHasKana = /[\u3040-\u30ff]/.test(combinedSource);
+  const srcHasHangul = /[\uac00-\ud7af]/.test(combinedSource);
+  const srcHasCyrillic = /[\u0400-\u04ff]/.test(combinedSource);
+  const srcHasHan = /[\u3400-\u4dbf\u4e00-\u9fff]/.test(combinedSource);
+  const srcLabel = srcHasKana
+    ? '日文'
+    : srcHasHangul
+    ? '韩文'
+    : srcHasCyrillic
+    ? '俄文'
+    : srcHasHan
+    ? '中文'
+    : 'English';
+  const targetLabel = targetLang === 'auto' ? (srcHasHan && !srcHasKana ? 'English' : '中文') : targetLang;
   const isAiRefined = blocks.some(
     (b) => !b.translationFailed && !!b.sourceTier && isSuccessfulLlmTier(b.sourceTier)
   );
@@ -131,32 +145,48 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
         </div>
       </div>
 
-      {/* Body — web-Youdao style: source column | translation column with
-          per-sentence hover linkage (panel rows ↔ screen dashed outlines) */}
+      {/* Body — web-Youdao style: row-paired source | translation grid so every sentence aligns horizontally */}
       <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
-        <div className={dualColumn ? 'grid grid-cols-[2fr_3fr]' : 'flex flex-col'}>
-          {/* Source column (or top section when narrow) */}
+        {dualColumn && (
           <div
-            className={`px-4 py-3 space-y-1 ${dualColumn ? 'border-r' : 'border-b'}`}
-            style={{ borderColor: 'var(--g-hairline)', background: isLight ? 'rgba(15, 23, 42, 0.025)' : 'rgba(0, 0, 0, 0.16)' }}
+            className="grid grid-cols-[2fr_3fr] sticky top-0 z-10 border-b text-[10px] font-mono font-bold uppercase tracking-wider"
+            style={{ borderColor: 'var(--g-hairline)', background: isLight ? 'rgba(241, 245, 249, 0.94)' : 'rgba(24, 24, 27, 0.94)' }}
           >
-            <div className="flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider pb-1" style={{ color: 'var(--g-text-3)' }}>
+            <div className="px-4 py-1.5 border-r flex items-center gap-1.5" style={{ borderColor: 'var(--g-hairline)', color: 'var(--g-text-3)' }}>
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-400" />
               原文
             </div>
-            {blocks.map((b, i) => {
-              const hovered = hoverIndex === i;
-              return (
+            <div className="px-4 py-1.5 flex items-center gap-1.5" style={{ color: 'var(--accent-text)' }}>
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
+              译文
+            </div>
+          </div>
+        )}
+        <div className="divide-y" style={{ borderColor: 'var(--g-hairline)' }}>
+          {blocks.map((b, i) => {
+            const hovered = hoverIndex === i;
+            const failed = !!b.translationFailed;
+            const hasTrans = !!b.translated && !failed;
+            return (
+              <div
+                key={i}
+                className={dualColumn ? 'grid grid-cols-[2fr_3fr]' : 'flex flex-col'}
+                style={{ borderColor: 'var(--g-hairline)' }}
+              >
                 <div
-                  key={i}
                   data-row-index={i}
                   data-row-side="src"
-                  className="rounded-lg px-2.5 py-1.5 transition-all cursor-default border-l-2"
-                  style={
-                    hovered
-                      ? { background: 'var(--accent-soft)', borderColor: 'var(--accent)' }
-                      : { borderColor: 'transparent' }
-                  }
+                  className={`px-4 py-2 transition-all cursor-default border-l-2 ${dualColumn ? 'border-r' : 'border-b'}`}
+                  style={{
+                    borderRightColor: 'var(--g-hairline)',
+                    borderBottomColor: 'var(--g-hairline)',
+                    borderLeftColor: hovered ? 'var(--accent)' : 'transparent',
+                    background: hovered
+                      ? 'var(--accent-soft)'
+                      : isLight
+                      ? 'rgba(15, 23, 42, 0.025)'
+                      : 'rgba(0, 0, 0, 0.16)',
+                  }}
                   onMouseEnter={() => onHover(i)}
                   onMouseLeave={() => onHover(null)}
                 >
@@ -167,24 +197,11 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                     {b.original}
                   </p>
                 </div>
-              );
-            })}
-          </div>
 
-          {/* Translation column (or bottom section when narrow) */}
-          <div className="px-4 py-3 space-y-1">
-            <div className="flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider pb-1" style={{ color: 'var(--accent-text)' }}>
-              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
-              译文
-            </div>
-            {blocks.map((b, i) => {
-              const hovered = hoverIndex === i;
-              return (
                 <div
-                  key={i}
                   data-row-index={i}
                   data-row-side="dst"
-                  className="rounded-lg px-2.5 py-1.5 transition-all cursor-default border-l-2"
+                  className="px-4 py-2 transition-all cursor-default border-l-2 flex items-start justify-between gap-2"
                   style={
                     hovered
                       ? { background: 'var(--accent-soft)', borderColor: 'var(--accent)' }
@@ -194,17 +211,30 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                   onMouseLeave={() => onHover(null)}
                 >
                   <p
-                    className={`${denseProse ? 'text-[14px] font-normal' : 'text-[15px] font-semibold'} leading-relaxed break-words ${
-                      b.translated ? '' : 'italic opacity-60'
+                    className={`min-w-0 flex-1 ${denseProse ? 'text-[14px] font-normal' : 'text-[15px] font-semibold'} leading-relaxed break-words ${
+                      failed ? 'text-rose-500 text-xs font-medium' : hasTrans ? '' : 'italic opacity-60'
                     }`}
-                    style={{ color: b.translated ? 'var(--g-text-1)' : 'var(--g-text-3)' }}
+                    style={failed ? undefined : { color: hasTrans ? 'var(--g-text-1)' : 'var(--g-text-3)' }}
                   >
-                    {b.translated || '识别完成，翻译接管中…'}
+                    {failed ? (b.translated || '⚠️ 翻译失败，请重试') : b.translated || '识别完成，翻译接管中…'}
                   </p>
+                  {failed && onRetryBlock && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRetryBlock(i);
+                      }}
+                      className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-rose-500/40 bg-rose-500/12 text-rose-500 hover:bg-rose-500/20 cursor-pointer transition"
+                      title="重新翻译此段"
+                    >
+                      🔄 重试
+                    </button>
+                  )}
                 </div>
-              );
-            })}
-          </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

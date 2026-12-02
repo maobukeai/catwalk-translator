@@ -35,7 +35,7 @@ import { SlidingHighlight } from '../Common/SlidingHighlight';
 import { CascadingModelSelect } from './CascadingModelSelect';
 import { resolveVendor, resolveModelLabel } from '../../services/defaultSettings';
 import type { ChatMessage, LlmConfig } from '../../services/types';
-import { cmdChatLlm, cmdChatLlmStream } from '../../services/tauri';
+import { cmdChatLlm, cmdChatLlmStream, cmdCancelChatStream } from '../../services/tauri';
 
 interface AiChatPanelProps {
   initialPrompt?: string;
@@ -547,7 +547,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const chatFontSizeSlider = useSlidingIndicator<HTMLDivElement>(chatFontSize);
   const presetSlider = useSlidingIndicator<HTMLDivElement>(activePresetLabel, [showPresets]);
 
-  const abortRef = useRef(false);
+  const stopStreamRef = useRef<((unmounting: boolean) => void) | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -585,6 +585,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       setActiveSessionId(loaded[0].id);
     }
     initializedRef.current = true;
+    return () => stopStreamRef.current?.(true);
   }, []);
 
   const activeSession = activeSessionId
@@ -628,7 +629,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   };
 
   const handleStopGeneration = () => {
-    abortRef.current = true;
+    stopStreamRef.current?.(false);
     setLoading(false);
     setStreamingId(null);
   };
@@ -747,9 +748,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     return { sessions: nextSessions, activeId };
   }, [sessions]);
 
-  const handleSend = async (textToSend?: string) => {
+  const handleSend = async (textToSend?: string, replaceAnswerId?: string) => {
     const rawText = (textToSend || input).trim();
-    if (!rawText || loading) return;
+    if (!rawText || loading || stopStreamRef.current) return;
 
     setErrorMsg(null);
 
@@ -785,6 +786,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       mode: modeBadge,
     };
 
+    const putAnswer = (answer: ChatMessage) => upsertSession(activeSessionId, (msgs) =>
+      replaceAnswerId
+        ? msgs.map((m) => m.id === replaceAnswerId ? answer : m)
+        : [...msgs, userMsg, answer]
+    );
+
     // Pre-flight check for zero model
     if (!llm || allAvailableConfigs.length === 0) {
       const warnMsg: ChatMessage = {
@@ -794,7 +801,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         timestamp: nowTime(),
         model: '未配置模型',
       };
-      upsertSession(activeSessionId, (msgs) => [...msgs, userMsg, warnMsg]);
+      putAnswer(warnMsg);
       if (!textToSend) setInput('');
       setErrorMsg('未配置任何 AI 大模型。请点击【前往设置】添加。');
       return;
@@ -811,13 +818,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         timestamp: nowTime(),
         model: resolveModelLabel(llm),
       };
-      upsertSession(activeSessionId, (msgs) => [...msgs, userMsg, warnMsg]);
+      putAnswer(warnMsg);
       if (!textToSend) setInput('');
       setErrorMsg(`未配置 ${vendorName} 的 API 密钥。请点击【前往设置 Key】填写，或切换模型。`);
       return;
     }
 
-    const aiMsgId = `ai_${Date.now() + 1}`;
+    const aiMsgId = replaceAnswerId || `ai_${Date.now() + 1}`;
     const aiMsg: ChatMessage = {
       id: aiMsgId,
       role: 'assistant',
@@ -826,12 +833,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       model: llm.model,
     };
 
-    const { activeId, sessions: nextSessions } = upsertSession(activeSessionId, (msgs) => [...msgs, userMsg, aiMsg]);
+    const { activeId, sessions: nextSessions } = putAnswer(aiMsg);
     if (!textToSend) setInput('');
     setLoading(true);
 
     const targetSession = nextSessions.find((s) => s.id === activeId);
-    const existingMsgs = targetSession?.messages.filter((m) => m.id !== aiMsgId) ?? [userMsg];
+    const answerIndex = targetSession?.messages.findIndex((m) => m.id === aiMsgId) ?? -1;
+    const existingMsgs = targetSession?.messages.slice(0, answerIndex) ?? [userMsg];
     const effectiveMsgs = enableContext ? existingMsgs : [userMsg];
     
     // 若处于特定预设模式，在后台静默附加指令
@@ -848,11 +856,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       };
     });
 
+    const streamId = `chat_${aiMsgId}`;
+    let stopped = false;
+    let receivedContent = '';
+    let receivedReasoning = '';
+    stopStreamRef.current = (unmounting) => {
+      stopped = true;
+      stopStreamRef.current = null;
+      void cmdCancelChatStream(streamId).catch(() => {});
+      const savePartial = (items: ChatSession[]) => {
+        const next = items.map((s) => s.id !== activeId ? s : {
+          ...s,
+          messages: s.messages.map((m) => m.id !== aiMsgId ? m : {
+            ...m,
+            content: receivedContent || '已停止生成',
+            reasoning: receivedReasoning || undefined,
+          }),
+        });
+        persistSessions(next);
+        return next;
+      };
+      if (unmounting) savePartial(loadSessions());
+      else setSessions(savePartial);
+    };
+
     try {
       let replyText = '';
       try {
         setStreamingId(aiMsgId);
-        abortRef.current = false;
         let pendingDelta = '';
         let pendingReasoning = '';
         let lastFlushTs = 0;
@@ -885,18 +916,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           );
         };
         replyText = await cmdChatLlmStream(apiMessages, llm, (delta, reasoning) => {
-          if (abortRef.current) return;
-          if (delta) pendingDelta += delta;
-          if (reasoning) pendingReasoning += reasoning;
+          if (stopped) return;
+          if (delta) { pendingDelta += delta; receivedContent += delta; }
+          if (reasoning) { pendingReasoning += reasoning; receivedReasoning += reasoning; }
           flushDelta();
-        });
-        flushDelta(true);
+        }, streamId);
+        if (!stopped) flushDelta(true);
       } catch (streamErr) {
-        if (abortRef.current) return;
+        if (stopped) return;
         console.warn('Streaming failed, falling back to non-stream chat:', streamErr);
         replyText = await cmdChatLlm(apiMessages, llm);
       }
-      if (abortRef.current) return;
+      if (stopped) return;
 
       // 如果非流式或者包含 <think> 标签，拆分出思路文字
       let finalContent = replyText;
@@ -913,9 +944,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           if (s.id !== activeId) return s;
           const target = s.messages.find((m) => m.id === aiMsgId);
           if (target) {
-            const nextContent = finalContent.trim() && target.content !== finalContent && target.content.length < finalContent.length
-              ? finalContent
-              : target.content;
+            const nextContent = finalContent.trim() ? finalContent : target.content;
             const nextReasoning = finalReasoning || target.reasoning;
             return {
               ...s,
@@ -932,7 +961,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         return next;
       });
     } catch (err) {
-      if (abortRef.current) return;
+      if (stopped) return;
       console.error('AI Chat Error:', err);
       const rawErr = typeof err === 'string' ? err : (err as Error)?.message || String(err || '');
       let friendly = rawErr;
@@ -966,8 +995,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         return next;
       });
     } finally {
-      setStreamingId(null);
-      setLoading(false);
+      if (!stopped) {
+        stopStreamRef.current = null;
+        setStreamingId(null);
+        setLoading(false);
+      }
     }
   };
 
@@ -979,18 +1011,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     const lastUserMsg = [...priorMessages].reverse().find((m) => m.role === 'user');
     if (!lastUserMsg) return;
 
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id !== activeSessionId
-          ? s
-          : {
-              ...s,
-              messages: priorMessages,
-            }
-      )
-    );
-
-    await handleSend(lastUserMsg.content);
+    await handleSend(lastUserMsg.content, aiMsgId);
   };
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1872,7 +1893,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 handleSend();
               }

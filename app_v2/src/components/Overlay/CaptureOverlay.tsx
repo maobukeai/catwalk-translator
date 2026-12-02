@@ -41,10 +41,10 @@ import { translateCaptureOnline } from '../../services/captureTranslation';
 import type { OverlayBlock, OverlayResult, LanguageCode, TranslationResult } from '../../services/types';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { CheatSheetModal } from './CheatSheetModal';
-import { OverlayBlockCard, OverlayErasePlate, measureTextWidth } from './OverlayBlockCard';
+import { OverlayBlockCard, OverlayErasePlate, clampCardScale, measureTextWidth } from './OverlayBlockCard';
 import { drawOverlaySnapshot, serializeOverlayRegion } from '../../services/overlaySnapshot';
 import { SnippingToolbar, type AnnotationTool } from './SnippingToolbar';
-import { memoKey, memoGet, memoPut } from './translationMemo';
+import { memoKey, memoGet, memoPut, clearTranslationMemo } from './translationMemo';
 import { YoudaoResultPanel } from './YoudaoResultPanel';
 import { PipelineDiagnostics } from './PipelineDiagnostics';
 import {
@@ -239,9 +239,64 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const isLight = activeTheme === 'light' || (activeTheme === 'system' && isSystemLight);
 
   const [phase, setPhase] = useState<Phase>('idle');
+  const [vw, setVw] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1920));
+  const [vh, setVh] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 1080));
+  const [altPreview, setAltPreview] = useState(false);
+  const [toolbarSize, setToolbarSize] = useState<{ width: number; height: number }>({ width: 480, height: 78 });
   const [scaleFactor, setScaleFactor] = useState(() => (typeof window !== 'undefined' ? window.devicePixelRatio || 1.0 : 1.0));
   const [selectedEngine, setSelectedEngine] = useState<string>(settings.captureEngine || 'auto');
   const [targetLang, setTargetLang] = useState<LanguageCode>('auto');
+
+  const memoConfigFp = React.useMemo(
+    () =>
+      JSON.stringify([
+        settings.llmConfig?.id || settings.llmConfig?.model || '',
+        (settings.llmConfigs || []).filter((c) => c.enabled !== false).map((c) => `${c.id}:${c.model}:${c.endpoint}`),
+        settings.onlineEngines,
+        settings.translationTiers,
+        settings.enableLlmProgressiveRefine,
+      ]),
+    [settings.llmConfig, settings.llmConfigs, settings.onlineEngines, settings.translationTiers, settings.enableLlmProgressiveRefine]
+  );
+  const prevMemoConfigFpRef = useRef(memoConfigFp);
+  useEffect(() => {
+    if (prevMemoConfigFpRef.current !== memoConfigFp) {
+      prevMemoConfigFpRef.current = memoConfigFp;
+      clearTranslationMemo();
+    }
+  }, [memoConfigFp]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setVw(window.innerWidth);
+      setVh(window.innerHeight);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || phase !== 'overlay') {
+      setAltPreview(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltPreview(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltPreview(false);
+    };
+    const onBlur = () => setAltPreview(false);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [isOpen, phase]);
 
   // 速赢 5: Pin 锁定状态
   const [isPinned, setIsPinned] = useState(false);
@@ -320,6 +375,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   // Recognition & translation result
   const [overlayResult, setOverlayResult] = useState<OverlayResult | null>(null);
+  const overlayResultRef = useRef<OverlayResult | null>(null);
+  overlayResultRef.current = overlayResult;
   const [emptyNotice, setEmptyNotice] = useState<string | null>(null);
   const [feedbackToast, setFeedbackToast] = useState<string | null>(null);
 
@@ -360,7 +417,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return [] as (OverlayBlock & { __i: number; fontLineHeight: number; proseFontSize?: number })[];
     }
     const fontLineHeights = estimateDenseRowFontHeights(overlayResult.blocks);
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
     const columnWidths = estimateDenseProseColumnWidths(overlayResult.blocks, fontLineHeights);
     const layoutBlocks = overlayResult.blocks.map((block, i) => ({
       ...block, layoutMaxWidth: columnWidths[i],
@@ -376,11 +432,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     const erasePaddings = estimateSafeErasePadding(overlayResult.blocks);
     const kept = layoutBlocks
       .map((block, i) => {
-        // Rendered cards are typically taller than the OCR box (font fit × 1.2
-        // line-height) and can overflow horizontally — the real rendered size
-        // (reported via ResizeObserver) participates in collision avoidance via
-        // aabbH/aabbW, leaving the logical box intact so font sizing never
-        // inflates in a loop.
         const real = renderedSizes[i];
         const aabbH = real?.height && real.height > block.logicalH ? real.height : block.logicalH;
         const aabbW = real?.width && real.width > block.logicalW ? real.width : block.logicalW;
@@ -395,13 +446,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       })
       .filter((b) => !dismissedBlockIndexes.includes(b.__i));
     if (!enableAabb) return kept;
-    const w = typeof window !== 'undefined' ? window.innerWidth : 1920;
-    const h = typeof window !== 'undefined' ? window.innerHeight : 1080;
-    return resolveAABBCollisions(kept, w, h, 4, {
+    return resolveAABBCollisions(kept, vw, vh, 4, {
       top: overlayResult.selectionY,
       bottom: overlayResult.selectionY + overlayResult.selectionH,
+      left: overlayResult.selectionX,
+      right: overlayResult.selectionX + overlayResult.selectionW,
     });
-  }, [overlayResult, enableAabb, dismissedBlockIndexes, renderedSizes, cardViewMode]);
+  }, [overlayResult, enableAabb, dismissedBlockIndexes, renderedSizes, cardViewMode, vw, vh]);
 
   // 定时器持有引用：连续 showFeedback 时先清旧 timer，
   // 防止新 toast 被上一个 toast 的定时器提前清除
@@ -578,6 +629,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setHoverBubble(null);
       setPinnedLookups([]);
       setGlobalFontScale(1.0);
+      setCardScales({});
+      setRenderedSizes({});
+      setCardViewMode('translated');
+      setAnnotations([]);
+      setActiveTool(null);
+      setOcrModalText(null);
+      setPipelineDiagnostics({});
+      setAltPreview(false);
       if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
       processEpochRef.current += 1;
       stopWatch();
@@ -648,7 +707,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const retranslateEpochRef = useRef(0);
 
   const retranslateBlocks = useCallback(
-    async (newTargetLang: LanguageCode, engine: string) => {
+    async (newTargetLang: LanguageCode, engine: string, bypassMemo = false) => {
       if (!overlayResult || overlayResult.blocks.length === 0) return;
       const translationStartedAt = performance.now();
       const total = overlayResult.blocks.length;
@@ -671,12 +730,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         const isForcedOnline = isCaptureOnlineEngine(engine);
         const memoPreset = isForcedOnline ? `forced:${preset}` : preset;
 
-        // 1. 优先从前端 TranslationMemo 缓存中读取相同 targetLang 的结果 (0ms 瞬开)
+        // 1. 优先从前端 TranslationMemo 缓存中读取相同 targetLang 的结果 (明确点击重新翻译时跳过缓存)
         const phrases = overlayResult.blocks.map((b) => b.original);
         const memoHits = new Map<number, TranslationResult>();
         const misses: number[] = [];
         phrases.forEach((p, i) => {
-          const hit = memoGet(memoKey(p, newTargetLang, memoPreset, style, glossaryFp));
+          const hit = bypassMemo ? null : memoGet(memoKey(p, newTargetLang, memoPreset, style, glossaryFp));
           if (hasUsableTranslation(hit)) memoHits.set(i, hit!);
           else misses.push(i);
         });
@@ -758,10 +817,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             // 全部命中缓存，0ms 瞬间完成！
             translations = phrases.map((_, i) => memoHits.get(i)!);
           } else {
-            // 快通道（Stage-2）：渐进精翻模式或自动模式下绝不阻塞等待大模型，传 null 确保只走本地词库 + 在线引擎并发大竞速（150ms 秒级上屏！）
+            // 快通道（Stage-2）：仅 auto 智能模式跳过同步 LLM 并开启后台渐进润色；显式选中特定模型时直连该模型
             const isProgressive =
               settings.enableLlmProgressiveRefine !== false &&
-              (engine === 'auto' || !engine.startsWith('llm'));
+              engine === 'auto';
             const fastLlmConfig = isProgressive ? null : activeLlm;
 
             const fetched = await translatePhrasesProgressively(misses.map((i) => phrases[i]), {
@@ -807,10 +866,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           setPipelineDiagnostics((prev) => ({ ...prev, translationMs: performance.now() - translationStartedAt }));
           showFeedback(`已切换至 ${engine === 'auto' ? '智能回退' : engine} (${newTargetLang})`);
 
-          // 4. 后台异步精翻（Stage-3）：快通道卡片已 150ms 秒级上屏，若有大模型在后台异步进行润色
+          // 4. 后台异步精翻（Stage-3）：仅 auto 智能模式启用异步大模型润色；显式指定单一引擎时尊重用户选择
           const isProgressive =
             settings.enableLlmProgressiveRefine !== false &&
-            (engine === 'auto' || !engine.startsWith('llm'));
+            engine === 'auto';
 
           const candidateLlms: typeof settings.llmConfigs = [];
           if (
@@ -945,6 +1004,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const toggleWatchRef = useRef<() => void>(() => {});
   const stopWatchRef = useRef<() => void>(() => {});
   const toggleDisplayModeRef = useRef<() => void>(() => {});
+  const saveRegionImageRef = useRef<(rect: SelRect, options?: { forceComposed?: boolean }) => void | Promise<void>>(() => {});
+  const handleOcrExtractRef = useRef<() => void | Promise<void>>(() => {});
+  const handleUndoAnnotationRef = useRef<() => void>(() => {});
 
   // ── Keyboard shortcuts handler (Overlay & Selection phase) ─────────────────
   // CaptureOverlay owns F4 / Esc / capture-hotkey while it is open, so the
@@ -955,6 +1017,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       // The cheat sheet modal owns every key while open (its own listener
       // closes itself on Esc / ? / F1) — don't double-handle or close overlay.
       if (cheatOpenRef.current) return;
+      if (ocrModalText !== null) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setOcrModalText(null);
+        }
+        return;
+      }
 
       // ? or F1: toggle the shortcut cheat sheet
       if (e.key === '?' || e.key === 'F1') {
@@ -988,7 +1058,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       }
 
       // F4 or the configured capture hotkey: pin-aware quick close
-      if (e.key === 'F4' || matchesHotkey(e, settings.hotkey || 'F4')) {
+      if (!e.repeat && (matchesHotkey(e, 'F4') || matchesHotkey(e, settings.hotkey || 'F4'))) {
         e.preventDefault();
         e.stopPropagation();
         if (!isPinned) {
@@ -1081,18 +1151,54 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         }
       }
 
-      // R: 重划上一次选区（选区/结果阶段均可用，跨会话记忆）
+      // R: 重划上一次选区（选区/结果阶段均可用，跨会话记忆，限制在当前屏幕视口内）
       if ((phase === 'selecting' || phase === 'overlay') && e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         if (LAST_SELECTION) {
+          const curVw = typeof window !== 'undefined' ? window.innerWidth : vw;
+          const curVh = typeof window !== 'undefined' ? window.innerHeight : vh;
+          const clampedW = Math.min(LAST_SELECTION.width, Math.max(20, curVw));
+          const clampedH = Math.min(LAST_SELECTION.height, Math.max(20, curVh));
+          const clampedX = Math.max(0, Math.min(LAST_SELECTION.x, curVw - clampedW));
+          const clampedY = Math.max(0, Math.min(LAST_SELECTION.y, curVh - clampedH));
           showFeedback('🔁 重划上次选区');
           setAdjustRect(null);
           setPendingRects([]);
-          processSelectionRef.current({ ...LAST_SELECTION });
+          processSelectionRef.current({ x: clampedX, y: clampedY, width: clampedW, height: clampedH });
         } else {
           showFeedback('暂无历史选区，请先划框或双击吸附');
         }
         return;
+      }
+
+      // Ctrl+Z: 撤销上一步标注（adjusting / overlay）
+      if ((phase === 'adjusting' || phase === 'overlay') && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleUndoAnnotationRef.current();
+        return;
+      }
+
+      // Ctrl+S: 保存选区图片（adjusting / overlay）
+      if ((phase === 'adjusting' || phase === 'overlay') && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        const rectNow = adjustRect || (overlayResult ? {
+          x: overlayResult.selectionX,
+          y: overlayResult.selectionY,
+          width: overlayResult.selectionW,
+          height: overlayResult.selectionH,
+        } : null);
+        if (rectNow) void saveRegionImageRef.current(rectNow);
+        return;
+      }
+
+      // A: 提取纯文本 (OCR)（adjusting / overlay，不在输入框中时生效）
+      if ((phase === 'adjusting' || phase === 'overlay') && e.key.toLowerCase() === 'a' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+          void handleOcrExtractRef.current();
+          return;
+        }
       }
 
       // ── Digit 1~7: 快速切换目标语种（与顶部语种胶囊一一对应） ────────────────
@@ -1173,11 +1279,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           return;
         }
 
-        // Enter or Ctrl+C: copy all translations — the overlay stays open so the
-        // user can keep reading/switching; close explicitly with Esc when done.
-        if (e.key === 'Enter' || (e.ctrlKey && e.key.toLowerCase() === 'c')) {
+        // Enter or Ctrl+C: copy all active translations — if the user manually
+        // highlighted partial text in a card/panel, let native Ctrl+C copy that selection.
+        if (e.key === 'Enter' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c')) {
+          if (e.key.toLowerCase() === 'c' && typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
+            return;
+          }
           e.preventDefault();
-          const translatedText = overlayResult.blocks.map((b) => b.translated).join('\n');
+          const activeBlocks = overlayResult.blocks.filter((_, idx) => !dismissedBlockIndexes.includes(idx));
+          const translatedText = (activeBlocks.length > 0 ? activeBlocks : overlayResult.blocks).map((b) => b.translated).join('\n');
           void copyTextSafely(translatedText, '📋 全部译文已复制（Esc 关闭）');
           return;
         }
@@ -1195,7 +1305,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     return () => window.removeEventListener('keydown', handler, true);
   // settings 整体入依赖：handler 内的引擎/词典/在线开关都来自 settings，
   // 之前只登记 settings.hotkey 会导致按 1-7 切语种时用旧配置重译
-  }, [isOpen, phase, overlayResult, selectedEngine, isPinned, targetLang, settings, adjustRect, pendingRects, activeBlockIdx]);
+  }, [isOpen, phase, overlayResult, selectedEngine, isPinned, targetLang, settings, adjustRect, pendingRects, activeBlockIdx, ocrModalText, dismissedBlockIndexes, vw, vh]);
 
   // ── Mouse handlers for selection phase ───────────────────────────────────────
   const onMouseDown = useCallback((e: React.MouseEvent) => {
@@ -1453,7 +1563,25 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
     // Cards/panel visible now with original text + translation placeholders
     const paintStartedAt = performance.now();
-    setCardLayoutGeneration((generation) => generation + 1);
+    const prevWatchBlocks = overlayResultRef.current?.blocks;
+    const sameWatchStructure =
+      isWatch &&
+      !!prevWatchBlocks &&
+      prevWatchBlocks.length === layout.blocks.length &&
+      prevWatchBlocks.every((b, idx) => {
+        const next = layout.blocks[idx];
+        return (
+          !!next &&
+          b.original === next.original &&
+          Math.abs(b.logicalX - next.logicalX) <= 4 &&
+          Math.abs(b.logicalY - next.logicalY) <= 4 &&
+          Math.abs(b.logicalW - next.logicalW) <= 4 &&
+          Math.abs(b.logicalH - next.logicalH) <= 4
+        );
+      });
+    if (!sameWatchStructure) {
+      setCardLayoutGeneration((generation) => generation + 1);
+    }
     setOverlayResult(layout);
     setPhase('overlay');
     setStartPos(null);
@@ -1462,9 +1590,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     // Per-index card state (zoom / measured heights / active) belongs to the
     // PREVIOUS result — stale values would mis-apply to new blocks at the
     // same index (wrong zoom, inflated collision heights).
-    setCardScales({});
-    setRenderedSizes({});
-    setActiveBlockIdx(null);
+    if (!sameWatchStructure) {
+      setCardScales({});
+      setRenderedSizes({});
+      setActiveBlockIdx(null);
+    }
     setTranslatingProgress({ done: 0, total: layout.blocks.length });
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (!stale()) setPipelineDiagnostics((prev) => ({ ...prev, firstPaintMs: performance.now() - paintStartedAt }));
@@ -1515,7 +1645,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         // 快通道（Stage-2）：渐进精翻模式或自动模式下绝不阻塞等待大模型，传 null 确保只走本地词库 + 在线引擎并发大竞速（150ms 秒级上屏！）
         const isProgressive =
           settings.enableLlmProgressiveRefine !== false &&
-          (selectedEngine === 'auto' || !selectedEngine.startsWith('llm'));
+          selectedEngine === 'auto';
         const fastLlmConfig = isProgressive ? null : llmConfig;
 
         const fetched = await translatePhrasesProgressively(misses.map((i) => phrases[i]), {
@@ -1606,9 +1736,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       });
 
       const enableProgressive = settings.enableLlmProgressiveRefine !== false;
-      const isAutoOrOnline = selectedEngine === 'auto' || !selectedEngine.startsWith('llm');
+      const isAutoMode = selectedEngine === 'auto';
 
-      if (enableProgressive && candidateLlms.length > 0 && isAutoOrOnline && !isWatch) {
+      if (enableProgressive && candidateLlms.length > 0 && isAutoMode && !isWatch) {
         const refineCandidates: { index: number; phrase: string }[] = [];
         updatedBlocks.forEach((block, idx) => {
           if (shouldRefineCandidate(block)) {
@@ -1744,6 +1874,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       llmConfig ? 30_000 : 12_000, '翻译请求超时，请重试');
       if (stale()) return;
       if (hasUsableTranslation(tr)) {
+        const memoPreset = isCaptureOnlineEngine(selectedEngine) ? `forced:${preset}` : preset;
+        memoPut(memoKey(block.original, targetLang, memoPreset, settings.translationStyle, glossaryFp), tr);
         setOverlayResult((prev) => prev ? {
           ...prev,
           blocks: prev.blocks.map((b, j) => (j === blockIndex
@@ -1766,11 +1898,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     showFeedback('🖼 正在生成分享图片…');
     try {
       const { exportTranslationImage } = await import('../../services/exportImage');
+      const activeBlocks = overlayResult.blocks.filter((_, idx) => !dismissedBlockIndexes.includes(idx));
+      const exportList = activeBlocks.length > 0 ? activeBlocks : overlayResult.blocks;
       const path = await exportTranslationImage({
         title: '划词译文',
-        lines: overlayResult.blocks.slice(0, 12).map((b) => ({
-          original: b.original.slice(0, 200),
-          translated: (b.translated || b.original).slice(0, 200),
+        lines: exportList.map((b) => ({
+          original: b.original,
+          translated: b.translated || b.original,
         })),
       });
       showFeedback(`✅ 已导出到 ${path.slice(-40)}`);
@@ -1787,7 +1921,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     originY: number,
   ) => {
     if (pinBlocks.length === 0) return;
-    const id = "quick";
+    const id = `pin_${Date.now()}`;
     cmdOpenPin({
       id,
       title: title || "翻译结果",
@@ -1886,12 +2020,17 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                     const blockSize = Math.max(8, Math.round(12 * scaleX));
                     for (let px = mx; px < mx + mw; px += blockSize) {
                       for (let py = my; py < my + mh; py += blockSize) {
-                        const blockW = Math.min(blockSize, mx + mw - px);
-                        const blockH = Math.min(blockSize, my + mh - py);
-                        const imgData = ctx.getImageData(px, py, 1, 1);
+                        const sampleX = Math.max(0, Math.min(canvas.width - 1, px));
+                        const sampleY = Math.max(0, Math.min(canvas.height - 1, py));
+                        const drawX = Math.max(0, px);
+                        const drawY = Math.max(0, py);
+                        const blockW = Math.max(0, Math.min(blockSize, canvas.width - drawX, mx + mw - px));
+                        const blockH = Math.max(0, Math.min(blockSize, canvas.height - drawY, my + mh - py));
+                        if (blockW <= 0 || blockH <= 0) continue;
+                        const imgData = ctx.getImageData(sampleX, sampleY, 1, 1);
                         const [r, g, b] = imgData.data;
                         ctx.fillStyle = `rgb(${r},${g},${b})`;
-                        ctx.fillRect(px, py, blockW, blockH);
+                        ctx.fillRect(drawX, drawY, blockW, blockH);
                       }
                     }
                   }
@@ -1925,7 +2064,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
         const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
         const hasAnnotations = annotations.length > 0;
-        const hasTranslations = phase === 'overlay' && !!overlayResult?.blocks?.length;
+        const hasTranslations = phase === 'overlay' && displayMode === 'cover' && !!overlayResult?.blocks?.length;
 
         const shouldCompose = options?.forceComposed ?? (hasAnnotations || hasTranslations);
 
@@ -1944,7 +2083,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         showFeedback(`⚠️ 图片复制失败：${err instanceof Error ? err.message.slice(0, 40) : String(err)}`);
       }
     },
-    [scaleFactor, annotations, phase, overlayResult, getComposedRegionDataUrl, showFeedback]
+    [scaleFactor, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
   );
 
   /** Save the selection region image as PNG under Pictures/猫步翻译/. */
@@ -1954,7 +2093,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
         const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
         const hasAnnotations = annotations.length > 0;
-        const hasTranslations = phase === 'overlay' && !!overlayResult?.blocks?.length;
+        const hasTranslations = phase === 'overlay' && displayMode === 'cover' && !!overlayResult?.blocks?.length;
         const shouldCompose = options?.forceComposed ?? (hasAnnotations || hasTranslations);
 
         if (shouldCompose) {
@@ -1972,19 +2111,24 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         showFeedback(`⚠️ 图片保存失败：${err instanceof Error ? err.message.slice(0, 40) : String(err)}`);
       }
     },
-    [scaleFactor, annotations, phase, overlayResult, getComposedRegionDataUrl, showFeedback]
+    [scaleFactor, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
   );
 
-  /** Stable callback: real card sizes join the AABB collision layout. */
+  /** Stable callback: real card sizes join the AABB collision layout (monotonic max width prevents wrap oscillation). */
   const handleRenderedSize = useCallback((blockIndex: number, size: { width: number; height: number }) => {
     setRenderedSizes((prev) => {
       const cur = prev[blockIndex];
+      const nextWidth = cur ? Math.max(cur.width, size.width) : size.width;
       // Cards already filter interior jitter. Do not filter a second time at
       // 2px and discard the small edge corrections they deliberately report.
-      if (cur && Math.abs(cur.height - size.height) <= 0.5 && Math.abs(cur.width - size.width) <= 0.5) return prev;
-      return { ...prev, [blockIndex]: size };
+      if (cur && Math.abs(cur.height - size.height) <= 0.5 && Math.abs(cur.width - nextWidth) <= 0.5) return prev;
+      return { ...prev, [blockIndex]: { width: nextWidth, height: size.height } };
     });
   }, []);
+
+  useEffect(() => {
+    setRenderedSizes({});
+  }, [cardViewMode, globalFontScale]);
 
   const cycleCardView = useCallback(() => {
     setCardViewMode((m) => (m === 'translated' ? 'original' : m === 'original' ? 'bilingual' : 'translated'));
@@ -2221,10 +2365,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       // move while coordinates, dimensions and background patches all change.
       const fingerprint = JSON.stringify(layout.blocks.map((b) => [
         b.original,
-        Math.round(b.logicalX),
-        Math.round(b.logicalY),
-        Math.round(b.logicalW),
-        Math.round(b.logicalH),
+        Math.round(b.logicalX / 4),
+        Math.round(b.logicalY / 4),
+        Math.round(b.logicalW / 4),
+        Math.round(b.logicalH / 4),
         b.bgCss,
       ]));
       if (fingerprint === lastWatchTextRef.current) return;
@@ -2254,10 +2398,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     lastWatchTextRef.current = overlayResult
       ? JSON.stringify(overlayResult.blocks.map((b) => [
           b.original,
-          Math.round(b.logicalX),
-          Math.round(b.logicalY),
-          Math.round(b.logicalW),
-          Math.round(b.logicalH),
+          Math.round(b.logicalX / 4),
+          Math.round(b.logicalY / 4),
+          Math.round(b.logicalW / 4),
+          Math.round(b.logicalH / 4),
           b.bgCss,
         ]))
       : null;
@@ -2318,12 +2462,17 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     } : null);
 
     if (!rectToOcr) return;
+    const epoch = ++processEpochRef.current;
     setPhase('processing');
     try {
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
-      const layout = await cmdRegionOcrLayout(rectToOcr, scaleFactor, vw, vh, detectedOcrPreset());
-      if (!mountedRef.current) return;
+      const curVw = typeof window !== 'undefined' ? window.innerWidth : vw;
+      const curVh = typeof window !== 'undefined' ? window.innerHeight : vh;
+      const layout = await withDeadline(
+        cmdRegionOcrLayout(rectToOcr, scaleFactor, curVw, curVh, detectedOcrPreset()),
+        30_000,
+        '文字识别超时，请缩小选区后重试'
+      );
+      if (!mountedRef.current || epoch !== processEpochRef.current) return;
       const fullText = layout.blocks.map((b) => b.original).join('\n');
       if (!fullText.trim()) {
         showFeedback('⚠️ 未在选区内识别到文字');
@@ -2334,11 +2483,16 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setOcrModalText(fullText);
       setPhase('adjusting');
     } catch (err) {
+      if (!mountedRef.current || epoch !== processEpochRef.current) return;
       console.error('[CaptureOverlay] OCR extract failed:', err);
       showFeedback('⚠️ OCR 提取失败');
       setPhase('adjusting');
     }
-  }, [phase, overlayResult, adjustRect, scaleFactor, copyTextSafely, detectedOcrPreset]);
+  }, [phase, overlayResult, adjustRect, scaleFactor, copyTextSafely, detectedOcrPreset, vw, vh]);
+
+  saveRegionImageRef.current = saveRegionImage;
+  handleOcrExtractRef.current = handleOcrExtract;
+  handleUndoAnnotationRef.current = handleUndoAnnotation;
 
   const onMouseUp = useCallback(async (e?: React.MouseEvent) => {
     // Finish an in-progress drawing annotation
@@ -2595,8 +2749,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   }
 
   const maskOpacity = 'rgba(2, 6, 12, 0.30)';
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
   const effectiveRect = adjustRect || (overlayResult ? {
     x: overlayResult.selectionX,
     y: overlayResult.selectionY,
@@ -2777,16 +2929,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           style={{ overflow: 'visible' }}
         >
           <defs>
-            <marker
-              id="arrowhead"
-              markerWidth="10"
-              markerHeight="7"
-              refX="9"
-              refY="3.5"
-              orient="auto"
-            >
-              <polygon points="0 0, 10 3.5, 0 7" fill={annotationColor} />
-            </marker>
+            {Array.from(new Set([...annotations.map((a) => a.color), ...(drawingAnnotation ? [drawingAnnotation.color] : []), annotationColor])).map((c) => (
+              <marker
+                key={c}
+                id={`arrowhead-${c.replace(/[^a-zA-Z0-9_-]/g, '')}`}
+                markerWidth="10"
+                markerHeight="7"
+                refX="9"
+                refY="3.5"
+                orient="auto"
+              >
+                <polygon points="0 0, 10 3.5, 0 7" fill={c} />
+              </marker>
+            ))}
             <pattern id="mosaic-pattern" width="10" height="10" patternUnits="userSpaceOnUse">
               <rect width="5" height="5" fill="rgba(0,0,0,0.4)" />
               <rect x="5" width="5" height="5" fill="rgba(255,255,255,0.4)" />
@@ -2843,7 +2998,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                   stroke={ann.color}
                   strokeWidth={ann.strokeWidth}
                   strokeLinecap="round"
-                  markerEnd="url(#arrowhead)"
+                  markerEnd={`url(#arrowhead-${ann.color.replace(/[^a-zA-Z0-9_-]/g, '')})`}
                 />
               );
             }
@@ -2898,7 +3053,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           onSelectStrokeWidth={setAnnotationStrokeWidth}
           onTranslate={() => {
             if (phase === 'overlay') {
-              retranslateBlocks(targetLang, selectedEngine);
+              retranslateBlocks(targetLang, selectedEngine, true);
             } else if (effectiveRect) {
               processSelectionRef.current({ ...effectiveRect });
             } else {
@@ -2971,19 +3126,38 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           fontScale={globalFontScale}
           onZoomIn={handleZoomIn}
           onZoomOut={handleZoomOut}
+          onToolbarSizeChange={setToolbarSize}
+          onReAdjust={
+            phase === 'overlay' && overlayResult
+              ? () => {
+                  processEpochRef.current += 1;
+                  stopWatchRef.current();
+                  setAdjustRect({
+                    x: overlayResult.selectionX,
+                    y: overlayResult.selectionY,
+                    width: overlayResult.selectionW,
+                    height: overlayResult.selectionH,
+                  });
+                  setOverlayResult(null);
+                  setTranslatingProgress(null);
+                  setIsAiRefining(false);
+                  setPhase('adjusting');
+                }
+              : undefined
+          }
           style={{
             position: 'absolute',
             zIndex: 220,
             left: Math.max(
               12,
               Math.min(
-                effectiveRect.x + (effectiveRect.width - Math.min(480, vw - 24)) / 2,
-                Math.max(12, vw - Math.min(480, vw - 24) - 12)
+                effectiveRect.x + (effectiveRect.width - Math.min(toolbarSize.width || 480, vw - 24)) / 2,
+                Math.max(12, vw - Math.min(toolbarSize.width || 480, vw - 24) - 12)
               )
             ),
             top:
-              effectiveRect.y + effectiveRect.height + 10 + 78 > vh - 10
-                ? Math.max(10, effectiveRect.y - 88)
+              effectiveRect.y + effectiveRect.height + 10 + (toolbarSize.height || 78) > vh - 10
+                ? Math.max(10, effectiveRect.y - (toolbarSize.height || 78) - 10)
                 : effectiveRect.y + effectiveRect.height + 10,
           }}
         />
@@ -2993,6 +3167,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       {ocrModalText && (
         <div
           className="fixed inset-0 z-[250] flex items-center justify-center bg-black/45 backdrop-blur-sm animate-fade-in pointer-events-auto"
+          onMouseDown={e => e.stopPropagation()}
+          onMouseUp={e => e.stopPropagation()}
+          onDoubleClick={e => e.stopPropagation()}
           onClick={() => setOcrModalText(null)}
         >
           <div
@@ -3021,13 +3198,26 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             </div>
 
             <textarea
-              readOnly
               value={ocrModalText}
+              onChange={(e) => setOcrModalText(e.target.value)}
               rows={6}
               className="lg-input w-full p-3 !rounded-xl text-xs font-mono resize-none outline-none"
             />
 
             <div className="flex items-center justify-end gap-2">
+              {onSendToMainWindow && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSendToMainWindow(ocrModalText);
+                    setOcrModalText(null);
+                    void handleCloseRef.current(true);
+                  }}
+                  className="lg-btn !px-4 !py-2 !rounded-full font-semibold text-xs shadow-sm cursor-pointer flex items-center gap-1.5"
+                >
+                  ↗ 发送到主窗口
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -3332,7 +3522,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               {
                 label: '🔊 朗读原文',
                 run: () => {
-                  speakText(mb.original, { lang: 'en-US' });
+                  speakText(mb.original, { lang: detectSpeechLang(mb.original) });
                   showFeedback('🔊 正在朗读原文...');
                 },
               },
@@ -3344,9 +3534,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                 },
               },
             ];
-            if (mb.translationFailed) {
-              items.push({ label: '🔄 重试翻译', run: () => void retryBlockTranslation(cardMenu.blockIndex) });
-            }
+            items.push({ label: mb.translationFailed ? '🔄 重试翻译' : '🔄 重新翻译此段', run: () => void retryBlockTranslation(cardMenu.blockIndex) });
             items.push({
               label: '🚫 隐藏此卡片',
               run: () => setDismissedBlockIndexes((prev) => [...prev, cardMenu.blockIndex]),
@@ -3368,12 +3556,16 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             });
             items.push({
               label: '📌 贴图全部译文',
-              run: () => pinOverlayBlocks(
-                overlayResult.blocks.map((b) => ({ original: b.original, translated: b.translated, sourceTier: b.sourceTier })),
-                '划词译文',
-                overlayResult.selectionX + 24,
-                overlayResult.selectionY,
-              ),
+              run: () => {
+                const active = overlayResult.blocks.filter((_, idx) => !dismissedBlockIndexes.includes(idx));
+                const list = active.length > 0 ? active : overlayResult.blocks;
+                pinOverlayBlocks(
+                  list.map((b) => ({ original: b.original, translated: b.translated, sourceTier: b.sourceTier })),
+                  '划词译文',
+                  overlayResult.selectionX + 24,
+                  overlayResult.selectionY,
+                );
+              },
             });
             items.push({ label: '📷 复制选区图片', run: () => void copyRegionImage(selRect, { forceComposed: false }) });
             items.push({ label: '💾 保存选区图片 (PNG)', run: () => void saveRegionImage(selRect, { forceComposed: false }) });
@@ -3401,49 +3593,64 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       )}
 
       {/* ── In-place translated text blocks (cover mode) ─────────────────────── */}
-      {phase === 'overlay' && displayMode === 'cover' && displayBlocks.map((block) => (
-        <OverlayErasePlate key={`erase:${block.__i}`} block={block} />
-      ))}
-      {phase === 'overlay' && displayMode === 'cover' && displayBlocks.map((block) => (
-        <OverlayBlockCard
-          key={`${cardLayoutGeneration}:${block.__i}`}
-          block={block}
-          blockIndex={block.__i}
-          onClose={handleClose}
-          isPinned={isPinned}
-          onTogglePin={() => {
-            setIsPinned((prev) => {
-              const next = !prev;
-              showFeedback(next ? '📌 已固定卡片' : '🔓 已解除固定');
-              return next;
-            });
-          }}
-          onCopySingle={(text) => {
-            void copyTextSafely(text, `📋 已复制: "${text.slice(0, 24)}${text.length > 24 ? '…' : ''}"`);
-          }}
-          onCardContextMenu={(e) => {
-            const r = containerRef.current?.getBoundingClientRect();
-            setCardMenu({
-              blockIndex: block.__i,
-              x: e.clientX - (r?.left ?? 0),
-              y: e.clientY - (r?.top ?? 0),
-            });
-          }}
-          onRetry={block.translationFailed ? () => { void retryBlockTranslation(block.__i); } : undefined}
-          translationPending={translatingProgress !== null}
-          viewMode={cardViewMode}
-          scale={(cardScales[block.__i] ?? 1.0) * globalFontScale}
-          fontLineHeight={block.fontLineHeight}
-          proseFontSize={block.proseFontSize}
-          externalErase
-          onScaleChange={(s) => setCardScales((prev) => ({ ...prev, [block.__i]: s }))}
-          onViewCycle={cycleCardView}
-          onActive={() => setActiveBlockIdx(block.__i)}
-          onInactive={() => setActiveBlockIdx((prev) => (prev === block.__i ? null : prev))}
-          isActive={activeBlockIdx === block.__i}
-          onRenderedSize={handleRenderedSize}
-        />
-      ))}
+      {phase === 'overlay' && displayMode === 'cover' && (
+        <div
+          className="transition-opacity duration-75"
+          style={{ opacity: altPreview ? 0 : 1, pointerEvents: altPreview ? 'none' : undefined }}
+        >
+          {displayBlocks.map((block) => (
+            <OverlayErasePlate key={`erase:${block.__i}`} block={block} />
+          ))}
+          {displayBlocks.map((block) => (
+            <OverlayBlockCard
+              key={`${cardLayoutGeneration}:${block.__i}`}
+              block={block}
+              blockIndex={block.__i}
+              onClose={handleClose}
+              isPinned={isPinned}
+              onTogglePin={() => {
+                setIsPinned((prev) => {
+                  const next = !prev;
+                  showFeedback(next ? '📌 已固定卡片' : '🔓 已解除固定');
+                  return next;
+                });
+              }}
+              onCopySingle={(text) => {
+                void copyTextSafely(text, `📋 已复制: "${text.slice(0, 24)}${text.length > 24 ? '…' : ''}"`);
+              }}
+              onCardContextMenu={(e) => {
+                const r = containerRef.current?.getBoundingClientRect();
+                setCardMenu({
+                  blockIndex: block.__i,
+                  x: e.clientX - (r?.left ?? 0),
+                  y: e.clientY - (r?.top ?? 0),
+                });
+              }}
+              onRetry={block.translationFailed ? () => { void retryBlockTranslation(block.__i); } : undefined}
+              translationPending={translatingProgress !== null}
+              viewMode={cardViewMode}
+              scale={(cardScales[block.__i] ?? 1.0) * globalFontScale}
+              fontLineHeight={block.fontLineHeight}
+              proseFontSize={block.proseFontSize}
+              externalErase
+              onScaleChange={(s) => {
+                setCardScales((prev) => ({ ...prev, [block.__i]: clampCardScale(s / globalFontScale) }));
+                setRenderedSizes((prev) => {
+                  if (!(block.__i in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[block.__i];
+                  return next;
+                });
+              }}
+              onViewCycle={cycleCardView}
+              onActive={() => setActiveBlockIdx(block.__i)}
+              onInactive={() => setActiveBlockIdx((prev) => (prev === block.__i ? null : prev))}
+              isActive={activeBlockIdx === block.__i}
+              onRenderedSize={handleRenderedSize}
+            />
+          ))}
+        </div>
+      )}
 
       {/* ── Youdao-style panel mode: dashed outlines keep the original text
           visible on screen; results live in a docked source/translation panel ── */}
@@ -3455,10 +3662,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               className="overlay-outline pointer-events-none absolute rounded-[3px] transition-all duration-150"
               data-block-index={dispIdx}
               style={{
-                left: block.logicalX - 2,
-                top: block.logicalY - 2,
-                width: block.logicalW + 4,
-                height: block.logicalH + 4,
+                left: (block.sourceX ?? block.logicalX) - 2,
+                top: (block.sourceY ?? block.logicalY) - 2,
+                width: (block.sourceW ?? block.logicalW) + 4,
+                height: (block.sourceH ?? block.logicalH) + 4,
                 border: `1.5px dashed ${hoverBlockIndex === dispIdx ? 'rgba(56,189,248,0.95)' : 'rgba(56,189,248,0.55)'}`,
                 background: hoverBlockIndex === dispIdx ? 'rgba(56,189,248,0.12)' : 'rgba(56,189,248,0.04)',
                 boxShadow: hoverBlockIndex === dispIdx ? '0 0 14px rgba(56,189,248,0.35)' : 'none',
@@ -3486,7 +3693,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               speakText(text, { lang: detectSpeechLang(text) });
               showFeedback('🔊 正在朗读...');
             }}
-            onRetranslate={() => retranslateBlocks(targetLang, selectedEngine)}
+            onRetranslate={() => retranslateBlocks(targetLang, selectedEngine, true)}
+            onRetryBlock={(dispIdx) => {
+              const origIdx = displayBlocks[dispIdx]?.__i ?? dispIdx;
+              void retryBlockTranslation(origIdx);
+            }}
             onSwitchMode={() => toggleDisplayModeRef.current()}
             onExportImage={() => void exportOverlayImage()}
             onPin={() => pinOverlayBlocks(

@@ -10,21 +10,50 @@ function wrapText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
-  maxLines = 4
+  maxLines = Infinity
 ): string[] {
   const lines: string[] = [];
-  let current = '';
-  for (const ch of text) {
-    const test = current + ch;
-    if (ctx.measureText(test).width > maxWidth && current) {
-      lines.push(current);
-      current = ch;
-      if (lines.length >= maxLines) return lines;
-    } else {
-      current = test;
+  const paragraphs = (text || ' ').split(/\r?\n/);
+
+  for (const para of paragraphs) {
+    if (lines.length >= maxLines) break;
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    const tokens = para.match(/[A-Za-z0-9_.,:;!?'")\]-]+|\s+|[^\sA-Za-z0-9_.,:;!?'")\]-]/g) || [para];
+    let current = '';
+
+    for (const token of tokens) {
+      if (lines.length >= maxLines) break;
+      const test = current + token;
+      if (ctx.measureText(test).width > maxWidth && current) {
+        lines.push(current.trimEnd());
+        const nextTok = /^\s+$/.test(token) ? '' : token;
+        if (nextTok && ctx.measureText(nextTok).width > maxWidth) {
+          let sub = '';
+          for (const ch of nextTok) {
+            if (ctx.measureText(sub + ch).width > maxWidth && sub) {
+              lines.push(sub);
+              if (lines.length >= maxLines) break;
+              sub = ch;
+            } else {
+              sub += ch;
+            }
+          }
+          current = sub;
+        } else {
+          current = nextTok;
+        }
+      } else {
+        current = test;
+      }
+    }
+
+    if (current && lines.length < maxLines) {
+      lines.push(current.trimEnd());
     }
   }
-  if (current && lines.length < maxLines) lines.push(current);
   return lines.length ? lines : [''];
 }
 
@@ -45,27 +74,36 @@ export async function exportTranslationImage(opts: {
 
   const W = 760;
   const PAD = 32;
+  const MAX_CANVAS_H = 6000;
   const CONTENT_W = W - PAD * 2 - 10; // 10 = 侧栏缩进
   const ORIG_FONT = '13px "Segoe UI", "Microsoft YaHei", sans-serif';
   const TRANS_FONT = '600 15px "Segoe UI", "Microsoft YaHei", sans-serif';
   const TITLE_FONT = '700 16px "Segoe UI", "Microsoft YaHei", sans-serif';
 
-  // 预排版：计算总高
+  // 预排版：保留全部换行与英文按词折行，若超出画布安全上限则显式提示剩余段数
   type Row = { orig: string[]; trans: string[] };
-  const rows: Row[] = lines.map((l) => {
-    ctx.font = ORIG_FONT;
-    const orig = wrapText(ctx, l.original || ' ', CONTENT_W, 2);
-    ctx.font = TRANS_FONT;
-    const trans = wrapText(ctx, l.translated || ' ', CONTENT_W, 3);
-    return { orig, trans };
-  });
-
+  const rows: Row[] = [];
   const headerH = 56;
-  const rowH = rows.reduce(
-    (acc, r) => acc + r.orig.length * 19 + r.trans.length * 23 + 18,
-    0
-  );
-  const H = Math.max(220, headerH + rowH + PAD);
+  let contentH = 0;
+  let omittedCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    ctx.font = ORIG_FONT;
+    const orig = wrapText(ctx, l.original || ' ', CONTENT_W);
+    ctx.font = TRANS_FONT;
+    const trans = wrapText(ctx, l.translated || ' ', CONTENT_W);
+    const needed = orig.length * 19 + trans.length * 23 + 18;
+    if (headerH + contentH + needed + PAD + 28 > MAX_CANVAS_H && rows.length > 0) {
+      omittedCount = lines.length - i;
+      break;
+    }
+    rows.push({ orig, trans });
+    contentH += needed;
+  }
+
+  const footerNoteH = omittedCount > 0 ? 24 : 0;
+  const H = Math.min(MAX_CANVAS_H, Math.max(220, headerH + contentH + footerNoteH + PAD));
 
   // 2x 高清渲染
   canvas.width = W * 2;
@@ -113,6 +151,12 @@ export async function exportTranslationImage(opts: {
       y += 23;
     }
     y += 18;
+  }
+
+  if (omittedCount > 0) {
+    ctx.fillStyle = '#a1a1aa';
+    ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`… 其余 ${omittedCount} 段略（超出单张长图 6000px 上限）`, PAD + 12, y);
   }
 
   // 底部水印

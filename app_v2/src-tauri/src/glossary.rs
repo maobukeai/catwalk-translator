@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -47,10 +47,30 @@ pub struct GlossaryStore {
     entries: RwLock<Vec<UserGlossaryEntry>>,
 }
 
+// Older CSV/TXT imports reused IDs starting at term-1 for every file.
+fn ensure_unique_ids(entries: &mut [UserGlossaryEntry]) {
+    let mut reserved: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let mut seen = HashSet::new();
+    let mut next = 1;
+    for entry in entries {
+        if !entry.id.trim().is_empty() && seen.insert(entry.id.clone()) {
+            continue;
+        }
+        loop {
+            let id = format!("term-{next}");
+            next += 1;
+            if reserved.insert(id.clone()) {
+                entry.id = id;
+                break;
+            }
+        }
+    }
+}
+
 impl GlossaryStore {
     pub fn new(config_dir: &Path) -> Self {
         let file_path = config_dir.join("custom_glossary.json");
-        let initial_entries = if file_path.exists() {
+        let mut initial_entries = if file_path.exists() {
             fs::read_to_string(&file_path)
                 .ok()
                 .and_then(|json| serde_json::from_str::<Vec<UserGlossaryEntry>>(&json).ok())
@@ -59,6 +79,7 @@ impl GlossaryStore {
             Vec::new()
         };
 
+        ensure_unique_ids(&mut initial_entries);
         Self {
             file_path,
             entries: RwLock::new(initial_entries),
@@ -89,59 +110,44 @@ impl GlossaryStore {
     /// 导入术语（支持 merge 合并增量 或 replace 全量覆盖）
     pub fn import_entries(&self, new_entries: Vec<UserGlossaryEntry>, mode: &str) -> Result<GlossaryImportSummary, String> {
         let mut current = self.entries.write().map_err(|e| e.to_string())?;
-        let mut guard = current.clone();
+        let replacing = mode == "replace";
+        let mut guard = if replacing { Vec::new() } else { current.clone() };
+        let mut positions: HashMap<String, usize> = guard.iter().enumerate()
+            .map(|(idx, e)| (e.source.trim().to_lowercase(), idx)).collect();
         let total_parsed = new_entries.len();
         let mut added = 0;
         let mut updated = 0;
         let mut skipped = 0;
 
-        if mode == "replace" {
-            let mut deduplicated: Vec<UserGlossaryEntry> = Vec::new();
-            let mut seen = HashMap::new();
-            for item in new_entries {
-                let s_clean = item.source.trim().to_lowercase();
-                if s_clean.is_empty() || item.target.trim().is_empty() {
+        for item in new_entries {
+            let source = item.source.trim().to_lowercase();
+            if source.is_empty() || item.target.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            if let Some(&idx) = positions.get(&source) {
+                let existing = &mut guard[idx];
+                if replacing || (existing.target == item.target
+                    && (item.category.trim().is_empty() || existing.category == item.category)
+                    && (item.note.is_none() || existing.note == item.note)) {
                     skipped += 1;
                     continue;
                 }
-                if seen.contains_key(&s_clean) {
-                    skipped += 1;
-                    continue;
+                existing.target = item.target;
+                if !item.category.trim().is_empty() {
+                    existing.category = item.category;
                 }
-                seen.insert(s_clean, true);
-                deduplicated.push(item);
+                if item.note.is_some() {
+                    existing.note = item.note;
+                }
+                updated += 1;
+            } else {
+                positions.insert(source, guard.len());
+                guard.push(item);
                 added += 1;
             }
-            guard = deduplicated;
-        } else {
-            // merge 模式
-            for item in new_entries {
-                let s_clean = item.source.trim().to_lowercase();
-                if s_clean.is_empty() || item.target.trim().is_empty() {
-                    skipped += 1;
-                    continue;
-                }
-
-                if let Some(existing) = guard.iter_mut().find(|e| e.source.trim().to_lowercase() == s_clean) {
-                    if existing.target != item.target || existing.category != item.category || existing.note != item.note {
-                        existing.target = item.target;
-                        if !item.category.trim().is_empty() {
-                            existing.category = item.category;
-                        }
-                        if item.note.is_some() {
-                            existing.note = item.note;
-                        }
-                        updated += 1;
-                    } else {
-                        skipped += 1;
-                    }
-                } else {
-                    guard.push(item);
-                    added += 1;
-                }
-            }
         }
-
+        ensure_unique_ids(&mut guard);
         self.save_to_disk(&guard)?;
         let total_after = guard.len();
         *current = guard;
@@ -156,14 +162,24 @@ impl GlossaryStore {
     }
 
     /// 单条添加或更新
-    pub fn upsert_entry(&self, entry: UserGlossaryEntry) -> Result<(), String> {
+    pub fn upsert_entry(&self, mut entry: UserGlossaryEntry) -> Result<(), String> {
         let mut current = self.entries.write().map_err(|e| e.to_string())?;
         let mut guard = current.clone();
-        let s_lower = entry.source.trim().to_lowercase();
-        if let Some(existing) = guard.iter_mut().find(|e| e.source.trim().to_lowercase() == s_lower) {
-            *existing = entry;
+        let source = entry.source.trim().to_lowercase();
+        if source.is_empty() || entry.target.trim().is_empty() {
+            return Err("原词和译文不能为空".into());
+        }
+        let by_id = guard.iter().position(|e| e.id == entry.id);
+        let by_source = guard.iter().position(|e| e.source.trim().to_lowercase() == source);
+        if by_id.is_some() && by_source.is_some() && by_id != by_source {
+            return Err("该原词已存在，请修改原词或编辑已有词条".into());
+        }
+        if let Some(idx) = by_id.or(by_source) {
+            entry.id = guard[idx].id.clone();
+            guard[idx] = entry;
         } else {
             guard.push(entry);
+            ensure_unique_ids(&mut guard);
         }
         self.save_to_disk(&guard)?;
         *current = guard;
@@ -212,52 +228,24 @@ pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
         .trim(csv::Trim::All)
         .from_reader(content.as_bytes());
 
-    let mut records = rdr.records();
-    let first_record = match records.next() {
-        Some(Ok(r)) => r,
+    let mut records = rdr.records().peekable();
+    let first = match records.peek() {
+        Some(Ok(row)) => row,
         _ => return entries,
     };
+    let headers: Vec<String> = first.iter().map(|s| s.trim().to_lowercase()).collect();
+    let column = |aliases: &[&str]| headers.iter().position(|h| aliases.contains(&h.as_str()));
+    let source_header = column(&["原词", "原文", "英文", "源语言", "source", "english", "en", "term", "key"]);
+    let target_header = column(&["译文", "翻译", "中文", "目标语言", "target", "translation", "chinese", "zh", "value"]);
+    let (col_source, col_target, col_category, col_note) =
+        if let (Some(src), Some(tgt)) = (source_header, target_header) {
+            records.next();
+            (src, tgt, column(&["分类", "类别", "标签", "category", "tag"]),
+                column(&["备注", "说明", "note", "comment", "context"]))
+        } else {
+            (0, 1, Some(2), Some(3))
+        };
 
-    // 智能检测表头
-    let mut col_source = 0;
-    let mut col_target = 1;
-    let mut col_category = 2;
-    let mut col_note = 3;
-    let col0 = first_record.get(0).unwrap_or("").to_lowercase();
-    let col1 = first_record.get(1).unwrap_or("").to_lowercase();
-
-    if col0.contains("原词") || col0.contains("原文") || col0.contains("source") || col0.contains("english") || col0.contains("en") || col0.contains("term")
-        || col1.contains("译文") || col1.contains("翻译") || col1.contains("target") || col1.contains("chinese") || col1.contains("zh")
-    {
-        for (i, field) in first_record.iter().enumerate() {
-            let f = field.to_lowercase();
-            if f.contains("原词") || f.contains("原文") || f.contains("source") || f.contains("english") || f.contains("term") {
-                col_source = i;
-            } else if f.contains("译文") || f.contains("翻译") || f.contains("target") || f.contains("chinese") || f.contains("trans") {
-                col_target = i;
-            } else if f.contains("分类") || f.contains("类别") || f.contains("category") || f.contains("tag") {
-                col_category = i;
-            } else if f.contains("备注") || f.contains("说明") || f.contains("note") || f.contains("comment") {
-                col_note = i;
-            }
-        }
-    } else {
-        // 第一行不是表头，直接作为普通数据行
-        let src = first_record.get(col_source).unwrap_or("").trim();
-        let tgt = first_record.get(col_target).unwrap_or("").trim();
-        if !src.is_empty() && !tgt.is_empty() {
-            entries.push(UserGlossaryEntry {
-                id: format!("term-{}", entries.len() + 1),
-                source: src.to_string(),
-                target: tgt.to_string(),
-                category: first_record.get(col_category).unwrap_or("通用").trim().to_string(),
-                note: first_record.get(col_note).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                created_at: default_timestamp(),
-            });
-        }
-    }
-
-    // 解析后续数据行
     for record in records.flatten() {
         let src = record.get(col_source).unwrap_or("").trim();
         let tgt = record.get(col_target).unwrap_or("").trim();
@@ -265,10 +253,10 @@ pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
             continue;
         }
 
-        let cat = record.get(col_category).map(|s| s.trim()).unwrap_or("");
+        let cat = col_category.and_then(|idx| record.get(idx)).map(|s| s.trim()).unwrap_or("");
         let final_cat = if cat.is_empty() { "通用" } else { cat };
 
-        let note = record.get(col_note).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let note = col_note.and_then(|idx| record.get(idx)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
         entries.push(UserGlossaryEntry {
             id: format!("term-{}", entries.len() + 1),
@@ -286,7 +274,7 @@ pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
 /// 解析 TXT 自由文本格式（每行: 原词 = 译文, 原词 -> 译文, 或 制表符分割）
 pub fn parse_txt_glossary(content: &str) -> Vec<UserGlossaryEntry> {
     let mut entries = Vec::new();
-    let separators = ["==", "=", "➔", "->", "=>", ":", "：", "\t"];
+    let separators = ["==", "=>", "=", "➔", "->", ":", "：", "\t"];
 
     for (idx, line) in content.lines().enumerate() {
         let l = line.trim();
@@ -344,6 +332,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_terms_keep_their_identity_across_files_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlossaryStore::new(dir.path());
+        let csv = parse_csv_or_tsv("Render,渲染\nBlend,混合");
+        assert_eq!(csv.len(), 2);
+        store.import_entries(csv, "merge").unwrap();
+        store.import_entries(parse_txt_glossary("Scene => 场景"), "merge").unwrap();
+        let items = store.get_all();
+        assert_eq!(items[2].target, "场景");
+        assert_ne!(items[2].id, items[0].id);
+
+        let mut renamed = items[0].clone();
+        renamed.source = "Rendering".into();
+        store.upsert_entry(renamed.clone()).unwrap();
+        renamed.source = "Blend".into();
+        assert!(store.upsert_entry(renamed).is_err());
+        store.delete_entry(&items[2].id).unwrap();
+        let remaining = GlossaryStore::new(dir.path()).get_all();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].source, "Rendering");
+    }
+
+    #[test]
+    fn previously_saved_duplicate_ids_are_repaired_before_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = parse_csv_or_tsv("source,target\nA,甲\nB,乙\nC,丙");
+        entries[1].id = entries[0].id.clone();
+        crate::persistence::write_json(&dir.path().join("custom_glossary.json"), &entries).unwrap();
+        let store = GlossaryStore::new(dir.path());
+        let repaired = store.get_all();
+        assert_ne!(repaired[0].id, repaired[1].id);
+        assert_eq!(repaired[2].id, entries[2].id);
+        store.delete_entry(&repaired[1].id).unwrap();
+        assert_eq!(store.get_all(), vec![entries[0].clone(), entries[2].clone()]);
+    }
+
+    #[test]
     fn test_parse_csv_with_headers() {
         let csv_data = "原词,译文,分类,备注\nSubsurface Scattering,次表面散射,3D/CG,材质参数\nRoughness,粗糙度,PBR,\n";
         let items = parse_csv_or_tsv(csv_data);
@@ -385,9 +410,8 @@ mod tests {
 
     #[test]
     fn test_store_merge_and_replace() {
-        let tmp_dir = std::env::temp_dir().join("catwalk_glossary_test");
-        let store = GlossaryStore::new(&tmp_dir);
-        let _ = store.clear_all();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let store = GlossaryStore::new(tmp_dir.path());
 
         let entries = vec![
             UserGlossaryEntry {

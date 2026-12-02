@@ -185,6 +185,28 @@ unsafe fn collect_control_text(
         }
         *visited += 1;
 
+        // Spatial pruning: skip subtrees whose bounding rectangle does not
+        // intersect the capture region at all.
+        let child_rect = child.CurrentBoundingRectangle().ok();
+        if let Some(cr) = child_rect {
+            let cl = cr.left.saturating_sub(origin.0);
+            let ct = cr.top.saturating_sub(origin.1);
+            let cr_r = cr.right.saturating_sub(origin.0);
+            let cb = cr.bottom.saturating_sub(origin.1);
+            if cr_r > cl && cb > ct {
+                let reg_r = region.x.saturating_add(region.width as i32);
+                let reg_b = region.y.saturating_add(region.height as i32);
+                let intersects = cr_r > region.x && cl < reg_r && cb > region.y && ct < reg_b;
+                if !intersects {
+                    let Ok(next) = walker.GetNextSiblingElement(&child) else {
+                        break;
+                    };
+                    child = next;
+                    continue;
+                }
+            }
+        }
+
         let is_password = child.CurrentIsPassword().ok().is_some_and(|v| v.0 != 0);
         let name = if is_password {
             String::new()
@@ -446,6 +468,8 @@ unsafe fn text_element_to_block(
 
     // UIA rectangles use virtual-screen desktop coordinates; the screenshot is
     // stored from its virtual origin. Clamp partial overlaps to the selection.
+    let orig_w = rect.right.saturating_sub(rect.left).max(1);
+    let orig_h = rect.bottom.saturating_sub(rect.top).max(1);
     let left = rect.left.saturating_sub(origin.0).max(region.x);
     let top = rect.top.saturating_sub(origin.1).max(region.y);
     let right = rect
@@ -461,6 +485,12 @@ unsafe fn text_element_to_block(
     let region_area = (region.width as u64).saturating_mul(region.height as u64);
     let box_area = (width.max(0) as u64).saturating_mul(height.max(0) as u64);
     if width < 4 || height < 5 || box_area == 0 || box_area > region_area.saturating_mul(3) / 5 {
+        return None;
+    }
+    // Reject partial edge grazes (<65% visible width/area) so full off-region
+    // control labels aren't stuffed into a narrow edge slice.
+    let orig_area = (orig_w as u64).saturating_mul(orig_h as u64).max(1);
+    if (width as f64) / (orig_w as f64) < 0.65 && (box_area as f64) / (orig_area as f64) < 0.65 {
         return None;
     }
     if icon_prone && is_icon_sized_accessible_name(&text, width, height) {
@@ -561,6 +591,8 @@ fn text_lines_to_blocks(
                     0
                 }
             };
+            let orig_w = to_i32(rect[2]).max(1);
+            let orig_h = to_i32(rect[3]).max(1);
             let left = to_i32(rect[0]).saturating_sub(origin.0).max(region.x);
             let top = to_i32(rect[1]).saturating_sub(origin.1).max(region.y);
             let right = to_i32(rect[0] + rect[2])
@@ -572,6 +604,11 @@ fn text_lines_to_blocks(
             let width = right.saturating_sub(left);
             let height = bottom.saturating_sub(top);
             if width < 4 || height < 5 {
+                return None;
+            }
+            let vis_area = (width as u64).saturating_mul(height as u64);
+            let orig_area = (orig_w as u64).saturating_mul(orig_h as u64).max(1);
+            if (width as f64) / (orig_w as f64) < 0.65 && (vis_area as f64) / (orig_area as f64) < 0.65 {
                 return None;
             }
             Some(TextBlock {

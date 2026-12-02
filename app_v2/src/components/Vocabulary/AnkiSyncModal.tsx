@@ -54,6 +54,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
 
   const [checking, setChecking] = useState(false);
   const [ankiStatus, setAnkiStatus] = useState<AnkiCheckResult | null>(null);
+  const checkSeqRef = useRef(0);
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<AnkiSyncResult | null>(null);
@@ -77,11 +78,14 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
 
   // 打开时自动探测 AnkiConnect 状态
   const checkConnection = async (customEndpoint?: string) => {
+    const seq = ++checkSeqRef.current;
     setChecking(true);
+    setAnkiStatus(null);
     setSyncResult(null);
     try {
-      const ep = customEndpoint || endpoint || DEFAULT_ANKI_ENDPOINT;
+      const ep = (customEndpoint ?? endpoint).trim() || DEFAULT_ANKI_ENDPOINT;
       const res = await cmdAnkiCheckConnection(ep);
+      if (seq !== checkSeqRef.current) return;
       setAnkiStatus(res);
       if (res.connected && res.decks && res.decks.length > 0) {
         if (!res.decks.includes(deckName) && !deckName) {
@@ -89,6 +93,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
         }
       }
     } catch (err: any) {
+      if (seq !== checkSeqRef.current) return;
       setAnkiStatus({
         connected: false,
         version: 0,
@@ -97,7 +102,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
         message: err?.message || '无法连接至 AnkiConnect',
       });
     } finally {
-      setChecking(false);
+      if (seq === checkSeqRef.current) setChecking(false);
     }
   };
 
@@ -107,6 +112,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
     } else {
       setSyncResult(null);
     }
+    return () => { ++checkSeqRef.current; };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -124,7 +130,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
       .map((t) => t.trim())
       .filter(Boolean);
     setAnkiSettings({
-      endpoint,
+      endpoint: endpoint.trim() || DEFAULT_ANKI_ENDPOINT,
       deckName: deckName.trim() || DEFAULT_DECK,
       tags,
     });
@@ -158,7 +164,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
       const res = await cmdAnkiSyncNotes(
         notes,
         deckName.trim() || DEFAULT_DECK,
-        endpoint || DEFAULT_ANKI_ENDPOINT
+        endpoint.trim() || DEFAULT_ANKI_ENDPOINT
       );
       setSyncResult(res);
     } catch (err: any) {
@@ -342,7 +348,13 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
                 <input
                   type="text"
                   value={endpoint}
-                  onChange={(e) => setEndpoint(e.target.value)}
+                  onChange={(e) => {
+                    ++checkSeqRef.current;
+                    setEndpoint(e.target.value);
+                    setChecking(false);
+                    setAnkiStatus(null);
+                    setSyncResult(null);
+                  }}
                   placeholder="http://127.0.0.1:8765"
                   className="lg-input flex-1 !px-3 !py-1.5 text-xs font-mono"
                 />

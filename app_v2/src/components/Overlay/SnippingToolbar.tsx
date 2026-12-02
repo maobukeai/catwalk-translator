@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useRef, useCallback } from 'react';
+import React, { useMemo, useState, useRef, useCallback, useEffect } from 'react';
 import {
   Square,
   MoveUpRight,
@@ -16,6 +16,7 @@ import {
   Check,
   Volume2,
   GripVertical,
+  Crop,
 } from 'lucide-react';
 import type { LanguageCode, AppSettings } from '../../services/types';
 import { useSettingsStore } from '../../stores/useSettingsStore';
@@ -66,6 +67,8 @@ export interface SnippingToolbarProps {
   fontScale?: number;
   onZoomIn?: () => void;
   onZoomOut?: () => void;
+  onToolbarSizeChange?: (size: { width: number; height: number }) => void;
+  onReAdjust?: () => void;
   className?: string;
   style?: React.CSSProperties;
 }
@@ -143,6 +146,8 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
   fontScale = 1.0,
   onZoomIn,
   onZoomOut,
+  onToolbarSizeChange,
+  onReAdjust,
   className = '',
   style,
 }) => {
@@ -155,35 +160,102 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
   const annotationToolSlider = useSlidingIndicator<HTMLDivElement>(activeTool);
 
   // ── 拖拽移动状态与逻辑 ──
+  const containerRef = useRef<HTMLDivElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
-  const dragStartRef = useRef<{ startX: number; startY: number; initialOffsetX: number; initialOffsetY: number } | null>(null);
+  const dragStartRef = useRef<{
+    startX: number;
+    startY: number;
+    initialOffsetX: number;
+    initialOffsetY: number;
+    minDx: number;
+    maxDx: number;
+    minDy: number;
+    maxDy: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !onToolbarSizeChange) return;
+    const report = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        onToolbarSizeChange({ width: Math.ceil(rect.width), height: Math.ceil(rect.height) });
+      }
+    };
+    report();
+    window.addEventListener('resize', report);
+    return () => window.removeEventListener('resize', report);
+  }, [
+    onToolbarSizeChange,
+    activeTool,
+    targetLang,
+    selectedEngine,
+    isAiRefined,
+    isAiRefining,
+    isDowngraded,
+    bannerDismissed,
+    viewMode,
+    fontScale,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const handlePointerDownDrag = useCallback((e: React.PointerEvent | React.MouseEvent) => {
-    // 仅响应鼠标主键 (左键)
+    // 仅响应鼠标主键 (左键)，且防止 pointerdown + mousedown 重复注册监听器
     if (e.button !== 0) return;
+    if (dragStartRef.current) return;
     e.stopPropagation();
     e.preventDefault();
 
+    dragCleanupRef.current?.();
     setIsDragging(true);
+
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
+    const rect = containerRef.current?.getBoundingClientRect();
+    const width = rect?.width || 0;
+    const height = rect?.height || 0;
+    const canClampToViewport =
+      !!rect &&
+      width > 0 &&
+      height > 0 &&
+      width < vw - 16 &&
+      height < vh - 16;
+    const baseLeft = canClampToViewport ? rect!.left - dragOffset.x : 0;
+    const baseTop = canClampToViewport ? rect!.top - dragOffset.y : 0;
+
     dragStartRef.current = {
       startX: e.clientX,
       startY: e.clientY,
       initialOffsetX: dragOffset.x,
       initialOffsetY: dragOffset.y,
+      minDx: canClampToViewport ? Math.min(0, 8 - baseLeft) - dragOffset.x : -Infinity,
+      maxDx: canClampToViewport ? Math.max(0, vw - width - 8 - baseLeft) - dragOffset.x : Infinity,
+      minDy: canClampToViewport ? Math.min(0, 8 - baseTop) - dragOffset.y : -Infinity,
+      maxDy: canClampToViewport ? Math.max(0, vh - height - 8 - baseTop) - dragOffset.y : Infinity,
     };
 
     const handleMove = (ev: MouseEvent | PointerEvent) => {
-      if (!dragStartRef.current) return;
-      const dx = ev.clientX - dragStartRef.current.startX;
-      const dy = ev.clientY - dragStartRef.current.startY;
+      const ds = dragStartRef.current;
+      if (!ds) return;
+      const rawDx = ev.clientX - ds.startX;
+      const rawDy = ev.clientY - ds.startY;
+      const dx = Math.max(ds.minDx, Math.min(ds.maxDx, rawDx));
+      const dy = Math.max(ds.minDy, Math.min(ds.maxDy, rawDy));
       setDragOffset({
-        x: dragStartRef.current.initialOffsetX + dx,
-        y: dragStartRef.current.initialOffsetY + dy,
+        x: ds.initialOffsetX + dx,
+        y: ds.initialOffsetY + dy,
       });
     };
 
-    const handleUp = () => {
+    const cleanup = () => {
       setIsDragging(false);
       dragStartRef.current = null;
       window.removeEventListener('pointermove', handleMove as EventListener);
@@ -191,8 +263,12 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
       window.removeEventListener('pointercancel', handleUp as EventListener);
       window.removeEventListener('mousemove', handleMove as EventListener);
       window.removeEventListener('mouseup', handleUp as EventListener);
+      dragCleanupRef.current = null;
     };
 
+    const handleUp = () => cleanup();
+
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', handleMove as EventListener, { passive: true });
     window.addEventListener('pointerup', handleUp as EventListener, { passive: true });
     window.addEventListener('pointercancel', handleUp as EventListener, { passive: true });
@@ -222,6 +298,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
 
   return (
     <div
+      ref={containerRef}
       data-testid={testId}
       className={`snipping-toolbar-container flex flex-col items-center gap-1.5 pointer-events-auto select-none ${className}`}
       style={mergedStyle}
@@ -562,6 +639,18 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
 
         {/* 辅助工具（纯图标） */}
         <div className="flex items-center gap-0.5 shrink-0">
+          {onReAdjust && (
+            <button
+              type="button"
+              data-testid="btn-readjust"
+              onClick={onReAdjust}
+              className="p-1.5 rounded-full hover:bg-[var(--g-surface-3)] transition-all cursor-pointer shrink-0 flex items-center justify-center"
+              style={{ color: 'var(--g-text-2)' }}
+              title="微调当前选区范围"
+            >
+              <Crop className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleWatch}

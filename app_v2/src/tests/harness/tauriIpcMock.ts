@@ -19,6 +19,7 @@ export type {
 
 export interface MockIPCState {
   settings: AppSettings;
+  autoStart?: boolean;
   ocrResult: OcrResult;
   translationMap: Record<string, string>;
   colorSamples: ColorSample[];
@@ -36,6 +37,11 @@ const globalInvokeFn = vi.fn(async (cmd: string, args?: any) => {
   switch (cmd) {
     case 'cmd_get_settings':
       return { ...state.settings };
+    case 'cmd_get_autostart':
+      return state.autoStart ?? false;
+    case 'cmd_set_autostart':
+      state.autoStart = Boolean(args?.enabled);
+      return null;
     case 'cmd_save_settings':
       state.settings = { ...state.settings, ...args?.settings };
       return null;
@@ -89,6 +95,8 @@ const globalInvokeFn = vi.fn(async (cmd: string, args?: any) => {
         engines: [{ engineName: 'Mock Engine', sourceTier: 'mock', translated }],
       };
     }
+    case 'cmd_fetch_llm_models':
+      return ['mock-chat'];
     case 'cmd_offline_models_status':
       return [];
     case 'cmd_get_active_ocr_version':

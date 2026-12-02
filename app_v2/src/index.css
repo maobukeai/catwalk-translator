@@ -710,6 +710,10 @@ button, input, textarea, a, select {
   animation: overlay-sheen 1.15s ease-in-out infinite;
 }
 
+.overlay-shimmer-light::after {
+  background: linear-gradient(100deg, transparent 0%, rgba(15, 23, 42, 0.14) 50%, transparent 100%);
+}
+
 /* Glowing aurora blobs drifting slowly behind the frosted glass.
    GPU-cheap (transform-only) and disabled for users who prefer reduced motion. */
 @keyframes aurora-drift {

@@ -194,7 +194,7 @@ impl AppState {
         let glossary_store = crate::glossary::GlossaryStore::new(&config_dir);
 
         // 自动兼容迁移历史 custom_dict_items
-        if glossary_store.get_all().is_empty() && !settings.custom_dict_items.is_empty() {
+        if !config_dir.join("custom_glossary.json").exists() && !settings.custom_dict_items.is_empty() {
             let migrated: Vec<crate::glossary::UserGlossaryEntry> = settings
                 .custom_dict_items
                 .iter()
@@ -235,10 +235,13 @@ impl Default for AppState {
 pub fn get_active_glossary_pairs(state: &AppState) -> Vec<(String, String)> {
     let mut pairs = state.glossary_store.get_pairs();
     if let Ok(s) = state.settings.lock() {
-        let legacy = crate::translator::glossary_from_settings(&s.custom_dict_items);
-        for p in legacy {
-            if !pairs.iter().any(|(src, _)| src.eq_ignore_ascii_case(&p.0)) {
-                pairs.push(p);
+        if !s.custom_dict_items.is_empty() {
+            let mut sources: std::collections::HashSet<_> =
+                pairs.iter().map(|(src, _)| src.to_ascii_lowercase()).collect();
+            for pair in crate::translator::glossary_from_settings(&s.custom_dict_items) {
+                if sources.insert(pair.0.to_ascii_lowercase()) {
+                    pairs.push(pair);
+                }
             }
         }
     }
@@ -404,10 +407,21 @@ pub fn apply_settings_side_effects(
     app_handle: &tauri::AppHandle,
     window: Option<&tauri::WebviewWindow>,
     settings: &AppSettings,
+    previous: &AppSettings,
 ) {
-    // Dynamically re-register all 4 user updated hotkeys with OS
-    if let Err(err) = crate::register_all_user_shortcuts(app_handle, settings) {
-        eprintln!(">>> Warning when registering global shortcuts: {}", err);
+    fn shortcuts(settings: &AppSettings) -> [(Option<&str>, bool); 5] {
+        [
+            (Some(&settings.hotkey), settings.capture_hotkey_enabled.unwrap_or(true)),
+            (settings.spotlight_hotkey.as_deref(), settings.spotlight_hotkey_enabled.unwrap_or(false)),
+            (settings.clipboard_hotkey.as_deref(), settings.clipboard_hotkey_enabled.unwrap_or(false)),
+            (settings.toggle_window_hotkey.as_deref(), settings.toggle_window_hotkey_enabled.unwrap_or(false)),
+            (settings.quick_window_hotkey.as_deref(), settings.quick_window_hotkey_enabled.unwrap_or(false)),
+        ]
+    }
+    if shortcuts(settings) != shortcuts(previous) {
+        if let Err(err) = crate::register_all_user_shortcuts(app_handle, settings) {
+            eprintln!(">>> Warning when registering global shortcuts: {}", err);
+        }
     }
 
     // Sync native DWM Acrylic with the freshly saved appearance settings
@@ -462,6 +476,7 @@ pub fn apply_settings_side_effects(
 #[tauri::command]
 pub async fn cmd_save_settings(
     app_handle: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), String> {
@@ -476,11 +491,11 @@ pub async fn cmd_save_settings(
         .map_err(|e| format!("Failed to lock settings: {}", e))?;
 
     save_settings_file(&app_handle, &settings)?;
-    *lock = settings.clone();
+    let previous = std::mem::replace(&mut *lock, settings.clone());
     drop(lock);
     let main_window = app_handle.get_webview_window("main");
-    apply_settings_side_effects(&app_handle, main_window.as_ref(), &settings);
-    let _ = app_handle.emit("settings-updated", ());
+    apply_settings_side_effects(&app_handle, main_window.as_ref(), &settings, &previous);
+    let _ = app_handle.emit("settings-updated", window.label());
 
     eprintln!(">>> Settings saved successfully to disk and credentials synced.");
     Ok(())
@@ -515,7 +530,7 @@ pub async fn cmd_query_text(
     let glossary = get_active_glossary_pairs(&state);
 
     let mut res = pipeline
-        .query_text_detail(&text, &preset, llm_config.as_ref(), &glossary)
+        .query_text_detail_with_options(&text, &preset, llm_config.as_ref(), &glossary, &phrase_options_from_state(&state))
         .await;
 
     // 通用离线词典（ECDICT）增强：CG 词库未命中且是单词/短语时注入离线结果，

@@ -80,6 +80,26 @@ describe('translation request lifecycle', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('服务不可用');
   });
 
+  it('displays valid translations containing error codes and configuration terminology', async () => {
+    const translated = '404 表示未找到页面，请检查 API Key。';
+    vi.spyOn(api, 'cmdUniversalTranslate').mockResolvedValue(result('Not found', translated));
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Not found" />);
+    await waitFor(() => expect(screen.getAllByText(translated).length).toBeGreaterThan(0));
+    expect(screen.queryByText('[需配置 Key]')).not.toBeInTheDocument();
+  });
+
+  it('pins the entire source and translation for long passages', async () => {
+    const original = 'Long source sentence. '.repeat(40) + 'Final source sentence.';
+    const translated = '这是一段长译文。'.repeat(90) + '译文末尾。';
+    vi.spyOn(api, 'cmdUniversalTranslate').mockResolvedValue(result(original, translated));
+    const pin = vi.spyOn(api, 'cmdOpenPin').mockResolvedValue();
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText={original} />);
+    fireEvent.click(await screen.findByTestId('pin-translation-button'));
+    expect(pin).toHaveBeenCalledWith(expect.objectContaining({
+      blocks: [expect.objectContaining({ original, translated })],
+    }));
+  });
+
   it('does not present a failed flash channel echo as a successful translation', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(api.cmdTranslatePhrasesStyled).mockResolvedValue([

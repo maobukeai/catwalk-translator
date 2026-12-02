@@ -1,8 +1,5 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
-import { PinWindowApp } from "./components/Pin/PinWindow";
-import { LookupPopupApp } from "./components/Lookup/LookupPopup";
 import { isTauri } from "./services/tauri";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -24,11 +21,18 @@ function resolveWindowKind(): "pin" | "lookup" | "main" {
 }
 
 const kind = resolveWindowKind();
+const WindowApp = React.lazy<React.ComponentType>(() => {
+  if (kind === "pin") return import("./components/Pin/PinWindow").then(m => ({ default: m.PinWindowApp }));
+  if (kind === "lookup") return import("./components/Lookup/LookupPopup").then(m => ({ default: m.LookupPopupApp }));
+  return import("./App");
+});
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
-      {kind === "pin" ? <PinWindowApp /> : kind === "lookup" ? <LookupPopupApp /> : <App />}
+      <React.Suspense fallback={null}>
+        <WindowApp />
+      </React.Suspense>
     </ErrorBoundary>
   </React.StrictMode>
 );

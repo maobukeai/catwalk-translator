@@ -3,8 +3,8 @@ pub use crate::models::{
 };
 use reqwest::Client;
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static CG_DICTS: OnceLock<HashMap<String, HashMap<String, String>>> = OnceLock::new();
 
@@ -224,6 +224,9 @@ pub fn get_network_config() -> NetworkConfig {
 
 pub fn set_network_config(config: NetworkConfig) {
     if let Ok(mut lock) = network_config_lock().write() {
+        if *lock == config {
+            return;
+        }
         *lock = config;
     }
     if let Some(pipeline) = SHARED_PIPELINE.get() {
@@ -555,17 +558,6 @@ pub fn match_from_translation_map(orig: &str, map: &std::collections::HashMap<St
                 return Some(v.clone());
             }
         }
-        // 5. 包含度高于 60% 的模糊重叠匹配
-        for (k, v) in map {
-            let norm_k = normalize_key_for_matching(k);
-            if !norm_k.is_empty() && (norm_orig.contains(&norm_k) || norm_k.contains(&norm_orig)) {
-                let min_len = norm_orig.len().min(norm_k.len()) as f64;
-                let max_len = norm_orig.len().max(norm_k.len()) as f64;
-                if min_len / max_len >= 0.60 && !v.trim().is_empty() {
-                    return Some(v.clone());
-                }
-            }
-        }
     }
     None
 }
@@ -624,6 +616,42 @@ pub fn lookup_glossary(pairs: &[(String, String)], phrase: &str) -> Option<Strin
 
 /// 构建注入 LLM 的强制术语指令:只保留与待译文本相关的词条
 /// (原文或译文在待译文本中出现,忽略大小写),上限 40 条防止 prompt 膨胀。
+fn contains_term_with_boundary(haystack_lower: &str, term_lower: &str) -> bool {
+    if term_lower.is_empty() {
+        return false;
+    }
+    let starts_ascii = term_lower.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_ascii = term_lower.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    if !starts_ascii && !ends_ascii {
+        return haystack_lower.contains(term_lower);
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack_lower[offset..].find(term_lower) {
+        let abs_start = offset + pos;
+        let abs_end = abs_start + term_lower.len();
+        let left_ok = !starts_ascii
+            || haystack_lower[..abs_start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let right_ok = !ends_ascii
+            || haystack_lower[abs_end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack_lower[abs_start..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        offset = abs_start + step;
+    }
+    false
+}
+
 /// `reverse = true` 表示翻译方向为 中→外,映射方向需对调展示。
 /// 无相关术语时返回空串,prompt 保持原样。
 pub fn glossary_directive(pairs: &[(String, String)], texts: &[&str], reverse: bool) -> String {
@@ -639,7 +667,9 @@ pub fn glossary_directive(pairs: &[(String, String)], texts: &[&str], reverse: b
         }
         let o = orig.to_lowercase();
         let t = trans.to_lowercase();
-        let relevant = haystacks.iter().any(|h| h.contains(&o) || h.contains(&t));
+        let relevant = haystacks
+            .iter()
+            .any(|h| contains_term_with_boundary(h, &o) || contains_term_with_boundary(h, &t));
         if relevant {
             let (from, to) = if reverse { (trans, orig) } else { (orig, trans) };
             // 引号转义,避免破坏指令文本
@@ -845,6 +875,17 @@ impl TranslationCache {
     }
 
     pub fn store_with_lang(&self, result: TranslationResult, target_lang: &str) {
+        self.store_with_scope(result, target_lang, None, "", "");
+    }
+
+    pub fn store_with_scope(
+        &self,
+        result: TranslationResult,
+        target_lang: &str,
+        style: Option<&str>,
+        model_scope: &str,
+        preset_scope: &str,
+    ) {
         let trimmed = result.original.trim();
         if trimmed.is_empty() {
             return;
@@ -853,11 +894,7 @@ impl TranslationCache {
         if result.source_tier == "标识符透传" && !result.original.is_ascii() {
             return;
         }
-        let key = if target_lang.is_empty() || matches!(target_lang, "zh" | "zh-CN") {
-            trimmed.to_string()
-        } else {
-            format!("[{}] {}", target_lang, trimmed)
-        };
+        let key = build_cache_key(trimmed, target_lang, style, model_scope, preset_scope);
         let should_save = if let Ok(mut lock) = self.inner.write() {
             if !lock.map.contains_key(&key) {
                 lock.order.push_back(key.clone());
@@ -960,14 +997,33 @@ impl TranslationCache {
     }
 
     pub fn retrieve_with_lang(&self, key: &str, target_lang: &str) -> Option<TranslationResult> {
+        self.retrieve_with_scope(key, target_lang, None, "", "")
+    }
+
+    pub fn retrieve_with_scope(
+        &self,
+        key: &str,
+        target_lang: &str,
+        style: Option<&str>,
+        model_scope: &str,
+        preset_scope: &str,
+    ) -> Option<TranslationResult> {
         let trimmed = key.trim();
         if let Ok(lock) = self.inner.read() {
-            let res = if target_lang.is_empty() || matches!(target_lang, "zh" | "zh-CN") {
-                lock.map.get(trimmed).cloned()
-            } else {
-                let scoped_key = format!("[{}] {}", target_lang, trimmed);
-                lock.map.get(&scoped_key).cloned()
-            };
+            let scoped_key = build_cache_key(trimmed, target_lang, style, model_scope, preset_scope);
+            let res = lock.map.get(&scoped_key).cloned().or_else(|| {
+                let style_empty = style.map(str::trim).is_none_or(str::is_empty);
+                if style_empty && preset_scope.is_empty() {
+                    let base_key = build_cache_key(trimmed, target_lang, None, "", "");
+                    if base_key != scoped_key {
+                        return lock.map.get(&base_key).cloned().filter(|r| {
+                            let t = r.source_tier.to_lowercase();
+                            model_scope.is_empty() || !(t.contains("llm") || t.contains("ai 精翻"))
+                        });
+                    }
+                }
+                None
+            });
             // 守卫：丢弃历史脏数据中被误判为“标识符透传”的非 ASCII 文本
             res.filter(|r| !(r.source_tier == "标识符透传" && !r.original.is_ascii()))
         } else {
@@ -1059,11 +1115,36 @@ fn is_preset_dict_name(name: &str) -> bool {
     )
 }
 
+fn build_cache_key(
+    trimmed: &str,
+    target_lang: &str,
+    style: Option<&str>,
+    model_scope: &str,
+    preset_scope: &str,
+) -> String {
+    let base = if target_lang.is_empty() || matches!(target_lang, "zh" | "zh-CN") {
+        trimmed.to_string()
+    } else {
+        format!("[{}] {}", target_lang, trimmed)
+    };
+    let s = style.map(str::trim).unwrap_or("");
+    let m = model_scope.trim();
+    let p = preset_scope.trim();
+    if s.is_empty() && m.is_empty() && p.is_empty() {
+        base
+    } else {
+        format!("[s={}|m={}|p={}] {}", s, m, p, base)
+    }
+}
+
 fn cache_matches_preset(preset: &str, source_tier: &str, llm_config: Option<&LlmConfig>) -> bool {
     let p = preset.trim().to_lowercase();
     let tier = source_tier.to_lowercase();
-    if p.is_empty() || p == "auto" || is_preset_dict_name(&p) {
+    if p.is_empty() || p == "auto" {
         return true;
+    }
+    if is_preset_dict_name(&p) {
+        return !is_preset_dict_name(&tier) || tier == p;
     }
     if p == "llm" || p.starts_with("llm:") {
         if !(tier.contains("llm") || tier.contains("ai 精翻")) {
@@ -1428,6 +1509,17 @@ impl MultiTierPipeline {
             && !is_explicit_offline
             && !(llm_before_dict && is_llm_configured);
 
+        let style_scope = style.map(str::trim).unwrap_or("");
+        let preset_scope = if is_preset_dict_name(&p_lower) {
+            p_lower.as_str()
+        } else {
+            ""
+        };
+        let model_scope = llm_config.map(|c| c.model.trim()).unwrap_or("");
+        let batch_has_kana = phrases
+            .iter()
+            .any(|p| p.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)));
+
         for (i, phrase) in phrases.iter().enumerate() {
             let trimmed = phrase.trim();
             if trimmed.is_empty() {
@@ -1445,17 +1537,28 @@ impl MultiTierPipeline {
             let allow_dict = (is_target_zh && !phrase_has_cjk) || (is_target_en && phrase_has_cjk);
 
             // Chinese labels within a screenshot already targeting Chinese are
-            // complete as-is; an unchanged provider response is not a failure.
-            if matches!(actual_target, "zh" | "zh-CN") && detect_source_language(trimmed) == "zh-CN" {
+            // complete as-is; skip when batch has Japanese kana context (Kanji).
+            let detected_phrase = detect_source_language(trimmed);
+            let same_lang_target = (!batch_has_kana
+                && matches!(actual_target, "zh" | "zh-CN")
+                && detected_phrase == "zh-CN")
+                || (actual_target == "ja" && detected_phrase == "ja")
+                || (actual_target == "ko" && detected_phrase == "ko")
+                || (actual_target == "ru" && detected_phrase == "ru");
+            if same_lang_target {
                 results[i] = Some(TranslationResult {
-                    original: phrase.clone(), translated: trimmed.to_string(), source_tier: "目标语言".to_string(),
+                    original: phrase.clone(),
+                    translated: trimmed.to_string(),
+                    source_tier: "目标语言".to_string(),
                 });
                 continue;
             }
 
             // Step 0: Check Cache
-            // 采用带语言命名空间的 retrieve_with_lang，全面支持韩/日/德/法/西/俄等全语种记忆缓存 (0ms 瞬开)
-            if let Some(cached) = self.cache.retrieve_with_lang(trimmed, actual_target).filter(|cached| {
+            if let Some(cached) = self
+                .cache
+                .retrieve_with_scope(trimmed, actual_target, style, model_scope, preset_scope)
+                .filter(|cached| {
                 (cached.source_tier == "custom_dict" && allow_dict)
                     || (cached.source_tier == "标识符透传" && is_technical_identifier(trimmed))
                     || usable_translation_for_target(trimmed, &cached.translated, actual_target)
@@ -1480,7 +1583,6 @@ impl MultiTierPipeline {
             }
 
             // Step 0.5: 用户自定义词库(术语强制表)——精确命中直接短路。
-            // 用户手写的术语优先级高于预置词典,保证永远按用户指定译法输出。
             if allow_dict && !glossary.is_empty() {
                 if let Some(translated) = lookup_glossary(glossary, trimmed) {
                     let res = TranslationResult {
@@ -1488,24 +1590,20 @@ impl MultiTierPipeline {
                         translated,
                         source_tier: "custom_dict".to_string(),
                     };
-                    self.cache.store_with_lang(res.clone(), actual_target);
+                    self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                     results[i] = Some(res);
                     continue;
                 }
             }
 
-            // Step 0.6: 技术标识符原样透传——模型 ID / 版本号 / URL / 纯数字。
-            // LLM 会把它们逐词意译("MiniMax-H3"→"最小最大-H3"、
-            // "nemotron-3.5-lightning"→"nemotron-3.5-闪电"),而这类字符串的
-            // 价值恰恰在于可复制、可搜索,翻译只会破坏它。放在自定义词库之后,
-            // 用户仍可用术语表强制指定某个标识符的译法。
+            // Step 0.6: 技术标识符原样透传
             if is_technical_identifier(trimmed) {
                 let res = TranslationResult {
                     original: phrase.clone(),
                     translated: trimmed.to_string(),
                     source_tier: "标识符透传".to_string(),
                 };
-                self.cache.store_with_lang(res.clone(), actual_target);
+                self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                 results[i] = Some(res);
                 continue;
             }
@@ -1520,14 +1618,13 @@ impl MultiTierPipeline {
                         translated,
                         source_tier,
                     };
-                    self.cache.store_with_lang(res.clone(), actual_target);
+                    self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                     results[i] = Some(res);
                     continue;
                 }
             }
 
-            // Step 2.5: Offline phrase dictionary — embedded general-UI terms,
-            // participates only when the offline engine is installed on disk.
+            // Step 2.5: Offline phrase dictionary
             if offline_ready && allow_dict && (is_explicit_offline || dict_before_llm) {
                 if let Some(translated) = crate::offline::translate_offline(trimmed) {
                     let res = TranslationResult {
@@ -1535,7 +1632,7 @@ impl MultiTierPipeline {
                         translated,
                         source_tier: "离线词库".to_string(),
                     };
-                    self.cache.store_with_lang(res.clone(), actual_target);
+                    self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                     results[i] = Some(res);
                     continue;
                 }
@@ -1589,7 +1686,7 @@ impl MultiTierPipeline {
                                     translated,
                                     source_tier: tier_label.clone(),
                                 };
-                                self.cache.store_with_lang(res.clone(), actual_target);
+                                self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                                 results[idx] = Some(res);
                             } else {
                                 still_unmatched_indices.push(idx);
@@ -1625,7 +1722,7 @@ impl MultiTierPipeline {
                             translated,
                             source_tier,
                         };
-                        self.cache.store_with_lang(res.clone(), actual_target);
+                        self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                         results[idx] = Some(res);
                         continue;
                     }
@@ -1636,7 +1733,7 @@ impl MultiTierPipeline {
                                 translated,
                                 source_tier: "离线词库".to_string(),
                             };
-                            self.cache.store_with_lang(res.clone(), actual_target);
+                            self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                             results[idx] = Some(res);
                             continue;
                         }
@@ -1751,7 +1848,7 @@ impl MultiTierPipeline {
                     translated,
                     source_tier,
                 };
-                self.cache.store_with_lang(res.clone(), actual_target);
+                self.cache.store_with_scope(res.clone(), actual_target, Some(style_scope), model_scope, preset_scope);
                 results[idx] = Some(res);
             } else {
                 still_unmatched.push(idx);
@@ -1833,16 +1930,51 @@ impl MultiTierPipeline {
             return Err("LLM not configured (missing API Key)".to_string());
         }
 
-        let url = if endpoint.ends_with("/chat/completions") {
+        let model_name = if config.model.trim().is_empty() {
+            "deepseek-chat"
+        } else {
+            config.model.trim()
+        };
+        let is_google_gemini = is_gemini_model_or_provider(&config.provider, model_name, endpoint);
+
+        let url = if is_google_gemini {
+            if endpoint.contains(":generateContent") {
+                let mut u = endpoint.to_string();
+                if !api_key.is_empty() && !u.contains("key=") {
+                    u = if u.contains('?') {
+                        format!("{}&key={}", u, api_key)
+                    } else {
+                        format!("{}?key={}", u, api_key)
+                    };
+                }
+                u
+            } else if endpoint.ends_with("/chat/completions") {
+                endpoint.to_string()
+            } else if endpoint.ends_with("/openai") {
+                format!("{}/chat/completions", endpoint)
+            } else {
+                let mut root = endpoint;
+                for suffix in ["/completions", "/models", "/v1beta", "/v1"] {
+                    if let Some(stripped) = root.strip_suffix(suffix) {
+                        root = stripped;
+                    }
+                }
+                let root = root.trim_end_matches('/');
+                let mut u = format!("{}/v1beta/models/{}:generateContent", root, model_name);
+                if !api_key.is_empty() {
+                    u = format!("{}?key={}", u, api_key);
+                }
+                u
+            }
+        } else if endpoint.ends_with("/chat/completions") {
             endpoint.to_string()
         } else {
             format!("{}/chat/completions", endpoint)
         };
+        let is_native_gemini = url.contains(":generateContent");
 
         let has_chinese = phrases.iter().any(|p| auto_target_for_text(p) == "en");
         let explicit_target = target_lang.map(str::trim).filter(|t| !t.is_empty() && *t != "auto");
-        // The installed glossary is English/Chinese. Do not force its Chinese
-        // values into a Japanese/Korean/etc. translation request.
         let directive = {
             let texts: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
             match explicit_target {
@@ -1854,43 +1986,68 @@ impl MultiTierPipeline {
         };
         let mixed_directions = phrases.iter().any(|p| auto_target_for_text(p) == "en")
             && phrases.iter().any(|p| auto_target_for_text(p) == "zh-CN");
+        let id_protocol_note = " The input is a JSON object mapping numeric string IDs (\"0\", \"1\", ...) to source strings. Return ONLY a valid JSON object mapping each numeric string ID (\"0\", \"1\", ...) to its translation, without markdown formatting or extra text. CRITICAL: Use the exact numeric string IDs as keys (do NOT alter or omit keys).";
         let system_prompt = if let Some(tgt) = explicit_target {
             let target_name = resolve_target_language_name(tgt);
-            format!("You are an expert translator. Translate the given text/terms into natural {}. Even for code snippets, command line arguments (e.g. flags), or technical terms, translate the words into meaningful {} explanations (do NOT simply return the identical string unless it is a proper name or brand). Return ONLY a valid JSON object mapping each original string to its {} translation, without markdown formatting or extra text. CRITICAL: The keys in the JSON object MUST EXACTLY match the input strings character-for-character, including all symbols (like •, ·), numbers (like 1., 2.), colons, and file paths. Do not strip or modify the keys.{}{}", target_name, target_name, target_name, style_directive(style), directive)
+            format!("You are an expert translator. Translate each string into natural {}. Even for code snippets, command line arguments (e.g. flags), or technical terms, translate the words into meaningful {} explanations (do NOT simply return the identical string unless it is a proper name or brand).{}{}{}", target_name, target_name, id_protocol_note, style_directive(style), directive)
         } else if mixed_directions {
-            format!("You are an expert translator. Decide the translation direction SEPARATELY for each input string: translate Chinese text into natural English, and English or other foreign text into natural simplified Chinese. A Chinese string in the batch must never change the target language of English strings. Return ONLY a valid JSON object mapping every original string to its translation. Keys MUST EXACTLY match the input character-for-character. Do not return unchanged natural-language text.{}{}", style_directive(style), directive)
+            format!("You are an expert translator. Decide the translation direction SEPARATELY for each input entry: translate Chinese text into natural English, and English or other foreign text into natural simplified Chinese. A Chinese entry in the batch must never change the target language of English entries. Do not return unchanged natural-language text.{}{}{}", id_protocol_note, style_directive(style), directive)
         } else if has_chinese {
-            format!("You are an expert translator. Translate the given Chinese text/terms into natural English. Return ONLY a valid JSON object mapping each original Chinese string to its English translation, without markdown formatting or extra text. CRITICAL: The keys in the JSON object MUST EXACTLY match the input strings character-for-character, including all symbols (like •, ·), numbers (like 1., 2.), colons, and file paths. Do not strip or modify the keys.{}{}", style_directive(style), directive)
+            format!("You are an expert translator. Translate each Chinese string into natural English.{}{}{}", id_protocol_note, style_directive(style), directive)
         } else {
-            format!("You are an expert translator. Translate the given foreign/English text/terms into natural simplified Chinese. Even for code snippets, command line arguments (e.g. flags), or technical terms, translate the English words into meaningful Chinese explanations (do NOT simply return the identical English string unless it is a proper name or brand). Return ONLY a valid JSON object mapping each original string to its simplified Chinese translation, without markdown formatting or extra text. CRITICAL: The keys in the JSON object MUST EXACTLY match the input strings character-for-character. Do not strip or modify the keys.{}{}", style_directive(style), directive)
+            format!("You are an expert translator. Translate each foreign/English string into natural simplified Chinese. Even for code snippets, command line arguments (e.g. flags), or technical terms, translate the English words into meaningful Chinese explanations (do NOT simply return the identical English string unless it is a proper name or brand).{}{}{}", id_protocol_note, style_directive(style), directive)
         };
-        let user_prompt = serde_json::to_string(phrases).unwrap_or_else(|_| "[]".to_string());
+        let mut id_map = serde_json::Map::with_capacity(phrases.len());
+        for (idx, phrase) in phrases.iter().enumerate() {
+            id_map.insert(idx.to_string(), serde_json::Value::String(phrase.clone()));
+        }
+        let user_prompt = serde_json::Value::Object(id_map).to_string();
 
-        let _is_reasoning_model = config.model.to_lowercase().contains("sensenova")
-            || config.model.to_lowercase().contains("deepseek-r1")
-            || config.model.to_lowercase().contains("qwq")
+        let lower_model = model_name.to_lowercase();
+        let is_reasoning_model = lower_model.contains("sensenova")
+            || lower_model.contains("deepseek-r1")
+            || lower_model.contains("qwq")
             || endpoint.contains("sensenova");
 
-        let body = serde_json::json!({
-            "model": if config.model.is_empty() { "deepseek-chat" } else { &config.model },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "temperature": 0.1
-        });
-        // 请求超时覆盖发送与响应体读取；覆盖共享客户端的 5s 默认超时，
-        // 否则大批量虽然有更长预算，实际仍每 5s 被打断并重试。
+        let body = if is_native_gemini {
+            serde_json::json!({
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+                "generationConfig": { "temperature": 0.1, "responseMimeType": "application/json" }
+            })
+        } else {
+            let mut b = serde_json::json!({
+                "model": model_name,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ],
+                "temperature": 0.1
+            });
+            if is_reasoning_model {
+                b["reasoning_effort"] = serde_json::json!("none");
+            }
+            b
+        };
+        // 请求超时覆盖发送与响应体读取；推理模型放宽最小基线与上限。
         let policy = current_retry_policy();
-        let base_secs = (4u64 + (phrases.len() as u64) * 400 / 1000).min(24);
+        let min_secs = if is_reasoning_model { 18u64 } else { 4u64 };
+        let max_secs = if is_reasoning_model { 55u64 } else { 24u64 };
+        let base_secs = (min_secs + (phrases.len() as u64) * 400 / 1000).min(max_secs);
         let scaled_ms = ((base_secs as f64 * 1000.0 * policy.timeout_multiplier) as u64)
             + (policy.max_retries as u64) * policy.base_delay_ms;
-        let llm_timeout = Duration::from_millis(scaled_ms.clamp(4000, 45_000));
+        let llm_timeout = Duration::from_millis(scaled_ms.clamp(4000, if is_reasoning_model { 60_000 } else { 45_000 }));
         let active_client = self.client();
         let build_batch_req = || {
             let mut request = active_client.post(&url).json(&body).timeout(llm_timeout);
             if !api_key.is_empty() {
-                request = request.header("Authorization", format!("Bearer {}", api_key));
+                if is_native_gemini {
+                    request = request
+                        .header("x-goog-api-key", api_key)
+                        .header("api-key", api_key);
+                } else {
+                    request = request.header("Authorization", format!("Bearer {}", api_key));
+                }
             }
             request
         };
@@ -1913,21 +2070,36 @@ impl MultiTierPipeline {
 
         let content = resp_json["choices"][0]["message"]["content"]
             .as_str()
+            .or_else(|| resp_json["candidates"][0]["content"]["parts"][0]["text"].as_str())
             .ok_or_else(|| "Missing message content in LLM response".to_string())?;
 
         let cleaned = clean_json_response(content);
-        let mut parsed: HashMap<String, String> = match serde_json::from_str::<HashMap<String, String>>(&cleaned) {
+        let raw_parsed: HashMap<String, String> = match serde_json::from_str::<HashMap<String, String>>(&cleaned) {
             Ok(map) if !map.is_empty() => map,
             _ => repair_and_parse_loose_json(content, phrases),
         };
 
-        if parsed.is_empty() && !phrases.is_empty() {
+        if raw_parsed.is_empty() && !phrases.is_empty() {
             return Err("Failed to deserialize LLM translation map".to_string());
+        }
+
+        // 优先按数字 ID 精确还原；同时兼容直接以原文为 key 的旧响应/单元测试格式
+        let mut parsed: HashMap<String, String> = HashMap::with_capacity(phrases.len());
+        for (idx, phrase) in phrases.iter().enumerate() {
+            let id_key = idx.to_string();
+            if let Some(trans) = raw_parsed.get(&id_key).filter(|s| !s.trim().is_empty()) {
+                parsed.insert(phrase.clone(), trans.clone());
+            }
+        }
+        for (k, v) in &raw_parsed {
+            if k.parse::<usize>().is_err() && !v.trim().is_empty() {
+                parsed.entry(k.clone()).or_insert_with(|| v.clone());
+            }
         }
 
         for phrase in phrases {
             let trimmed = phrase.trim();
-            if !trimmed.is_empty() && !parsed.contains_key(trimmed) {
+            if !trimmed.is_empty() && !parsed.contains_key(trimmed) && !parsed.contains_key(phrase) {
                 if let Some(matched) = match_from_translation_map(trimmed, &parsed) {
                     parsed.insert(trimmed.to_string(), matched);
                 }
@@ -1961,11 +2133,29 @@ impl MultiTierPipeline {
         llm_config: Option<&LlmConfig>,
         glossary: &[(String, String)],
     ) -> TextQueryResponse {
+        self.query_text_detail_with_options(text, preset, llm_config, glossary, &PhraseTranslationOptions::default()).await
+    }
+
+    pub async fn query_text_detail_with_options(
+        &self,
+        text: &str,
+        preset: &str,
+        llm_config: Option<&LlmConfig>,
+        glossary: &[(String, String)],
+        options: &PhraseTranslationOptions,
+    ) -> TextQueryResponse {
+        let tier_enabled = |name: &str| options.translation_tiers.as_ref()
+            .is_none_or(|tiers| tiers.iter().any(|tier| tier == name));
         let trimmed = text.trim();
         let mut results = Vec::new();
 
         // 1. Preset Dictionary Lookup
-        let dict_lookup = self.lookup_dict(trimmed, preset);
+        let dict_lookup = lookup_glossary(glossary, trimmed).map(|tr| (tr, "custom_dict".to_string()))
+            .or_else(|| {
+                if tier_enabled("Preset Dictionary") {
+                    self.lookup_dict_filtered(trimmed, preset, options.preset_dicts.as_ref())
+                } else { None }
+            });
         if let Some((translated, source_tier)) = &dict_lookup {
             results.push(MultiEngineTranslation {
                 engine_name: format!("通用离线词典 ({})", source_tier.to_uppercase()),
@@ -1975,17 +2165,25 @@ impl MultiTierPipeline {
         }
 
         // 2. Online Fallback API (Bing / Youdao / Tencent / Google 并发竞速)
-        if let Ok(online_trans) = self.translate_via_online_fallback(trimmed).await {
-            results.push(MultiEngineTranslation {
-                engine_name: "在线通用翻译".to_string(),
-                translated: online_trans,
-                source_tier: "Online Fallback".to_string(),
-            });
+        if tier_enabled("Online Fallback") {
+            let target = auto_target_for_text(trimmed);
+            let source = if target == "en" { "zh-CN" } else { "auto" };
+            if let Ok(online_trans) = translate_online_with_config(
+                &self.client(), trimmed, source, target, options.online_engines.as_ref(), &self.get_credentials()
+            ).await {
+                results.push(MultiEngineTranslation {
+                    engine_name: "在线通用翻译".to_string(),
+                    translated: online_trans,
+                    source_tier: "Online Fallback".to_string(),
+                });
+            }
         }
 
-        // 3. LLM API (if configured)
-        if let Some(config) = llm_config {
-            if !config.endpoint.is_empty() && !config.api_key.is_empty() {
+        // 3. LLM API (if configured, including local Ollama without API key)
+        if let Some(config) = llm_config.filter(|c| c.enabled.unwrap_or(true) && tier_enabled("LLM API")) {
+            let ep = config.endpoint.trim();
+            let is_local = ep.contains("localhost") || ep.contains("127.0.0.1");
+            if !ep.is_empty() && (!config.api_key.trim().is_empty() || is_local) {
                 let phrases = vec![trimmed.to_string()];
                 if let Ok(llm_map) = self.translate_via_llm(&phrases, config, glossary).await {
                     if let Some(llm_trans) = llm_map.get(trimmed) {
@@ -2004,6 +2202,28 @@ impl MultiTierPipeline {
             }
         }
 
+        // 3.5 ECDICT offline dictionary enrichment (when loaded in memory)
+        let ecdict_hit = if dict_lookup.is_none() {
+            crate::general_dict::lookup_loaded(trimmed)
+        } else {
+            None
+        };
+        if let Some(hit) = &ecdict_hit {
+            if !hit.definitions.is_empty() {
+                let translated = hit.definitions.join("；");
+                if !results.iter().any(|r| r.engine_name.contains("ECDICT")) {
+                    results.insert(
+                        0,
+                        MultiEngineTranslation {
+                            engine_name: "通用离线词典 (ECDICT)".to_string(),
+                            translated,
+                            source_tier: "Offline ECDICT".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
         if results.is_empty() {
             results.push(MultiEngineTranslation {
                 engine_name: "暂无可用引擎".to_string(),
@@ -2013,7 +2233,7 @@ impl MultiTierPipeline {
         }
 
         // Generate WordDetail for single word or term queries
-        let word_detail = if dict_lookup.is_some() || trimmed.split_whitespace().count() <= 3 {
+        let word_detail = if dict_lookup.is_some() || ecdict_hit.is_some() || trimmed.split_whitespace().count() <= 3 {
             let def = results
                 .first()
                 .map(|r| r.translated.clone())
@@ -2021,33 +2241,29 @@ impl MultiTierPipeline {
             let domain_note = dict_lookup
                 .as_ref()
                 .map(|(_, tier)| format!("精选离线词库 [{}]", tier))
+                .or_else(|| ecdict_hit.as_ref().map(|_| "通用离线词典 (ECDICT · 离线可用)".to_string()))
                 .unwrap_or_else(|| "通用术语/词汇".to_string());
             let has_chinese = trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
-            let (phonetic_us, phonetic_uk, pos, examples) = if has_chinese {
+            let (phonetic_us, phonetic_uk, pos, examples) = if let Some(hit) = ecdict_hit {
+                let ph = if hit.phonetic.is_empty() {
+                    String::new()
+                } else {
+                    format!("/ {} /", hit.phonetic)
+                };
+                (ph.clone(), ph, "词典词条".to_string(), hit.definitions)
+            } else if has_chinese {
                 (
                     String::new(),
                     String::new(),
                     "常用词条 / 表达".to_string(),
-                    vec![
-                        format!("中文语境：日常交流与软件界面中的常用词汇“{}”。", trimmed),
-                        format!("英文释义：Corresponding English expression is \"{}\"。", def),
-                    ],
+                    vec![],
                 )
             } else {
                 (
-                    format!("/ {} /", trimmed.to_lowercase()),
-                    format!("[ {} ]", trimmed.to_lowercase()),
-                    "n. / 通用词汇".to_string(),
-                    vec![
-                        format!(
-                            "语境例句：The parameter '{}' is configured in the current workflow.",
-                            trimmed
-                        ),
-                        format!(
-                            "中文释义：在专业工作流与用户界面中通常表示“{}”。",
-                            def
-                        ),
-                    ],
+                    String::new(),
+                    String::new(),
+                    "通用词汇".to_string(),
+                    vec![],
                 )
             };
 
@@ -2072,18 +2288,18 @@ impl MultiTierPipeline {
 }
 
 fn clean_json_response(input: &str) -> String {
-    // 1. 彻底去除 <think>...</think> 思考标签块（常见于商汤日日新、DeepSeek-R1 等）
-    let without_think = if let Some(start_idx) = input.find("<think>") {
-        if let Some(end_idx) = input.find("</think>") {
-            let before = &input[..start_idx];
-            let after = &input[(end_idx + 8)..];
-            format!("{}{}", before, after)
+    // 1. 彻底去除所有 <think>...</think> 思考标签块（及截断未闭合的 <think>）
+    let mut without_think = input.to_string();
+    while let Some(start_idx) = without_think.find("<think>") {
+        if let Some(rel_end) = without_think[start_idx..].find("</think>") {
+            let end_idx = start_idx + rel_end + 8;
+            without_think.replace_range(start_idx..end_idx, "");
         } else {
-            input.to_string()
+            // 未闭合 <think>：若后面存在 JSON 大括号，只丢弃到第一个 '{' 之前或截断到末尾
+            without_think.truncate(start_idx);
+            break;
         }
-    } else {
-        input.to_string()
-    };
+    }
 
     let trimmed = without_think.trim();
 
@@ -2149,7 +2365,7 @@ pub fn repair_and_parse_loose_json(content: &str, phrases: &[String]) -> HashMap
     if let Ok(re_trailing) = regex::Regex::new(r",\s*([\}\]])") {
         normalized = re_trailing.replace_all(&normalized, "$1").to_string();
     }
-    if let Ok(re_comments) = regex::Regex::new(r"//[^\n]*") {
+    if let Ok(re_comments) = regex::Regex::new(r"(?m)^\s*//[^\n]*") {
         normalized = re_comments.replace_all(&normalized, "").to_string();
     }
     if normalized.contains('{') && !normalized.contains('}') {
@@ -2497,6 +2713,9 @@ pub async fn translate_google(client: &Client, q: &str, src: &str, tgt: &str) ->
     None
 }
 
+static BING_EDGE_JWT_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+static BING_WEB_TOKEN_CACHE: OnceLock<Mutex<Option<(Instant, String, String, String)>>> = OnceLock::new();
+
 /// ── 微软 Bing 必应翻译 (国内直连 cn.bing.com + Edge 免密 API 并发竞速) ──────
 pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> Option<String> {
 
@@ -2505,58 +2724,78 @@ pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> O
 
     let mut futures = tokio::task::JoinSet::new();
 
-    // 方案 A：Edge Translation 官方免密 API
+    // 方案 A：Edge Translation 官方免密 API（JWT 缓存 7 分钟）
     {
         let c = client.clone();
         let orig = q.to_string();
         let from_l = from_lang.to_string();
         let to_l = to_lang.to_string();
+        let tgt_full = tgt.to_string();
         futures.spawn(async move {
-            let auth_req = c
-                .get("https://edge.microsoft.com/translate/auth")
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
+            let cached_jwt = BING_EDGE_JWT_CACHE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|(ts, _)| ts.elapsed() < Duration::from_secs(420)).map(|(_, j)| j.clone()));
+            let jwt = if let Some(j) = cached_jwt {
+                Some(j)
+            } else {
+                let auth_req = c
+                    .get("https://edge.microsoft.com/translate/auth")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
+                    );
+                if let Ok(Ok(auth_res)) = tokio::time::timeout(Duration::from_millis(2500), auth_req.send()).await {
+                    if auth_res.status().is_success() {
+                        if let Ok(raw_jwt) = auth_res.text().await {
+                            let j = raw_jwt.trim().to_string();
+                            if !j.is_empty() {
+                                if let Ok(mut g) = BING_EDGE_JWT_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                                    *g = Some((Instant::now(), j.clone()));
+                                }
+                                Some(j)
+                            } else { None }
+                        } else { None }
+                    } else { None }
+                } else { None }
+            };
+            if let Some(jwt) = jwt {
+                let mut url = format!(
+                    "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to={}&includeSentenceLength=true",
+                    to_l
                 );
-            if let Ok(Ok(auth_res)) = tokio::time::timeout(Duration::from_millis(2500), auth_req.send()).await {
-                if auth_res.status().is_success() {
-                    if let Ok(jwt) = auth_res.text().await {
-                        let jwt = jwt.trim();
-                        if !jwt.is_empty() {
-                            let mut url = format!(
-                                "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to={}&includeSentenceLength=true",
-                                to_l
-                            );
-                            if !from_l.is_empty() && from_l != "auto" {
-                                url.push_str(&format!("&from={}", from_l));
-                            }
-                            let body = serde_json::json!([{ "Text": orig }]);
-                            let trans_req = c
-                                .post(&url)
-                                .header("Authorization", format!("Bearer {}", jwt))
-                                .header(
-                                    "User-Agent",
-                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
-                                )
-                                .header("Content-Type", "application/json")
-                                .json(&body);
-                            if let Ok(Ok(trans_res)) = tokio::time::timeout(Duration::from_millis(2500), trans_req.send()).await {
-                                if trans_res.status().is_success() {
-                                    if let Ok(json) = trans_res.json::<serde_json::Value>().await {
-                                        if let Some(text) = json
-                                            .get(0)
-                                            .and_then(|item| item.get("translations"))
-                                            .and_then(|t| t.get(0))
-                                            .and_then(|t| t.get("text"))
-                                            .and_then(|s| s.as_str())
-                                        {
-                                            if is_valid_translation(&orig, text) {
-                                                return Some(text.to_string());
-                                            }
-                                        }
-                                    }
+                if !from_l.is_empty() && from_l != "auto" {
+                    url.push_str(&format!("&from={}", from_l));
+                }
+                let body = serde_json::json!([{ "Text": orig }]);
+                let trans_req = c
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", jwt))
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
+                    )
+                    .header("Content-Type", "application/json")
+                    .json(&body);
+                if let Ok(Ok(trans_res)) = tokio::time::timeout(Duration::from_millis(2500), trans_req.send()).await {
+                    if trans_res.status().is_success() {
+                        if let Ok(json) = trans_res.json::<serde_json::Value>().await {
+                            if let Some(text) = json
+                                .get(0)
+                                .and_then(|item| item.get("translations"))
+                                .and_then(|t| t.get(0))
+                                .and_then(|t| t.get("text"))
+                                .and_then(|s| s.as_str())
+                            {
+                                if usable_translation_for_target(&orig, text, &tgt_full) {
+                                    return Some(text.to_string());
                                 }
                             }
+                        }
+                    } else if trans_res.status().as_u16() == 401 {
+                        if let Ok(mut g) = BING_EDGE_JWT_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                            *g = None;
                         }
                     }
                 }
@@ -2565,81 +2804,97 @@ pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> O
         });
     }
 
-    // 方案 B：国内直连 cn.bing.com/ttranslatev3 动态抓取
+    // 方案 B：国内直连 cn.bing.com/ttranslatev3 动态抓取（IG/token/key 缓存 4 分钟）
     {
         let c = client.clone();
         let orig = q.to_string();
         let from_l = from_lang.to_string();
         let to_l = to_lang.to_string();
+        let tgt_full = tgt.to_string();
         futures.spawn(async move {
             let bing_from = if from_l.is_empty() { "auto-detect" } else { &from_l };
-            let home_req = c
-                .get("https://cn.bing.com/translator")
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                )
-                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-            if let Ok(Ok(home_res)) = tokio::time::timeout(Duration::from_millis(4000), home_req.send()).await {
-                if let Ok(html) = home_res.text().await {
-                    let ig = html.find("IG:\"").and_then(|pos| {
-                        let part = &html[pos + 4..];
-                        part.find('"').map(|end| part[..end].to_string())
-                    });
-                    // 兼容 格式化JS（含空格）和压缩JS（无空格）两种形式
-                    let (key, token) = {
-                        // 查找 params_AbusePreventionHelper 后紧跟的 [ 符号位置
-                        let marker = "params_AbusePreventionHelper";
-                        let mut key_str = String::new();
-                        let mut token_str = String::new();
-                        if let Some(pos) = html.find(marker) {
-                            // 跳过变量名，找到第一个 [
-                            if let Some(bracket_offset) = html[pos..].find('[') {
-                                let after_bracket = &html[pos + bracket_offset + 1..];
-                                let items: Vec<&str> = after_bracket.splitn(3, ',').collect();
-                                if items.len() >= 2 {
-                                    key_str = items[0].trim().to_string();
-                                    token_str = items[1].trim().trim_matches('"').to_string();
+            let cached_web = BING_WEB_TOKEN_CACHE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .filter(|(ts, _, _, _)| ts.elapsed() < Duration::from_secs(240))
+                        .map(|(_, ig, k, t)| (ig.clone(), k.clone(), t.clone()))
+                });
+            let creds = if let Some(pair) = cached_web {
+                Some(pair)
+            } else {
+                let home_req = c
+                    .get("https://cn.bing.com/translator")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    )
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+                if let Ok(Ok(home_res)) = tokio::time::timeout(Duration::from_millis(4000), home_req.send()).await {
+                    if let Ok(html) = home_res.text().await {
+                        let ig = html.find("IG:\"").and_then(|pos| {
+                            let part = &html[pos + 4..];
+                            part.find('"').map(|end| part[..end].to_string())
+                        });
+                        let (key, token) = {
+                            let marker = "params_AbusePreventionHelper";
+                            let mut key_str = String::new();
+                            let mut token_str = String::new();
+                            if let Some(pos) = html.find(marker) {
+                                if let Some(bracket_offset) = html[pos..].find('[') {
+                                    let after_bracket = &html[pos + bracket_offset + 1..];
+                                    let items: Vec<&str> = after_bracket.splitn(3, ',').collect();
+                                    if items.len() >= 2 {
+                                        key_str = items[0].trim().to_string();
+                                        token_str = items[1].trim().trim_matches('"').to_string();
+                                    }
                                 }
                             }
-                        }
-                        (key_str, token_str)
-                    };
-
-                    if let (Some(ig_str), false, false) = (ig, key.is_empty(), token.is_empty()) {
-                        let url = format!(
-                            "https://cn.bing.com/ttranslatev3?isVertical=1&IG={}&IID=translator.5020.1",
-                            ig_str
-                        );
-                        let form_data = [
-                            ("text", orig.as_str()),
-                            ("fromLang", bing_from),
-                            ("to", to_l.as_str()),
-                            ("token", token.as_str()),
-                            ("key", key.as_str()),
-                        ];
-                        let trans_req = c
-                            .post(&url)
-                            .header("Referer", "https://cn.bing.com/translator")
-                            .header(
-                                "User-Agent",
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                            )
-                            .form(&form_data);
-                        if let Ok(Ok(trans_res)) = tokio::time::timeout(Duration::from_millis(4000), trans_req.send()).await {
-                            if trans_res.status().is_success() {
-                                if let Ok(json) = trans_res.json::<serde_json::Value>().await {
-                                    if let Some(text) = json
-                                        .get(0)
-                                        .and_then(|item| item.get("translations"))
-                                        .and_then(|t| t.get(0))
-                                        .and_then(|t| t.get("text"))
-                                        .and_then(|s| s.as_str())
-                                    {
-                                        if is_valid_translation(&orig, text) {
-                                            return Some(text.to_string());
-                                        }
-                                    }
+                            (key_str, token_str)
+                        };
+                        if let (Some(ig_str), false, false) = (ig, key.is_empty(), token.is_empty()) {
+                            if let Ok(mut g) = BING_WEB_TOKEN_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                                *g = Some((Instant::now(), ig_str.clone(), key.clone(), token.clone()));
+                            }
+                            Some((ig_str, key, token))
+                        } else { None }
+                    } else { None }
+                } else { None }
+            };
+            if let Some((ig_str, key, token)) = creds {
+                let url = format!(
+                    "https://cn.bing.com/ttranslatev3?isVertical=1&IG={}&IID=translator.5020.1",
+                    ig_str
+                );
+                let form_data = [
+                    ("text", orig.as_str()),
+                    ("fromLang", bing_from),
+                    ("to", to_l.as_str()),
+                    ("token", token.as_str()),
+                    ("key", key.as_str()),
+                ];
+                let trans_req = c
+                    .post(&url)
+                    .header("Referer", "https://cn.bing.com/translator")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    )
+                    .form(&form_data);
+                if let Ok(Ok(trans_res)) = tokio::time::timeout(Duration::from_millis(4000), trans_req.send()).await {
+                    if trans_res.status().is_success() {
+                        if let Ok(json) = trans_res.json::<serde_json::Value>().await {
+                            if let Some(text) = json
+                                .get(0)
+                                .and_then(|item| item.get("translations"))
+                                .and_then(|t| t.get(0))
+                                .and_then(|t| t.get("text"))
+                                .and_then(|s| s.as_str())
+                            {
+                                if usable_translation_for_target(&orig, text, &tgt_full) {
+                                    return Some(text.to_string());
                                 }
                             }
                         }
@@ -2650,10 +2905,12 @@ pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> O
         });
     }
 
-    // 方案 C：国内直连 cn.bing.com/dict 词典接口（短语/术语 100% 极速直连）
-    if q.split_whitespace().count() <= 6 {
+    // 方案 C：国内直连 cn.bing.com/dict 词典接口（仅英→中短语/术语启用，绝不在外语目标下抢跑）
+    let q_has_cjk = q.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    if to_lang.starts_with("zh") && !q_has_cjk && q.split_whitespace().count() <= 6 {
         let c = client.clone();
         let orig = q.to_string();
+        let tgt_full = tgt.to_string();
         futures.spawn(async move {
             let dict_url = format!(
                 "https://cn.bing.com/dict/SerpHoverTrans?q={}",
@@ -2674,7 +2931,7 @@ pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> O
                                 let content_start = start_pos + tag_end + 1;
                                 if let Some(end_tag) = html[content_start..].find("</span>") {
                                     let candidate = html[content_start..content_start + end_tag].trim();
-                                    if is_valid_translation(&orig, candidate) {
+                                    if usable_translation_for_target(&orig, candidate, &tgt_full) {
                                         return Some(candidate.to_string());
                                     }
                                 }
@@ -2688,7 +2945,7 @@ pub async fn translate_bing(client: &Client, q: &str, src: &str, tgt: &str) -> O
     }
 
     first_accepted_race_result(futures, Duration::from_secs(10), |translated| {
-        is_valid_translation(q, translated)
+        usable_translation_for_target(q, translated, tgt)
     }).await.ok()
 }
 
@@ -2748,8 +3005,9 @@ pub async fn translate_youdao(client: &Client, q: &str, _src: &str, _tgt: &str) 
             if let Ok(json) = res.json::<serde_json::Value>().await {
                 if let Some(entry) = json.get("data").and_then(|d| d.get("entries")).and_then(|e| e.as_array()).and_then(|a| a.first()) {
                     if let Some(explain) = entry.get("explain").and_then(|s| s.as_str()) {
-                        if !explain.trim().is_empty() {
-                            return Some(explain.trim().to_string());
+                        let candidate = explain.trim();
+                        if !candidate.is_empty() && is_valid_translation(q, candidate) {
+                            return Some(candidate.to_string());
                         }
                     }
                 }
@@ -3069,18 +3327,27 @@ pub async fn translate_deepl(
         }
     }
 
-    // 官方免费 API（需用户提供 API Key）
+    // 官方 API（根据 Key 是否以 :fx 结尾分流 Free 与 Pro 端点）
     if let Some(key) = api_key {
-        if !key.trim().is_empty() {
-            let form = [
+        let trimmed_key = key.trim();
+        if !trimmed_key.is_empty() {
+            let endpoint = if trimmed_key.ends_with(":fx") {
+                "https://api-free.deepl.com/v2/translate"
+            } else {
+                "https://api.deepl.com/v2/translate"
+            };
+            let mut form: Vec<(&str, &str)> = vec![
                 ("text", q),
                 ("target_lang", clean_tgt.as_str()),
             ];
+            if clean_src != "AUTO" && !clean_src.is_empty() {
+                form.push(("source_lang", clean_src.as_str()));
+            }
             if let Ok(Ok(res)) = tokio::time::timeout(
                 Duration::from_millis(5000),
                 client
-                    .post("https://api-free.deepl.com/v2/translate")
-                    .header("Authorization", format!("DeepL-Auth-Key {}", key.trim()))
+                    .post(endpoint)
+                    .header("Authorization", format!("DeepL-Auth-Key {}", trimmed_key))
                     .form(&form)
                     .send(),
             )
@@ -3248,7 +3515,7 @@ pub async fn translate_caiyun(
         Duration::from_millis(3500),
         send_request_with_retry(|| {
             client
-                .post("http://api.interpreter.caiyunai.com/v1/translator")
+                .post("https://api.interpreter.caiyunai.com/v1/translator")
                 .header("Content-Type", "application/json")
                 .header("X-Authorization", "token 3975l6lr5pcbvidl6jl2")
                 .json(&body)
@@ -3312,6 +3579,109 @@ pub async fn translate_urban_dictionary(
     None
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in hash {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
+fn format_utc_timestamp(now_secs: u64) -> (String, String) {
+    let days = (now_secs / 86_400) as i64;
+    let rem = now_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant civil-from-days (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let short_date = format!("{:04}{:02}{:02}", year, m, d);
+    let x_date = format!("{}T{:02}{:02}{:02}Z", short_date, hour, minute, second);
+    (x_date, short_date)
+}
+
+pub fn build_volcengine_auth_headers(
+    ak: &str,
+    sk: &str,
+    body_bytes: &[u8],
+    x_date: &str,
+) -> (String, String) {
+    let short_date = &x_date[..8.min(x_date.len())];
+    let content_sha256 = sha256_hex(body_bytes);
+    let canonical_headers = format!(
+        "content-type:application/json\nhost:open.volcengineapi.com\nx-content-sha256:{}\nx-date:{}\n",
+        content_sha256, x_date
+    );
+    let signed_headers = "content-type;host;x-content-sha256;x-date";
+    let canonical_request = format!(
+        "POST\n/\nAction=TranslateText&Version=2020-06-01\n{}\n{}\n{}",
+        canonical_headers, signed_headers, content_sha256
+    );
+    let credential_scope = format!("{}/cn-north-1/translate/request", short_date);
+    let string_to_sign = format!(
+        "HMAC-SHA256\n{}\n{}\n{}",
+        x_date,
+        credential_scope,
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(sk.as_bytes(), short_date.as_bytes());
+    let k_region = hmac_sha256(&k_date, b"cn-north-1");
+    let k_service = hmac_sha256(&k_region, b"translate");
+    let k_signing = hmac_sha256(&k_service, b"request");
+    let sig_bytes = hmac_sha256(&k_signing, string_to_sign.as_bytes());
+    let mut sig = String::with_capacity(64);
+    for b in sig_bytes {
+        use std::fmt::Write;
+        let _ = write!(sig, "{:02x}", b);
+    }
+    let authorization = format!(
+        "HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        ak, credential_scope, signed_headers, sig
+    );
+    (authorization, content_sha256)
+}
+
 /// ── 字节跳动火山翻译 (官方 OpenAPI) ─────────────────────────────────────────
 pub async fn translate_volcengine(
     client: &Client,
@@ -3326,7 +3696,7 @@ pub async fn translate_volcengine(
     let ak = access_key.map(|s| s.trim()).filter(|s| !s.is_empty());
     let sk = secret_key.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-    if let (Some(ak_str), Some(_sk_str)) = (ak, sk) {
+    if let (Some(ak_str), Some(sk_str)) = (ak, sk) {
         let map_volc_lang = |l: &str| -> &str {
             match l {
                 "zh-CN" | "zh" => "zh",
@@ -3352,12 +3722,23 @@ pub async fn translate_volcengine(
         if !v_src.is_empty() {
             body["SourceLanguage"] = serde_json::json!(v_src);
         }
+        let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (x_date, _) = format_utc_timestamp(now_secs);
+        let (authorization, content_sha256) =
+            build_volcengine_auth_headers(ak_str, sk_str, &body_bytes, &x_date);
 
         let req = client
             .post("https://open.volcengineapi.com/?Action=TranslateText&Version=2020-06-01")
+            .header("Host", "open.volcengineapi.com")
             .header("Content-Type", "application/json")
-            .header("Authorization", format!("HMAC-SHA256 AccessKey={}", ak_str))
-            .json(&body);
+            .header("X-Date", &x_date)
+            .header("X-Content-Sha256", &content_sha256)
+            .header("Authorization", &authorization)
+            .body(body_bytes);
 
         if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(3500), req.send()).await {
             let status = res.status();
@@ -3792,6 +4173,10 @@ pub async fn translate_with_llm(
                         }
                     }
                 }
+            } else if matches!(last_status_code, 401 | 402 | 403 | 429) {
+                // Stop immediately on explicit auth/quota errors instead of letting a
+                // fallback path overwrite last_status_code with 404.
+                break;
             }
             // 单个候选端点未返回有效译文时不提前退出，继续尝试下一个候选端点
         }
@@ -3825,29 +4210,20 @@ pub async fn translate_with_llm(
 }
 
 pub fn is_retry_status(engine: &MultiEngineTranslation) -> bool {
-    engine.source_tier == "Online (Retry)"
-        || engine.source_tier == "LLM (Config Required)"
-        || engine.source_tier == "LLM (Auth Error)"
-        || engine.source_tier == "LLM (Quota Error)"
-        || engine.source_tier == "Online (Unconfigured)"
-        || engine.translated.contains("点击重试")
-        || engine.translated.contains("网络连接超时")
-        || engine.translated.contains("未配置")
-        || engine.translated.contains("需配置")
-        || engine.translated.contains("API Key")
-        || engine.translated.contains("额度不足")
-        || engine.translated.contains("鉴权失败")
+    let tier = engine.source_tier.as_str();
+    engine.translated.trim().is_empty()
+        || ["(Retry)", "(Config Required)", "(Auth Error)", "(Quota Error)", "(Unconfigured)"]
+            .iter().any(|suffix| tier.ends_with(suffix))
+        || matches!(tier, "Untranslated" | "翻译失败" | "翻译失败·点击重试")
 }
 
+// Raw fallback strings do not carry a source tier. Only recognize the app's
+// bracketed action prompts here; technical terms also occur in real text.
 pub fn is_retry_translation(text: &str) -> bool {
-    text.is_empty()
-        || text.contains("点击重试")
-        || text.contains("网络连接超时")
-        || text.contains("未配置")
-        || text.contains("需配置")
-        || text.contains("API Key")
-        || text.contains("额度不足")
-        || text.contains("鉴权失败")
+    let text = text.trim();
+    text.is_empty() || (text.starts_with('[') && text.ends_with(']')
+        && ["点击重试", "点击前往设置", "点击检查设置", "请检查", "请在设置中", "暂无释义"]
+            .iter().any(|prompt| text.contains(prompt)))
 }
 
 /// 解析实际生效的目标语言：目标为 "auto" 时按源语言智能翻转（中文→英文，其他→中文）；
@@ -3866,25 +4242,119 @@ fn resolve_actual_target<'a>(req_target: &'a str, actual_source: &str) -> &'a st
 }
 
 fn detect_source_language(text: &str) -> &'static str {
-    // Match the frontend's script detector. A Chinese sidebar label should not
-    // turn a predominantly English document into Chinese source text.
-    if text.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
-        return "ja";
-    }
-    if text.chars().any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c) || ('\u{1100}'..='\u{11FF}').contains(&c)) {
-        return "ko";
-    }
-    let han = text.chars().filter(|c| ('\u{3400}'..='\u{4DBF}').contains(c) || ('\u{4E00}'..='\u{9FFF}').contains(c)).count();
-    let latin = text.chars().filter(|c| c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(c)).count();
+    let kana = text.chars().filter(|c| ('\u{3040}'..='\u{30FF}').contains(c)).count();
+    let hangul = text
+        .chars()
+        .filter(|c| ('\u{AC00}'..='\u{D7AF}').contains(c) || ('\u{1100}'..='\u{11FF}').contains(c))
+        .count();
+    let han = text
+        .chars()
+        .filter(|c| ('\u{3400}'..='\u{4DBF}').contains(c) || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .count();
+    let latin = text
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(c))
+        .count();
     let lowercase_latin = text.chars().filter(|c| c.is_ascii_lowercase()).count();
     let cyrillic = text.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count();
-    if cyrillic > han.max(latin) { "ru" }
-    else if han > 0 && (han >= latin || (!text.contains('\n') && latin <= 12 && lowercase_latin <= 4)) { "zh-CN" }
-    else { "en" }
+    let non_space = text.chars().filter(|c| !c.is_whitespace()).count().max(1);
+
+    if kana >= 2 || (kana >= 1 && han == 0 && latin <= 2) || (kana * 100 >= non_space * 15) {
+        return "ja";
+    }
+    if hangul >= 2 || (hangul >= 1 && han == 0 && latin <= 2) || (hangul * 100 >= non_space * 15) {
+        return "ko";
+    }
+    if cyrillic > han.max(latin) {
+        "ru"
+    } else if han > 0
+        && (han * 2 >= latin || (!text.contains('\n') && latin <= 12 && lowercase_latin <= 4))
+    {
+        "zh-CN"
+    } else {
+        "en"
+    }
 }
 
 fn auto_target_for_text(text: &str) -> &'static str {
     if detect_source_language(text) == "zh-CN" { "en" } else { "zh-CN" }
+}
+
+fn split_text_for_get_translation(text: &str, max_chars: usize) -> Vec<(String, &'static str)> {
+    if text.chars().count() <= max_chars {
+        return vec![(text.to_string(), "")];
+    }
+    let mut parts: Vec<(String, &'static str)> = Vec::new();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let sep: &'static str = if idx + 1 < lines.len() { "\n" } else { "" };
+        let line_chars = line.chars().count();
+        if line_chars > max_chars {
+            if !buf.is_empty() {
+                parts.push((std::mem::take(&mut buf), "\n"));
+                buf_chars = 0;
+            }
+            let mut cur = String::new();
+            let mut cur_len = 0usize;
+            for ch in line.chars() {
+                cur.push(ch);
+                cur_len += 1;
+                if cur_len >= max_chars && (ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | ';' | '；')) {
+                    parts.push((std::mem::take(&mut cur), ""));
+                    cur_len = 0;
+                } else if cur_len >= max_chars + 120 {
+                    parts.push((std::mem::take(&mut cur), ""));
+                    cur_len = 0;
+                }
+            }
+            if !cur.is_empty() {
+                parts.push((cur, sep));
+            }
+            continue;
+        }
+        if buf_chars > 0 && buf_chars + 1 + line_chars > max_chars {
+            parts.push((std::mem::take(&mut buf), "\n"));
+            buf_chars = 0;
+        }
+        if !buf.is_empty() {
+            buf.push('\n');
+            buf_chars += 1;
+        }
+        buf.push_str(line);
+        buf_chars += line_chars;
+        if idx + 1 == lines.len() && !buf.is_empty() {
+            parts.push((std::mem::take(&mut buf), ""));
+        }
+    }
+    if !buf.is_empty() {
+        parts.push((buf, ""));
+    }
+    parts
+}
+
+async fn translate_chunked_get<F, Fut>(text: &str, max_chars: usize, mut f: F) -> Option<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if text.chars().count() <= max_chars {
+        return f(text.to_string()).await;
+    }
+    let chunks = split_text_for_get_translation(text, max_chars);
+    let mut out = String::new();
+    for (chunk, sep) in chunks {
+        if chunk.trim().is_empty() {
+            out.push_str(&chunk);
+            out.push_str(sep);
+            continue;
+        }
+        let translated = f(chunk).await?;
+        out.push_str(&translated);
+        out.push_str(sep);
+    }
+    if out.trim().is_empty() { None } else { Some(out) }
 }
 
 pub async fn execute_universal_translate(
@@ -3919,7 +4389,12 @@ pub async fn execute_universal_translate(
     let actual_source = if source_was_auto && detected_source == "en" { "auto" } else { resolved_source };
     let actual_target = resolve_actual_target(req.target_lang.as_str(), resolved_source);
 
-    if matches!(actual_target, "zh" | "zh-CN") && detected_source == "zh-CN" {
+    let same_language_short_circuit = (matches!(actual_target, "zh" | "zh-CN") && resolved_source == "zh-CN")
+        || (!source_was_auto && actual_target == "en" && resolved_source == "en")
+        || (actual_target == "ja" && resolved_source == "ja")
+        || (actual_target == "ko" && resolved_source == "ko")
+        || (actual_target == "ru" && resolved_source == "ru");
+    if same_language_short_circuit {
         return Ok(UniversalTranslationResponse {
             original: trimmed.to_string(), detected_lang: resolved_source.to_string(), main_translation: trimmed.to_string(),
             engines: vec![MultiEngineTranslation {
@@ -3942,30 +4417,21 @@ pub async fn execute_universal_translate(
         ["blender", "substance", "unity", "unreal", "maya", "houdini", "dict", "preset"].iter().any(|k| f.contains(k))
     });
 
-    if dictionary_direction_matches && (is_dict_forced || (dicts_opt.is_none_or(|dicts| dicts.blender || dicts.substance || dicts.unity || dicts.unreal || dicts.maya || dicts.houdini) && trimmed.split_whitespace().count() <= 8)) {
-        let pipeline = shared_pipeline();
-        let target_preset = if is_dict_forced {
-            forced.as_deref().unwrap_or(preset)
-        } else {
-            preset
-        };
-        if let Some((translated, tier)) = pipeline.lookup_dict(trimmed, target_preset) {
-            let is_match_enabled = if is_dict_forced {
-                true
-            } else if let Some(dicts) = dicts_opt {
-                match tier.as_str() {
-                    "blender" => dicts.blender,
-                    "substance" => dicts.substance,
-                    "unity" => dicts.unity,
-                    "unreal" => dicts.unreal,
-                    "maya" => dicts.maya,
-                    "houdini" => dicts.houdini,
-                    _ => true,
-                }
+    if dictionary_direction_matches {
+        if let Some(translated) = lookup_glossary(glossary, trimmed).filter(|_| !is_forced || is_dict_forced) {
+            engines.push(MultiEngineTranslation {
+                engine_name: "自定义术语库".to_string(),
+                translated,
+                source_tier: "Preset Dictionary".to_string(),
+            });
+        }
+        if is_dict_forced || trimmed.split_whitespace().count() <= 8 {
+            let (selected, allowed) = if is_dict_forced {
+                (forced.as_deref().unwrap_or(preset), None)
             } else {
-                true
+                (preset, dicts_opt)
             };
-            if is_match_enabled {
+            if let Some((translated, tier)) = shared_pipeline().lookup_dict_filtered(trimmed, selected, allowed) {
                 engines.push(MultiEngineTranslation {
                     engine_name: format!("本地专业词库 ({})", tier),
                     translated,
@@ -4000,7 +4466,12 @@ pub async fn execute_universal_translate(
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_google(&c, &q, &src, &tgt).await {
+            match translate_chunked_get(&q, 1200, |chunk| {
+                let c = c.clone();
+                let src = src.clone();
+                let tgt = tgt.clone();
+                async move { translate_google(&c, &chunk, &src, &tgt).await }
+            }).await {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "Google 翻译 (官方通道)".to_string(),
                     translated,
@@ -4040,15 +4511,21 @@ pub async fn execute_universal_translate(
     }
 
     // ── 3. 网易有道翻译 ────────────────────────────────────────────────────────
+    let youdao_lang_ok = actual_target.starts_with("zh") || actual_target.starts_with("en");
     let run_youdao = forced.as_ref().is_some_and(|f| f.contains("youdao") || f.contains("有道"))
-        || (!is_forced && (online.youdao.is_none() || online.youdao == Some(true)));
+        || (!is_forced && youdao_lang_ok && (online.youdao.is_none() || online.youdao == Some(true)));
     if run_youdao {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_youdao(&c, &q, &src, &tgt).await {
+            match translate_chunked_get(&q, 1200, |chunk| {
+                let c = c.clone();
+                let src = src.clone();
+                let tgt = tgt.clone();
+                async move { translate_youdao(&c, &chunk, &src, &tgt).await }
+            }).await {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "网易有道翻译".to_string(),
                     translated,
@@ -4100,7 +4577,7 @@ pub async fn execute_universal_translate(
     // ── 4b. 百度大模型翻译 (文心大语言模型内核) ──────────────────────────────
     let run_baidu_llm = forced.as_ref().is_some_and(|f| {
         let fl = f.to_lowercase();
-        fl.contains("baidu_llm") || fl.contains("百度大模型") || fl.contains("文心")
+        fl.contains("baidu_llm") || fl.contains("baidullm") || fl.contains("百度大模型") || fl.contains("文心")
     }) || (!is_forced && (online.baidu_llm == Some(true)));
     if run_baidu_llm {
         let c = client.clone();
@@ -4229,8 +4706,9 @@ pub async fn execute_universal_translate(
     }
 
     // ── 9. 彩云小译 (国内地道文学与科技意译) ──────────────────────────────────
+    let caiyun_lang_ok = actual_target.starts_with("zh") || actual_target == "en" || actual_target == "ja";
     let run_caiyun = forced.as_ref().is_some_and(|f| f.contains("caiyun") || f.contains("彩云"))
-        || (!is_forced && (online.caiyun.unwrap_or(false) || online.caiyun == Some(true)));
+        || (!is_forced && caiyun_lang_ok && (online.caiyun.unwrap_or(false) || online.caiyun == Some(true)));
     if run_caiyun {
         let c = client.clone();
         let q = trimmed.to_string();
@@ -4315,13 +4793,26 @@ pub async fn execute_universal_translate(
     let target_clean_str = forced.as_ref().map(|f| f.strip_prefix("llm:").unwrap_or(f).to_string());
     let matched_llm_config = if let Some(target) = &target_clean_str {
         req.llm_configs.as_ref().and_then(|configs| {
-            configs.iter().find(|c| {
-                c.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(target))
-                    || c.model.eq_ignore_ascii_case(target)
-                    || c.provider.eq_ignore_ascii_case(target)
-                    || target.contains(&c.provider.to_lowercase())
-                    || target.contains(&c.model.to_lowercase())
-            }).cloned()
+            configs
+                .iter()
+                .find(|c| c.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(target)))
+                .or_else(|| {
+                    configs.iter().find(|c| {
+                        let m = c.model.trim();
+                        let p = c.provider.trim();
+                        (!m.is_empty() && m.eq_ignore_ascii_case(target))
+                            || (!p.is_empty() && p.eq_ignore_ascii_case(target))
+                    })
+                })
+                .or_else(|| {
+                    configs.iter().find(|c| {
+                        let m = c.model.trim().to_lowercase();
+                        let p = c.provider.trim().to_lowercase();
+                        (!p.is_empty() && target.contains(&p))
+                            || (!m.is_empty() && target.contains(&m))
+                    })
+                })
+                .cloned()
         })
     } else {
         None
@@ -4554,7 +5045,7 @@ pub async fn execute_universal_translate(
     }
 
     // 确定综合优选 main_translation（智能优先挑选首个有效且非重试/非错误态的翻译结果）
-    if main_translation.is_empty() || is_retry_translation(&main_translation) {
+    if main_translation.is_empty() {
         let tiers = req.translation_tiers.unwrap_or_else(|| {
             vec![
                 "Preset Dictionary".to_string(),
@@ -4571,7 +5062,7 @@ pub async fn execute_universal_translate(
         }
     }
 
-    if main_translation.is_empty() || is_retry_translation(&main_translation) {
+    if main_translation.is_empty() {
         if let Some(valid_engine) = engines.iter().find(|e| !is_retry_status(e)) {
             main_translation = valid_engine.translated.clone();
         }
@@ -4792,7 +5283,6 @@ fn accept_structured_online(res: MultiEngineTranslation) -> Option<String> {
         && !res.source_tier.contains("Error")
         && !res.source_tier.contains("Config")
         && !res.source_tier.contains("Unconfigured")
-        && !res.translated.starts_with('[')
     {
         Some(res.translated)
     } else {
@@ -5572,6 +6062,25 @@ mod tests {
         };
         assert!(!is_retry_status(&valid_engine));
         assert!(!is_retry_translation(&valid_engine.translated));
+        for text in ["This API Key is unconfigured.", "未配置时可点击重试（HTTP 404）", "[API Key]"] {
+            let result = MultiEngineTranslation { translated: text.into(), ..valid_engine.clone() };
+            assert!(!is_retry_status(&result));
+            assert!(!is_retry_translation(text));
+        }
+    }
+
+    #[tokio::test]
+    async fn dictionary_selection_keeps_a_user_defined_technical_translation() {
+        let request = UniversalTranslationRequest {
+            text: "Roughness".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            forced_engine: Some("dict".into()),
+            ..Default::default()
+        };
+        let glossary = vec![("Roughness".into(), "未配置 API Key 时显示的粗糙度".into())];
+        let response = execute_universal_translate(request, &glossary).await.unwrap();
+        assert_eq!(response.main_translation, glossary[0].1);
     }
 
     #[tokio::test]
@@ -6728,6 +7237,71 @@ Here is my thought process:
 
         let with_newline = vec!["Line A\nLine B".to_string(), "Line C".to_string()];
         assert!(!can_batch_online_phrases(&with_newline, &[0, 1]));
+    }
+
+    #[test]
+    fn volcengine_v4_hmac_headers_and_body_digest_are_valid() {
+        let x_date = "20261202T120000Z";
+        let (auth, sha) = build_volcengine_auth_headers(
+            "test_ak",
+            "test_sk",
+            br#"{"TargetLanguage":"zh","TextList":["Hello"]}"#,
+            x_date,
+        );
+        assert_eq!(sha.len(), 64, "body SHA256 hex length must be 64");
+        assert!(auth.starts_with("HMAC-SHA256 Credential=test_ak/20261202/cn-north-1/translate/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature="));
+    }
+
+    #[test]
+    fn glossary_directive_enforces_ascii_word_boundaries() {
+        let pairs = vec![("on".to_string(), "开启".to_string())];
+        // "Configuration" 包含子串 "on"，不应误命中
+        assert_eq!(glossary_directive(&pairs, &["Configuration"], false), "");
+        // 完整单词 "on" 应当命中
+        let hit = glossary_directive(&pairs, &["Turn on snapping"], false);
+        assert!(hit.contains("\"on\"=\"开启\""), "expected boundary hit, got: {}", hit);
+    }
+
+    #[test]
+    fn clean_json_and_loose_json_preserve_urls_while_stripping_think_blocks() {
+        let raw = "<think>draft 1</think><think>unclosed draft";
+        assert_eq!(clean_json_response(raw), "");
+
+        let json_with_url = r#"<think>reasoning</think>
+        {
+          // line comment to strip
+          "0": "https://example.com/docs"
+        }"#;
+        let parsed = repair_and_parse_loose_json(json_with_url, &["0".into()]);
+        assert_eq!(parsed.get("0").map(String::as_str), Some("https://example.com/docs"));
+    }
+
+    #[test]
+    fn detect_source_language_avoids_single_kana_and_balances_han_density() {
+        assert_eq!(detect_source_language("Press OK key あ to continue editing document"), "en");
+        assert_eq!(detect_source_language("変更を保存しますか"), "ja");
+        assert_eq!(detect_source_language("中文界面 API"), "zh-CN");
+        assert_eq!(detect_source_language("Save changes\nClick OK\n确定"), "en");
+    }
+
+    #[test]
+    fn translation_cache_scopes_isolate_style_model_and_preset() {
+        let c = TranslationCache::new();
+        c.store_with_scope(
+            TranslationResult {
+                original: "Bevel".into(),
+                translated: "倒角".into(),
+                source_tier: "LLM API".into(),
+            },
+            "zh-CN",
+            Some("literal"),
+            "gpt-4o",
+            "blender",
+        );
+        assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("literal"), "gpt-4o", "blender").is_some());
+        assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("free"), "gpt-4o", "blender").is_none());
+        assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("literal"), "deepseek-chat", "blender").is_none());
+        assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("literal"), "gpt-4o", "unreal").is_none());
     }
 }
 

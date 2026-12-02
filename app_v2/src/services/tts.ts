@@ -1,6 +1,7 @@
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { playEdgeTts, stopCurrentEdgeAudio } from './edgeTts';
 import { cmdFetchTtsAudio } from './tauri';
+import { detectSpeechLang } from './langDetect';
 
 /**
  * 优选系统内置的高品质自然人声 (针对 Windows 10/11 优先匹配带有 Natural / Online 的发音人)
@@ -142,6 +143,8 @@ export function speakText(
     opts?.rate ??
     (typeof settingsRate === 'number' && settingsRate > 0 ? settingsRate : 1.0);
 
+  const resolvedLang = opts?.lang || detectSpeechLang(trimmed);
+
   // 若用户设置偏好为系统语音，或当前处于测试 Mock 环境 (明确 mock 了 speechSynthesis.speak)
   const isTestMocked =
     typeof window !== 'undefined' &&
@@ -151,7 +154,7 @@ export function speakText(
 
   if (preferSystem) {
     speakWithSystemSpeech(trimmed, {
-      lang: opts?.lang,
+      lang: resolvedLang,
       rate: effectiveRate,
       onEnd: opts?.onEnd,
     });
@@ -159,7 +162,7 @@ export function speakText(
   }
 
   // 优先执行方案 A (官方高保真真人原声，无 CSP 与无握手限制)
-  cmdFetchTtsAudio(trimmed, opts?.lang, effectiveRate)
+  cmdFetchTtsAudio(trimmed, resolvedLang, effectiveRate)
     .then((dataUrl) => {
       // 若在网络请求期间用户已退出了遮罩或触发了 stopSpeech，立即丢弃，绝不播放！
       if (session !== currentTtsSession) return;
@@ -174,7 +177,7 @@ export function speakText(
         if (activeTtsAudio === audio) activeTtsAudio = null;
         if (session === currentTtsSession) {
           speakWithSystemSpeech(trimmed, {
-            lang: opts?.lang,
+            lang: resolvedLang,
             rate: effectiveRate,
             onEnd: opts?.onEnd,
           });
@@ -183,7 +186,7 @@ export function speakText(
       audio.play().catch(() => {
         if (session === currentTtsSession) {
           speakWithSystemSpeech(trimmed, {
-            lang: opts?.lang,
+            lang: resolvedLang,
             rate: effectiveRate,
             onEnd: opts?.onEnd,
           });
@@ -194,7 +197,7 @@ export function speakText(
       if (session !== currentTtsSession) return;
       // 方案 A 异常（如离线断网、纯网页环境）时，自动平滑无缝降级到方案 B (系统离线自然语音)
       speakWithSystemSpeech(trimmed, {
-        lang: opts?.lang,
+        lang: resolvedLang,
         rate: effectiveRate,
         onEnd: opts?.onEnd,
       });

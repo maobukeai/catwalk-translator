@@ -24,6 +24,8 @@ export const GeneralDictCard: React.FC = () => {
     let cancelled = false;
     cmdGeneralDictStatus().then((s) => {
       if (!cancelled) setStatus(s);
+    }).catch((e) => {
+      if (!cancelled) setError(e instanceof Error ? e.message : String(e));
     });
     return () => {
       cancelled = true;
@@ -48,9 +50,12 @@ export const GeneralDictCard: React.FC = () => {
 
   const uninstall = async () => {
     setBusy(true);
+    setError(null);
     try {
       await cmdGeneralDictUninstall();
       setStatus({ installed: false, entries: 0, installedAt: '' });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
