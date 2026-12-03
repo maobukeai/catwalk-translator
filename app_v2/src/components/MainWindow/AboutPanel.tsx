@@ -21,6 +21,8 @@ import {
   Download,
   AlertCircle,
   Copy,
+  ClipboardCheck,
+  Compass,
 } from "lucide-react";
 import { useAppTheme } from "../../hooks/useAppTheme";
 import {
@@ -154,6 +156,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [copiedUpdateError, setCopiedUpdateError] = useState(false);
+  const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
   const [ocrModelReady, setOcrModelReady] = useState<boolean | null>(null);
   const [matrixFilter, setMatrixFilter] = useState<"all" | "offline" | "online" | "ai">("all");
   const matrixSlider = useSlidingIndicator<HTMLDivElement>(matrixFilter, [isLight]);
@@ -250,6 +253,38 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
     } catch (err) {
       console.error("Failed to copy update error details:", err);
     }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    const version = appInfo?.version || APP_VERSION;
+    const platform = typeof navigator !== "undefined" ? navigator.platform || "unknown" : "unknown";
+    const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "unknown";
+    const tiers = (settings.translationTiers || []).join(" -> ") || "default";
+    const ocrLabel =
+      ocrModelReady === null ? "detecting" : ocrModelReady ? "ready (local ONNX)" : "fallback (WinRT)";
+    const summary = [
+      "=== Maobu Translator Environment Diagnostics ===",
+      `App Version: v${version}`,
+      `Platform: ${platform}`,
+      `Theme: ${settings.appearance?.theme || settings.theme || "system"}`,
+      `Default Preset: ${settings.defaultPreset || "blender"}`,
+      `Translation Tiers: ${tiers}`,
+      `OCR Engine: ${settings.ocrEngine || "auto"} (${settings.ocrVersion || "v6t"}) · Model: ${ocrLabel}`,
+      `Proxy Mode: ${settings.proxyMode || (settings.proxyEnabled ? "manual" : "system")}`,
+      `Progressive LLM Refine: ${settings.enableLlmProgressiveRefine !== false ? "enabled" : "disabled"}`,
+      `UserAgent: ${userAgent}`,
+    ].join("\n");
+    try {
+      await navigator.clipboard?.writeText(summary);
+      setCopiedDiagnostics(true);
+      window.setTimeout(() => setCopiedDiagnostics(false), 2200);
+    } catch (err) {
+      console.error("Failed to copy environment diagnostics:", err);
+    }
+  };
+
+  const handleOpenOnboarding = () => {
+    window.dispatchEvent(new CustomEvent("open-onboarding"));
   };
 
   const handleCheckUpdate = async () => {
@@ -358,14 +393,20 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
 
       {/* 方案 C · Mac 极简艺廊：1. 居中对称 Hero 品牌玻璃卡 */}
       <div className="vision-gallery-card rounded-[24px] px-6 py-7 flex flex-col items-center text-center space-y-4">
-        <div
-          className={`flex h-20 w-20 items-center justify-center rounded-[22px] p-2 border shadow-lg ${
-            isLight
-              ? "bg-white/85 border-white shadow-sky-500/12"
-              : "bg-white/[0.06] border-white/15 shadow-black/40"
-          }`}
-        >
-          <img src={appIcon} alt="猫步翻译 Logo" className="h-16 w-16 object-contain select-none" />
+        <div className="relative">
+          <div
+            className="absolute -inset-2 rounded-[26px] bg-[var(--accent)] opacity-15 blur-lg pointer-events-none"
+            aria-hidden="true"
+          />
+          <div
+            className={`relative flex h-20 w-20 items-center justify-center rounded-[22px] p-2 border shadow-lg ${
+              isLight
+                ? "bg-white/90 border-white shadow-sky-500/15"
+                : "bg-white/[0.08] border-white/15 shadow-black/45"
+            }`}
+          >
+            <img src={appIcon} alt="猫步翻译 Logo" className="h-16 w-16 object-contain select-none" />
+          </div>
         </div>
 
         <div className="space-y-1.5">
@@ -373,24 +414,26 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
             <h1 className="text-lg font-bold tracking-tight text-[var(--g-text-1)]">
               猫步翻译 (Maobu Translator)
             </h1>
-            <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-bold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]">
+            <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-bold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)] shadow-2xs">
               v{currentVer}
             </span>
           </div>
-          <p className="text-xs text-[var(--g-text-3)] flex items-center justify-center gap-1.5">
+          <p className="text-xs text-[var(--g-text-3)] flex items-center justify-center gap-1.5 flex-wrap">
             <span>作者 / 开发团队：</span>
             <strong className="text-[var(--g-text-1)] font-semibold">猫步可爱</strong>
             <span className="font-mono text-[11px] opacity-75">(maobukeai)</span>
+            <span className="opacity-40">·</span>
+            <span className="font-mono text-[10.5px] text-[var(--accent-text)]">React 19 · Rust Tauri v2</span>
           </p>
         </div>
 
-        <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+        <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
           <button
             type="button"
             onClick={() => setQrModal("contact")}
-            className={`px-4 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
-                ? "bg-white/85 border-white hover:bg-white text-slate-700 shadow-2xs"
+                ? "bg-white/90 border-slate-200/90 hover:bg-white text-slate-700 shadow-2xs"
                 : "bg-white/[0.07] border-white/15 hover:bg-white/[0.12] text-zinc-100"
             }`}
           >
@@ -400,14 +443,53 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
           <button
             type="button"
             onClick={() => setQrModal("sponsor")}
-            className={`px-4 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
-                ? "bg-white/85 border-white hover:bg-white text-slate-700 shadow-2xs"
+                ? "bg-white/90 border-slate-200/90 hover:bg-white text-slate-700 shadow-2xs"
                 : "bg-white/[0.07] border-white/15 hover:bg-white/[0.12] text-zinc-100"
             }`}
           >
             <Heart className="h-3.5 w-3.5 text-rose-500 fill-rose-500/20" />
             <span>赞助支持</span>
+          </button>
+          <button
+            type="button"
+            data-testid="about-copy-diagnostics-btn"
+            onClick={() => void handleCopyDiagnostics()}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              copiedDiagnostics
+                ? isLight
+                  ? "bg-emerald-50 border-emerald-300 text-emerald-700"
+                  : "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                : isLight
+                  ? "bg-white/90 border-slate-200/90 hover:bg-white text-slate-700 shadow-2xs"
+                  : "bg-white/[0.07] border-white/15 hover:bg-white/[0.12] text-zinc-100"
+            }`}
+          >
+            {copiedDiagnostics ? (
+              <>
+                <ClipboardCheck className="h-3.5 w-3.5 text-emerald-500" />
+                <span>已复制诊断摘要</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>复制环境诊断摘要</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="about-open-onboarding-btn"
+            onClick={handleOpenOnboarding}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              isLight
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] hover:brightness-95 text-[var(--accent-text)] shadow-2xs"
+                : "bg-[var(--accent-soft)] border-[var(--accent-border)] hover:brightness-110 text-[var(--accent-text)]"
+            }`}
+          >
+            <Compass className="h-3.5 w-3.5" />
+            <span>重温新手引导</span>
           </button>
         </div>
       </div>
@@ -741,13 +823,18 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
 
       {/* 3. 软件技术架构独立玻璃卡 */}
       <div className="vision-gallery-card rounded-[24px] p-4.5 space-y-3">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--g-text-1)] flex items-center gap-1.5">
-          <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-          <span>软件技术架构</span>
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--g-text-1)] flex items-center gap-1.5">
+            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Cpu className="h-3 w-3" />
+            </span>
+            <span>软件技术架构</span>
+          </h2>
+          <span className="text-[10px] font-mono text-[var(--g-text-3)]">4-Layer Hybrid Runtime</span>
+        </div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs text-[var(--g-text-2)]">
           <div
-            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] space-y-1"
+            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] hover:border-[var(--accent-border)] transition-colors space-y-1"
             title="React 19 + TypeScript + Vite + Tailwind CSS，配合高审美 Liquid Glass 质感与丝滑交互"
           >
             <div className="font-bold text-[11.5px] text-[var(--g-text-1)] truncate">
@@ -759,7 +846,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
           </div>
 
           <div
-            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] space-y-1"
+            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] hover:border-[var(--accent-border)] transition-colors space-y-1"
             title="Rust 核心 + Tauri v2 框架，极高执行性能与近零待机内存开销"
           >
             <div className="font-bold text-[11.5px] text-[var(--g-text-1)] truncate">
@@ -771,7 +858,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
           </div>
 
           <div
-            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] space-y-1"
+            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] hover:border-[var(--accent-border)] transition-colors space-y-1"
             title="ONNX Runtime 硬件加速 + PaddleOCR 离线文字识别 + 嵌入式 CG 3D 专业词库"
           >
             <div className="font-bold text-[11.5px] text-[var(--g-text-1)] truncate">
@@ -783,7 +870,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
           </div>
 
           <div
-            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] space-y-1"
+            className="p-3 rounded-2xl border border-[var(--g-hairline)] bg-[var(--g-surface-2)] hover:border-[var(--accent-border)] transition-colors space-y-1"
             title="支持 Google / 微软 Bing / DeepL / 百度 / MyMemory 以及大模型 AI 深度翻译（DeepSeek / Gemini / OpenAI / Ollama）"
           >
             <div className="font-bold text-[11.5px] text-[var(--g-text-1)] truncate">
@@ -801,11 +888,13 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2">
             <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--g-text-1)] flex items-center gap-1.5">
-              <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
+                <Layers className="h-3 w-3" />
+              </span>
               <span>翻译引擎与服务兼容性</span>
             </h2>
-            <span className="text-[10.5px] text-[var(--g-text-3)] font-medium">
-              ({filteredEngines.length}/{ENGINE_COMPATIBILITY_LIST.length})
+            <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--g-surface-2)] border border-[var(--g-hairline)] text-[var(--g-text-3)] font-mono font-semibold">
+              {filteredEngines.length}/{ENGINE_COMPATIBILITY_LIST.length}
             </span>
           </div>
 

@@ -131,19 +131,25 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
 
         {/* 居中对称 Sheet 头部 */}
         <div className="px-6 pt-6 pb-4 flex flex-col items-center text-center">
-          <div className="mb-3 h-12 w-12 rounded-2xl bg-gradient-to-br from-[var(--accent)] to-indigo-600 flex items-center justify-center text-white shadow-md shadow-sky-500/25">
-            <Rocket className="w-5 h-5" />
+          <div className="relative mb-3.5">
+            <div
+              className="absolute -inset-1.5 rounded-[20px] bg-[var(--accent)] opacity-25 blur-md pointer-events-none"
+              aria-hidden="true"
+            />
+            <div className="relative h-13 w-13 rounded-2xl bg-gradient-to-br from-[var(--accent)] to-indigo-600 flex items-center justify-center text-white shadow-lg ring-1 ring-inset ring-white/25">
+              <Rocket className="w-5 h-5" />
+            </div>
           </div>
           <div className="flex items-center justify-center gap-2 flex-wrap">
-            <h3 className="text-base font-bold tracking-tight text-[var(--g-text-1)]">
+            <h3 className={`text-base font-bold tracking-tight ${isLight ? 'text-slate-900' : 'text-zinc-50'}`}>
               发现新版本可用
             </h3>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]">
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)] shadow-2xs">
               v{updateInfo.version}
             </span>
           </div>
-          <p className="text-xs mt-1 text-[var(--g-text-3)]">
-            当前版本: v{APP_VERSION} {updateInfo.release_date && `· 发布于 ${updateInfo.release_date.slice(0, 10)}`}
+          <p className={`text-xs mt-1.5 font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+            当前版本: <span className="font-mono">v{APP_VERSION}</span> {updateInfo.release_date && `· 发布于 ${updateInfo.release_date.slice(0, 10)}`}
           </p>
         </div>
 
@@ -152,8 +158,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
           <div
             className={`p-3.5 rounded-2xl border text-xs leading-relaxed max-h-48 overflow-y-auto ${
               isLight
-                ? 'bg-white/65 border-slate-200/80 text-slate-700'
-                : 'bg-white/[0.04] border-white/[0.08] text-zinc-300'
+                ? 'bg-white/85 border-slate-200/90 text-slate-700 shadow-2xs'
+                : 'bg-white/[0.05] border-white/10 text-zinc-200'
             }`}
           >
             <div className="flex items-center gap-1.5 font-bold mb-1.5 text-[var(--accent-text)]">
@@ -169,11 +175,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
         {/* 错误提示 */}
         {error && (
           <div className="px-6 pb-3">
-            <div className="flex items-start gap-2.5 p-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 text-rose-500 text-xs">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div
+              className={`flex items-start gap-2.5 p-3 rounded-2xl border text-xs ${
+                isLight
+                  ? 'border-rose-300 bg-rose-50/90 text-rose-800'
+                  : 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+              }`}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
               <div className="min-w-0 flex-1">
                 <div className="font-bold">下载或升级过程中出现异常</div>
-                <div className="mt-0.5 text-[11px] leading-tight break-all opacity-90">{error}</div>
+                <div className="mt-0.5 text-[11px] leading-tight break-all opacity-95">{error}</div>
               </div>
             </div>
           </div>
@@ -250,7 +262,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
                   className="rounded accent-[var(--accent)] h-3.5 w-3.5 cursor-pointer"
                   data-testid="update-modal-silent-checkbox"
                 />
-                <span className="text-xs font-medium text-[var(--g-text-2)]">
+                <span className={`text-xs font-medium ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
                   全自动静默无感升级（免点击下一步，自动重启新版）
                 </span>
               </label>
@@ -258,7 +270,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
               <button
                 type="button"
                 onClick={handleOpenBrowser}
-                className="text-[11px] flex items-center gap-1 text-[var(--g-text-3)] hover:text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+                className={`text-[11px] font-medium flex items-center gap-1 hover:text-[var(--accent-text)] hover:underline cursor-pointer shrink-0 ${
+                  isLight ? 'text-slate-600' : 'text-zinc-400'
+                }`}
                 title="在默认浏览器中打开 GitHub Release"
               >
                 <span>网页下载</span>
@@ -276,8 +290,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
                   onClick={onClose}
                   className={`flex-1 px-4 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer border active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                     isLight
-                      ? 'bg-white/85 border-slate-200/90 hover:bg-white text-slate-600'
-                      : 'bg-white/[0.06] border-white/[0.12] hover:bg-white/[0.12] text-zinc-300'
+                      ? 'bg-white/95 border-slate-300/90 hover:bg-slate-50 text-slate-700 shadow-2xs'
+                      : 'bg-white/[0.08] border-white/15 hover:bg-white/[0.14] text-zinc-200'
                   }`}
                   data-testid="update-modal-cancel-btn"
                 >
@@ -287,7 +301,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
                 <button
                   type="button"
                   onClick={handleStartUpdate}
-                  className="flex-1 px-5 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[var(--accent)] to-indigo-600 hover:brightness-110 active:scale-97 transition-all shadow-sm shadow-sky-500/25 flex items-center justify-center gap-1.5 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
+                  className="flex-1 px-5 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-[var(--accent)] to-indigo-600 hover:brightness-110 active:scale-97 transition-all shadow-md shadow-[var(--accent-soft)] ring-1 ring-inset ring-white/20 flex items-center justify-center gap-1.5 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
                   data-testid="update-modal-install-btn"
                 >
                   <Zap className="w-3.5 h-3.5 fill-current" />

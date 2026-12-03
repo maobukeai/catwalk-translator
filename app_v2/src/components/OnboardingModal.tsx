@@ -23,6 +23,7 @@ import {
 /** 新手引导步骤定义(内容与功能一一对应,避免营销话术) */
 const STEPS: {
   icon: string;
+  shortLabel: string;
   IconComp: React.ElementType;
   title: string;
   desc: string;
@@ -30,44 +31,48 @@ const STEPS: {
 }[] = [
   {
     icon: '⚡',
+    shortLabel: '截图译文',
     IconComp: Zap,
     title: '截图划词翻译',
     desc: '按热键框选屏幕任意区域（软件界面 / 图片 / 视频字幕），识别后译文直接原位覆盖在原文上，背景与文字颜色自动匹配。',
     hints: [
       { kbd: 'F4', text: '开始框选(可在设置中改键)' },
-      { kbd: '双击', text: '智能选中整段文字' },
+      { kbd: 'B 键', text: '切换 4 档截图底板模式（原位覆盖 / 磨砂底板 / 暗色底板 / 纯净原图）' },
       { kbd: 'W', text: '区域监控:游戏数值/直播弹幕自动刷新翻译' },
     ],
   },
   {
     icon: '🔍',
+    shortLabel: '即时查词',
     IconComp: Search,
-    title: '三种即时查词',
-    desc: '除了截图,还有更快的查词方式——选一种顺手的:',
+    title: '即时查词与全局命令面板',
+    desc: '除了截图,还有更快的查词与功能直达方式——选一种顺手的:',
     hints: [
+      { kbd: 'Ctrl+Shift+P', text: '打开全局命令面板，快速搜索并直达任意功能与模式切换' },
       { kbd: 'Alt+Space', text: 'Spotlight 居中打字查词(词卡含音标/释义)' },
-      { kbd: '划词即弹窗', text: '任意软件选中文字自动弹翻译(设置→快捷键 中开启)' },
-      { kbd: 'Ctrl 悬停', text: '按住 Ctrl 停在屏幕文字上弹词卡(同上开启)' },
+      { kbd: '划词 / Ctrl', text: '任意软件选中文字弹翻译，或按住 Ctrl 悬停屏幕查词' },
     ],
   },
   {
     icon: '📚',
+    shortLabel: '词库字幕',
     IconComp: BookOpen,
-    title: '专业词库 + 术语强制表',
-    desc: '内置 Blender / Substance / Unity / Unreal / Maya / Houdini 六大 CG 词库。你添加的自定义词条是「术语强制表」:精确命中直接出结果,句子翻译也会强制遵循你的译法。',
+    title: '专业词库 + 术语表 + 字幕保轴',
+    desc: '内置 Blender / Substance / Unity / Unreal / Maya / Houdini 六大 CG 词库。自定义词条作为「术语强制表」，句子与批量字幕翻译均会严格遵循。',
     hints: [
-      { kbd: '设置', text: '专业词库 → 自定义专业词典' },
-      { kbd: 'CSV', text: '支持批量导入导出,换机不丢' },
+      { kbd: '.srt 字幕', text: '批量翻译 .srt 视频字幕，严格保留原始时间轴零偏移导出' },
+      { kbd: '设置', text: '专业词库 → 自定义专业词典（支持 CSV 批量导入导出）' },
     ],
   },
   {
     icon: '🛡️',
+    shortLabel: '安全同步',
     IconComp: ShieldCheck,
     title: '数据安全与同步',
-    desc: '所有配置(含引擎密钥、词库)本地存储,支持自动备份与 WebDAV 云同步(坚果云等),多台设备术语一致。翻译记忆本地持久化,重复截图零网络延迟。',
+    desc: '所有配置(含引擎密钥、词库)本地存储,支持自动备份与 WebDAV 云同步(坚果云 / Nextcloud / Alist / 群晖等),多台设备术语一致。',
     hints: [
-      { kbd: '设置', text: '备份与同步 → 测试/保存配置' },
-      { kbd: '导出', text: '随时打包 zip 迁移全部数据' },
+      { kbd: '设置', text: '备份与同步 → 一键套用 WebDAV 模板并测试保存' },
+      { kbd: '脱敏导出', text: '随时打包 zip 迁移全部数据，或一键复制脱敏配置 JSON' },
     ],
   },
 ];
@@ -269,30 +274,45 @@ export const OnboardingModal: React.FC<{ isOpen: boolean; onClose: () => void }>
           )}
         </div>
 
-        {/* 底部：弹性进度点 + 全圆角胶囊按钮组 */}
+        {/* 底部：可点击跳转胶囊指示器 + 全圆角胶囊按钮组 */}
         <div
-          className={`flex items-center justify-between px-5 py-3.5 border-t border-[var(--g-hairline)] ${
-            isLight ? 'bg-white/40' : 'bg-white/[0.02]'
+          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-5 py-3.5 border-t border-[var(--g-hairline)] ${
+            isLight ? 'bg-white/55' : 'bg-white/[0.025]'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            {STEPS.map((_, i) => (
-              <button
-                key={i}
-                type="button"
-                onClick={() => setStep(i)}
-                className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                  i === step
-                    ? 'w-6 bg-[var(--accent)]'
-                    : isLight
-                    ? 'w-1.5 bg-slate-300 hover:bg-slate-400'
-                    : 'w-1.5 bg-zinc-600 hover:bg-zinc-500'
-                }`}
-                aria-label={`第 ${i + 1} 步`}
-              />
-            ))}
+          <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="引导步骤">
+            {STEPS.map((s, i) => {
+              const active = i === step;
+              const visited = i < step;
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-current={active ? 'step' : undefined}
+                  aria-label={`第 ${i + 1} 步：${s.title}`}
+                  data-testid={`onboarding-step-pill-${i}`}
+                  onClick={() => setStep(i)}
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                    active
+                      ? 'bg-gradient-to-r from-[var(--accent)] to-indigo-600 text-white border-transparent shadow-xs'
+                      : visited
+                        ? isLight
+                          ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] hover:brightness-95'
+                          : 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] hover:brightness-110'
+                        : isLight
+                          ? 'bg-white/80 border-slate-200 text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                          : 'bg-white/[0.05] border-white/10 text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-100'
+                  }`}
+                >
+                  <span className="font-mono text-[10px]">{i + 1}</span>
+                  {active && <span>{s.shortLabel}</span>}
+                </button>
+              );
+            })}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={onClose}

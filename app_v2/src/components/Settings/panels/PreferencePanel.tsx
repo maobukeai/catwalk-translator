@@ -38,11 +38,76 @@ interface PreferencePanelProps {
   onOpenAbout?: () => void;
 }
 
+export interface WorkflowPreset {
+  id: 'cg' | 'academic' | 'gaming' | 'offline';
+  name: string;
+  badge: string;
+  desc: string;
+  tiers: string[];
+  defaultPreset: string;
+  enableLlmProgressiveRefine: boolean;
+  accentLight: string;
+  accentDark: string;
+  icon: string;
+}
+
+export const WORKFLOW_PRESETS: WorkflowPreset[] = [
+  {
+    id: 'cg',
+    name: '3D/CG 创作模式',
+    badge: '词库优先 · 双流精翻',
+    desc: 'Blender 等专业词库 0ms 秒匹配，配合 AI 后台渐进润色深度解析节点与参数。',
+    tiers: ['Preset Dictionary', 'LLM API', 'Online Fallback'],
+    defaultPreset: 'blender',
+    enableLlmProgressiveRefine: true,
+    accentLight: 'from-sky-50 to-indigo-50/80 border-sky-300/90 text-sky-900',
+    accentDark: 'from-sky-950/45 to-indigo-950/35 border-sky-400/45 text-sky-100',
+    icon: '🎨',
+  },
+  {
+    id: 'academic',
+    name: '学术论文精读模式',
+    badge: 'LLM 优先 · 上下文意译',
+    desc: 'AI 大语言模型直出长难句精准意译，开启快慢双流渐进翻译大幅缩短首字等待。',
+    tiers: ['LLM API', 'Online Fallback', 'Preset Dictionary'],
+    defaultPreset: 'general',
+    enableLlmProgressiveRefine: true,
+    accentLight: 'from-violet-50 to-fuchsia-50/75 border-violet-300/90 text-violet-900',
+    accentDark: 'from-violet-950/45 to-fuchsia-950/30 border-violet-400/45 text-violet-100',
+    icon: '🎓',
+  },
+  {
+    id: 'gaming',
+    name: '游戏/直播监控模式',
+    badge: '极速通道 · 低延迟不跳动',
+    desc: '在线极速通道优先响应，关闭后台二次覆盖替换，区域监控字幕高频刷新更稳定。',
+    tiers: ['Online Fallback', 'Preset Dictionary', 'LLM API'],
+    defaultPreset: 'general',
+    enableLlmProgressiveRefine: false,
+    accentLight: 'from-amber-50 to-orange-50/75 border-amber-300/90 text-amber-900',
+    accentDark: 'from-amber-950/45 to-orange-950/30 border-amber-400/45 text-amber-100',
+    icon: '🎮',
+  },
+  {
+    id: 'offline',
+    name: '纯离线隐私模式',
+    badge: '本地优先 · 零渐进外发',
+    desc: '优先使用本地离线词库响应，关闭后台渐进 LLM 精翻请求，兼顾隐私与零网络依赖。',
+    tiers: ['Preset Dictionary', 'Online Fallback', 'LLM API'],
+    defaultPreset: 'general',
+    enableLlmProgressiveRefine: false,
+    accentLight: 'from-emerald-50 to-teal-50/75 border-emerald-300/90 text-emerald-900',
+    accentDark: 'from-emerald-950/45 to-teal-950/30 border-emerald-400/45 text-emerald-100',
+    icon: '🔒',
+  },
+];
+
 /** 优先级与系统偏好：翻译引擎优先级、OCR 引擎、监控行为、关闭行为、开机自启、置顶/代理/TTS */
 export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout }) => {
   const { isLight } = useAppTheme();
   const {
     settings,
+    setTranslationTiers,
     moveTier,
     setDefaultPreset,
     setCaptureEngine,
@@ -128,9 +193,157 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
     }
   };
 
+  const [appliedPresetFeedback, setAppliedPresetFeedback] = useState<string | null>(null);
+
+  const isWorkflowPresetActive = (preset: WorkflowPreset): boolean => {
+    const tiers = settings.translationTiers || [];
+    const tiersMatch =
+      tiers.length === preset.tiers.length &&
+      tiers.every((t, i) => t === preset.tiers[i]);
+    const presetMatch = (settings.defaultPreset || 'blender') === preset.defaultPreset;
+    const refineMatch = (settings.enableLlmProgressiveRefine !== false) === preset.enableLlmProgressiveRefine;
+    return tiersMatch && presetMatch && refineMatch;
+  };
+
+  const handleApplyWorkflowPreset = (preset: WorkflowPreset) => {
+    setTranslationTiers([...preset.tiers]);
+    setDefaultPreset(preset.defaultPreset);
+    setEnableLlmProgressiveRefine(preset.enableLlmProgressiveRefine);
+    setAppliedPresetFeedback(`已生效：${preset.name}`);
+  };
+
   return (
     <>
         <div className="space-y-4 animate-in fade-in duration-150">
+          {/* ── 场景化工作流一键预设卡 ── */}
+          <div
+            data-testid="workflow-presets-card"
+            className={`settings-glass-card p-5 space-y-3.5 ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className={`flex items-center space-x-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
+                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                  <span>🎯 场景化工作流一键预设</span>
+                </div>
+                <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  按使用场景一键联动配置翻译引擎优先级、默认词库与快慢双流渐进精翻策略
+                </p>
+              </div>
+              {appliedPresetFeedback && (
+                <span
+                  data-testid="workflow-preset-feedback"
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold animate-in fade-in duration-150 ${
+                    isLight
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                      : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300'
+                  }`}
+                >
+                  <CheckCircle2 className="h-3 w-3 shrink-0" />
+                  <span>{appliedPresetFeedback}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {WORKFLOW_PRESETS.map((preset) => {
+                const active = isWorkflowPresetActive(preset);
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`workflow-preset-${preset.id}`}
+                    aria-pressed={active}
+                    onClick={() => handleApplyWorkflowPreset(preset)}
+                    className={`group relative text-left rounded-xl border p-3.5 transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                      active
+                        ? `bg-gradient-to-br shadow-sm ring-1 ring-[var(--accent-border)] ${
+                            isLight ? preset.accentLight : preset.accentDark
+                          }`
+                        : isLight
+                          ? 'bg-white/75 border-slate-200/90 hover:border-slate-300 hover:bg-white text-slate-800'
+                          : 'bg-zinc-950/60 border-white/[0.07] hover:border-white/20 hover:bg-zinc-900/70 text-zinc-100'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-base leading-none shrink-0" aria-hidden="true">
+                          {preset.icon}
+                        </span>
+                        <span className="text-xs font-bold truncate">{preset.name}</span>
+                      </div>
+                      {active ? (
+                        <span
+                          data-testid={`workflow-preset-active-${preset.id}`}
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold shrink-0 border ${
+                            isLight
+                              ? 'bg-emerald-600 text-white border-emerald-700/20'
+                              : 'bg-emerald-500/25 text-emerald-200 border-emerald-400/40'
+                          }`}
+                        >
+                          <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          <span>当前生效</span>
+                        </span>
+                      ) : (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-medium shrink-0 border ${
+                            isLight
+                              ? 'bg-slate-100 border-slate-200 text-slate-600'
+                              : 'bg-white/[0.05] border-white/10 text-zinc-400'
+                          }`}
+                        >
+                          {preset.badge}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className={`mt-1.5 text-[11px] leading-relaxed ${
+                        active
+                          ? isLight
+                            ? 'text-slate-700'
+                            : 'text-zinc-200/90'
+                          : isLight
+                            ? 'text-slate-500'
+                            : 'text-zinc-400'
+                      }`}
+                    >
+                      {preset.desc}
+                    </p>
+                    <div
+                      className={`mt-2 flex flex-wrap items-center gap-1.5 text-[10px] font-mono ${
+                        isLight ? 'text-slate-600' : 'text-zinc-400'
+                      }`}
+                    >
+                      <span
+                        className={`rounded px-1.5 py-0.5 border ${
+                          isLight ? 'bg-white/80 border-slate-200/80' : 'bg-black/25 border-white/10'
+                        }`}
+                      >
+                        首选: {preset.tiers[0]}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 border ${
+                          isLight ? 'bg-white/80 border-slate-200/80' : 'bg-black/25 border-white/10'
+                        }`}
+                      >
+                        词库: {preset.defaultPreset}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 border ${
+                          isLight ? 'bg-white/80 border-slate-200/80' : 'bg-black/25 border-white/10'
+                        }`}
+                      >
+                        双流精翻: {preset.enableLlmProgressiveRefine ? '开' : '关'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className={`settings-glass-card p-5 space-y-5 ${
             isLight ? 'text-slate-800' : 'text-zinc-100'
           }`}>
