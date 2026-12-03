@@ -96,6 +96,65 @@ interface SelRect { x: number; y: number; width: number; height: number }
 /** One hover-lookup bubble / pinned lookup card. */
 interface HoverHit { x: number; y: number; width: number; height: number; text: string; translated: string; tier: string }
 
+/** One deduplicated real-time subtitle entry captured during region watch mode. */
+interface WatchFeedItem {
+  id: string;
+  timestamp: string;
+  original: string;
+  translated: string;
+  key: string;
+}
+
+const MAX_WATCH_FEED_ITEMS = 30;
+
+function formatWatchTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function computeWatchHudPosition(
+  sel: SelRect | null,
+  vw: number,
+  vh: number,
+  collapsed: boolean,
+): { left: number; top: number; width: number } {
+  const margin = 12;
+  const width = Math.min(collapsed ? 276 : 344, Math.max(220, vw - margin * 2));
+  const estH = collapsed ? 46 : 276;
+  const clampLeft = (x: number) => Math.round(Math.max(margin, Math.min(vw - width - margin, x)));
+  const clampTop = (y: number) => Math.round(Math.max(margin, Math.min(vh - estH - margin, y)));
+
+  if (!sel || sel.width <= 0 || sel.height <= 0) {
+    return { left: clampLeft(vw - width - 16), top: clampTop(16), width };
+  }
+
+  // 1. Prefer right of watched selection
+  const rightX = sel.x + sel.width + 14;
+  if (rightX + width <= vw - margin) {
+    return { left: Math.round(rightX), top: clampTop(sel.y), width };
+  }
+  // 2. Otherwise left of watched selection
+  const leftX = sel.x - width - 14;
+  if (leftX >= margin) {
+    return { left: Math.round(leftX), top: clampTop(sel.y), width };
+  }
+  // 3. Otherwise above watched selection
+  const topY = sel.y - estH - 14;
+  if (topY >= margin) {
+    return { left: clampLeft(sel.x), top: Math.round(topY), width };
+  }
+  // 4. Otherwise below watched selection (clear of toolbar)
+  const bottomY = sel.y + sel.height + 96;
+  if (bottomY + estH <= vh - margin) {
+    return { left: clampLeft(sel.x + sel.width - width), top: Math.round(bottomY), width };
+  }
+  // 5. Fallback for fullscreen selection: top-right corner
+  return { left: clampLeft(vw - width - 16), top: clampTop(16), width };
+}
+
 type Phase =
   | 'idle'          // not open
   | 'selecting'     // invisible mask open, user drawing selection
@@ -465,11 +524,60 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   // every few seconds (game HP bars, live chat, streaming logs...). ──────────
   const [watchMode, setWatchMode] = useState(false);
   const watchModeRef = useRef(false);
+  const [watchPaused, setWatchPaused] = useState(false);
+  const watchPausedRef = useRef(false);
+  const [watchHudCollapsed, setWatchHudCollapsed] = useState(false);
+  const [watchFeed, setWatchFeed] = useState<WatchFeedItem[]>([]);
+  const [watchExported, setWatchExported] = useState(false);
+  const [watchCopiedId, setWatchCopiedId] = useState<string | null>(null);
   const watchTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const watchExportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const watchCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const watchFeedListRef = useRef<HTMLDivElement | null>(null);
+  const watchSeqRef = useRef(0);
   const watchTickBusyRef = useRef(false);
   // A tick requested while another is in flight is coalesced into a single follow-up
   const watchQuietFailuresRef = useRef(0);
   const lastWatchTextRef = useRef<string | null>(null);
+
+  const appendWatchFeedBlocks = useCallback((blocks: OverlayBlock[]) => {
+    if (!blocks || blocks.length === 0) return;
+    const now = Date.now();
+    const ts = formatWatchTime(now);
+    const candidates: Array<{ original: string; translated: string; key: string }> = [];
+    for (const b of blocks) {
+      const orig = (b.original || '').trim();
+      if (!orig) continue;
+      const trans = (!b.translationFailed && b.translated?.trim()) || orig;
+      const key = `${orig}::${trans}`;
+      candidates.push({ original: orig, translated: trans, key });
+    }
+    if (candidates.length === 0) return;
+    setWatchFeed((prev) => {
+      const seen = new Set(prev.map((item) => item.key));
+      const added: WatchFeedItem[] = [];
+      for (const c of candidates) {
+        if (seen.has(c.key)) continue;
+        seen.add(c.key);
+        watchSeqRef.current += 1;
+        added.push({
+          id: `watch_${watchSeqRef.current}_${now}`,
+          timestamp: ts,
+          original: c.original,
+          translated: c.translated,
+          key: c.key,
+        });
+      }
+      if (added.length === 0) return prev;
+      return [...prev, ...added].slice(-MAX_WATCH_FEED_ITEMS);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (watchHudCollapsed || watchFeed.length === 0) return;
+    const el = watchFeedListRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [watchFeed.length, watchHudCollapsed]);
 
   // ── Display mode: 'cover' = in-place translated cards over the original text
   // (default) | 'panel' = Youdao-style — keep the original text visible on
@@ -675,11 +783,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       processEpochRef.current += 1;
       hoverEpochRef.current += 1;
       watchModeRef.current = false;
+      watchPausedRef.current = false;
       if (feedbackToastTimerRef.current) clearTimeout(feedbackToastTimerRef.current);
       if (emptyNoticeTimerRef.current) clearTimeout(emptyNoticeTimerRef.current);
       if (actionToastTimerRef.current) clearTimeout(actionToastTimerRef.current);
       if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
       if (watchTimerRef.current) clearInterval(watchTimerRef.current);
+      if (watchExportTimerRef.current) clearTimeout(watchExportTimerRef.current);
+      if (watchCopyTimerRef.current) clearTimeout(watchCopyTimerRef.current);
     };
   }, []);
 
@@ -726,6 +837,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setOcrModalText(null);
       setPipelineDiagnostics({});
       setAltPreview(false);
+      setWatchFeed([]);
+      setWatchHudCollapsed(false);
+      setWatchExported(false);
+      setWatchCopiedId(null);
+      if (watchExportTimerRef.current) clearTimeout(watchExportTimerRef.current);
+      if (watchCopyTimerRef.current) clearTimeout(watchCopyTimerRef.current);
       if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
       processEpochRef.current += 1;
       stopWatch();
@@ -1822,6 +1939,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       });
       if (stale()) return;
       setOverlayResult((prev) => (prev ? { ...prev, blocks: updatedBlocks } : prev));
+      if (isWatch && watchModeRef.current) {
+        appendWatchFeedBlocks(updatedBlocks);
+      }
       setPipelineDiagnostics((prev) => ({ ...prev, translationMs: performance.now() - translationStartedAt }));
       setTranslatingProgress({ done: layout.blocks.length, total: layout.blocks.length });
       if (translatedCount < layout.blocks.length && !isWatch) {
@@ -2390,6 +2510,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setGlobalFontScale((prev) => Math.min(2.0, Math.max(0.6, +(prev - 0.1).toFixed(2))));
   }, []);
 
+  const handleZoomReset = useCallback(() => {
+    setGlobalFontScale(1.0);
+    showFeedback('🔤 字号已复位至 100%');
+  }, []);
+
   const handleSpeechActive = useCallback(() => {
     if (!overlayResult || overlayResult.blocks.length === 0) return;
 
@@ -2552,7 +2677,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   // ── Region watch: refresh the pinned region on an interval ─────────────────
   const stopWatch = useCallback(() => {
     watchModeRef.current = false;
+    watchPausedRef.current = false;
     setWatchMode(false);
+    setWatchPaused(false);
+    setWatchExported(false);
     if (watchTimerRef.current) {
       clearInterval(watchTimerRef.current);
       watchTimerRef.current = null;
@@ -2562,14 +2690,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   }, []);
 
   const runWatchTick = useCallback(async () => {
-    if (!watchModeRef.current || watchTickBusyRef.current) return;
+    if (!watchModeRef.current || watchPausedRef.current || watchTickBusyRef.current) return;
     if (!LAST_SELECTION) return;
     watchTickBusyRef.current = true;
     // A poll without a frame change must not cancel translations still running
     // for this region. Invalidate them only when a replacement layout is ready.
     const epoch = processEpochRef.current;
     const ocrStartedAt = performance.now();
-    const isCurrentWatch = () => watchModeRef.current && mountedRef.current && epoch === processEpochRef.current;
+    const isCurrentWatch = () =>
+      watchModeRef.current && !watchPausedRef.current && mountedRef.current && epoch === processEpochRef.current;
     try {
       const vw = typeof window !== 'undefined' ? window.innerWidth : undefined;
       const vh = typeof window !== 'undefined' ? window.innerHeight : undefined;
@@ -2642,7 +2771,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
     watchModeRef.current = true;
+    watchPausedRef.current = false;
     setWatchMode(true);
+    setWatchPaused(false);
+    setWatchHudCollapsed(false);
+    setWatchExported(false);
+    setWatchFeed([]);
     lastWatchTextRef.current = overlayResult
       ? JSON.stringify(overlayResult.blocks.map((b) => [
           b.original,
@@ -2658,10 +2792,66 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     // 定时器由下方 useEffect 统一创建，watchIntervalMs 变化时自动按新间隔重建
   }, [phase, overlayResult, runWatchTick, stopWatch, watchIntervalSec]);
 
-  // 监控定时器统一在此管理：开启监控时启动，关闭时清理；
+  const toggleWatchPause = useCallback(() => {
+    if (!watchModeRef.current) return;
+    const nextPaused = !watchPausedRef.current;
+    watchPausedRef.current = nextPaused;
+    setWatchPaused(nextPaused);
+    if (nextPaused) {
+      if (watchTimerRef.current) {
+        clearInterval(watchTimerRef.current);
+        watchTimerRef.current = null;
+      }
+      showFeedback('⏸ 区域监控已暂停（保持监控态）');
+    } else {
+      showFeedback('▶ 区域监控已继续');
+      void runWatchTick();
+    }
+  }, [runWatchTick]);
+
+  const handleCopyWatchItem = useCallback((item: WatchFeedItem) => {
+    void copyTextSafely(item.translated || item.original, '📋 已复制该条监控记录');
+    setWatchCopiedId(item.id);
+    if (watchCopyTimerRef.current) clearTimeout(watchCopyTimerRef.current);
+    watchCopyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setWatchCopiedId(null);
+    }, 1500);
+  }, [copyTextSafely]);
+
+  const handleExportWatchLog = useCallback(async () => {
+    if (watchFeed.length === 0) {
+      showFeedback('⚠️ 当前监控流暂无可导出记录');
+      return;
+    }
+    const mdLines = [
+      '# 猫步区域监控日志',
+      '',
+      `- 导出时间：${new Date().toLocaleString()}`,
+      `- 刷新间隔：${watchIntervalSec}s`,
+      `- 记录条数：${watchFeed.length}`,
+      '',
+      ...watchFeed.map(
+        (item, idx) => `${idx + 1}. **[${item.timestamp}]** ${item.translated}\n   > ${item.original}`,
+      ),
+    ];
+    await copyTextSafely(mdLines.join('\n'), '✅ 已复制 Markdown 监控日志到剪贴板');
+    setWatchExported(true);
+    if (watchExportTimerRef.current) clearTimeout(watchExportTimerRef.current);
+    watchExportTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setWatchExported(false);
+    }, 2200);
+  }, [watchFeed, watchIntervalSec, copyTextSafely]);
+
+  const handleClearWatchFeed = useCallback(() => {
+    setWatchFeed([]);
+    setWatchExported(false);
+    showFeedback('🧹 已清空监控实时流');
+  }, []);
+
+  // 监控定时器统一在此管理：开启监控时启动，关闭或暂停时清理；
   // 设置页修改刷新间隔后运行中的定时器立即热更新，无需关掉重开。
   useEffect(() => {
-    if (!watchMode) return;
+    if (!watchMode || watchPaused) return;
     watchTimerRef.current = setInterval(() => {
       runWatchTick();
     }, watchIntervalMs);
@@ -2669,7 +2859,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       if (watchTimerRef.current) clearInterval(watchTimerRef.current);
       watchTimerRef.current = null;
     };
-  }, [watchMode, watchIntervalMs, runWatchTick]);
+  }, [watchMode, watchPaused, watchIntervalMs, runWatchTick]);
 
   // Youdao-style display mode toggle (persisted; M key shortcut)
   const toggleDisplayMode = useCallback(() => {
@@ -3476,6 +3666,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           fontScale={globalFontScale}
           onZoomIn={handleZoomIn}
           onZoomOut={handleZoomOut}
+          onZoomReset={handleZoomReset}
           onToolbarSizeChange={setToolbarSize}
           onReAdjust={
             phase === 'overlay' && overlayResult
@@ -3768,20 +3959,205 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         </div>
       )}
 
-      {/* ── Region-watch live indicator ─────────────────────────────────────── */}
-      {phase === 'overlay' && watchMode && !translatingProgress && (
-        <div className="absolute bottom-10 left-1/2 -translate-x-1/2 z-[240] pointer-events-none animate-fade-in">
-          <div className="overlay-vision-pill flex items-center gap-2.5 rounded-full px-4 py-1.5" style={{ color: 'var(--ok)' }}>
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
-            </span>
-            <span className="text-xs font-bold font-mono">
-              🔄 区域监控中 · 每 {watchIntervalSec}s 自动重译
-            </span>
-          </div>
-        </div>
-      )}
+      {/* ── 🔴 区域监控实时字幕流 HUD（Liquid Glass 可折叠悬浮窗，避开选区） ── */}
+      {phase === 'overlay' && watchMode && (() => {
+        const hudPos = computeWatchHudPosition(effectiveRect || LAST_SELECTION, vw, vh, watchHudCollapsed);
+        return (
+          <aside
+            data-testid="overlay-watch-hud"
+            data-watch-paused={watchPaused ? 'true' : 'false'}
+            data-collapsed={watchHudCollapsed ? 'true' : 'false'}
+            className="overlay-toolbar vision-modal-shell animate-fade-in absolute z-[245] flex flex-col overflow-hidden rounded-2xl pointer-events-auto select-none"
+            style={{
+              left: hudPos.left,
+              top: hudPos.top,
+              width: hudPos.width,
+              maxHeight: watchHudCollapsed ? 52 : Math.min(340, Math.max(180, vh - 32)),
+              color: 'var(--g-text-1)',
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseUp={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.stopPropagation()}
+          >
+            {/* HUD 顶栏：呼吸红点 + 状态/间隔 + 暂停继续 + 折叠 */}
+            <div
+              className="flex items-center justify-between gap-2 px-3 py-2 border-b shrink-0"
+              style={{
+                borderColor: watchHudCollapsed ? 'transparent' : 'var(--g-hairline)',
+                background: 'var(--g-surface-2)',
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                  {!watchPaused && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                      watchPaused
+                        ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]'
+                        : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.75)]'
+                    }`}
+                  />
+                </span>
+                <span className="text-[11px] font-bold tracking-tight truncate">
+                  {watchPaused ? '监控已暂停' : '区域监控中'}
+                </span>
+                <span
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded-full border shrink-0 tabular-nums"
+                  style={{
+                    background: 'var(--g-surface-3)',
+                    borderColor: 'var(--g-border)',
+                    color: 'var(--g-text-2)',
+                  }}
+                >
+                  {watchIntervalSec}s · {watchFeed.length}/{MAX_WATCH_FEED_ITEMS}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  data-testid="watch-pause-toggle"
+                  onClick={toggleWatchPause}
+                  className="lg-btn !px-2 !py-0.5 !rounded-full text-[10px] font-semibold cursor-pointer whitespace-nowrap transition-all"
+                  style={
+                    watchPaused
+                      ? {
+                          background: 'rgba(16, 185, 129, 0.16)',
+                          borderColor: 'rgba(16, 185, 129, 0.45)',
+                          color: isLight ? '#047857' : '#34d399',
+                        }
+                      : {
+                          background: 'rgba(244, 63, 94, 0.12)',
+                          borderColor: 'rgba(244, 63, 94, 0.35)',
+                          color: isLight ? '#be123c' : '#fb7185',
+                        }
+                  }
+                  title={watchPaused ? '继续监控轮询' : '暂停轮询（保留监控态与字幕流）'}
+                >
+                  {watchPaused ? '▶ 继续' : '⏸ 暂停'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="watch-hud-collapse-btn"
+                  onClick={() => setWatchHudCollapsed((prev) => !prev)}
+                  className="lg-btn lg-btn-ghost !px-1.5 !py-0.5 !rounded-full text-[10px] cursor-pointer"
+                  title={watchHudCollapsed ? '展开实时字幕流' : '折叠实时字幕流'}
+                  aria-label={watchHudCollapsed ? '展开监控 HUD' : '折叠监控 HUD'}
+                >
+                  {watchHudCollapsed ? '▾' : '▴'}
+                </button>
+              </div>
+            </div>
+
+            {/* 滚动去重实时变化流 */}
+            {!watchHudCollapsed && (
+              <>
+                <div
+                  ref={watchFeedListRef}
+                  data-testid="watch-feed-list"
+                  className="flex-1 min-h-0 max-h-[210px] overflow-y-auto scrollbar-thin px-2.5 py-2 space-y-1.5"
+                >
+                  {watchFeed.length === 0 ? (
+                    <div
+                      className="py-5 px-3 text-center text-[11px] rounded-xl border border-dashed"
+                      style={{ borderColor: 'var(--g-border)', color: 'var(--g-text-3)' }}
+                    >
+                      等待监控选区文字变化（自动去重，最多保留 {MAX_WATCH_FEED_ITEMS} 条）…
+                    </div>
+                  ) : (
+                    watchFeed.map((item) => {
+                      const copied = watchCopiedId === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          data-testid="watch-feed-item"
+                          onClick={() => handleCopyWatchItem(item)}
+                          className="w-full text-left px-2.5 py-1.5 rounded-xl border transition-all cursor-pointer group hover:border-[var(--accent-border)]"
+                          style={{
+                            background: copied ? 'var(--accent-soft)' : 'var(--g-surface-1)',
+                            borderColor: copied ? 'var(--accent-border)' : 'var(--g-hairline)',
+                          }}
+                          title="点击复制该条译文"
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-0.5">
+                            <span
+                              className="text-[9.5px] font-mono tabular-nums px-1.5 py-0.5 rounded-md"
+                              style={{ background: 'var(--g-surface-3)', color: 'var(--g-text-3)' }}
+                            >
+                              {item.timestamp}
+                            </span>
+                            <span
+                              className="text-[9.5px] font-medium transition-opacity"
+                              style={{ color: copied ? 'var(--accent-text)' : 'var(--g-text-3)', opacity: copied ? 1 : 0.75 }}
+                            >
+                              {copied ? '✓ 已复制' : '点击复制'}
+                            </span>
+                          </div>
+                          <div
+                            className="text-[10.5px] font-mono leading-snug break-words"
+                            style={{ color: 'var(--g-text-3)' }}
+                          >
+                            {item.original}
+                          </div>
+                          <div
+                            className="text-[12px] font-semibold leading-snug break-words mt-0.5"
+                            style={{ color: 'var(--g-text-1)' }}
+                          >
+                            → {item.translated}
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* 底栏操作：导出监控日志 + 清空流 */}
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 border-t shrink-0"
+                  style={{ borderColor: 'var(--g-hairline)', background: 'var(--g-surface-2)' }}
+                >
+                  <button
+                    type="button"
+                    data-testid="watch-export-log-btn"
+                    disabled={watchFeed.length === 0}
+                    onClick={() => void handleExportWatchLog()}
+                    className="lg-btn !px-2.5 !py-1 !rounded-full text-[10.5px] font-semibold cursor-pointer disabled:opacity-40 transition-all"
+                    style={
+                      watchExported
+                        ? {
+                            background: 'rgba(16, 185, 129, 0.16)',
+                            borderColor: 'rgba(16, 185, 129, 0.45)',
+                            color: isLight ? '#047857' : '#34d399',
+                          }
+                        : {
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }
+                    }
+                    title="导出并复制 Markdown 时间轴监控日志"
+                  >
+                    {watchExported ? '✓ 已导出日志' : '📤 导出监控日志'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="watch-clear-feed-btn"
+                    disabled={watchFeed.length === 0}
+                    onClick={handleClearWatchFeed}
+                    className="lg-btn lg-btn-ghost !px-2 !py-1 !rounded-full text-[10.5px] font-medium cursor-pointer disabled:opacity-40 hover:text-rose-500 transition-colors"
+                    title="清空当前监控变化流"
+                  >
+                    清空流
+                  </button>
+                </div>
+              </>
+            )}
+          </aside>
+        );
+      })()}
 
       {/* ── Stage-2 non-blocking progress chip (translations streaming in) ────── */}
       {phase === 'overlay' && translatingProgress && (
@@ -4187,6 +4563,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             }}
             onSwitchMode={() => toggleDisplayModeRef.current()}
             onExportImage={() => void exportOverlayImage()}
+            onStarAllFeedback={(msg) => showFeedback(msg)}
             onAskAi={(source, translation) => {
               window.dispatchEvent(
                 new CustomEvent('catwalk:ask-ai', {
