@@ -1,28 +1,108 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  AlertCircle, ArrowDown, ArrowUp, Eye, EyeOff, RotateCcw, Save, CheckCircle2,
-  Camera, Zap, Bot, BookOpen, Sliders, Sparkles, ShieldCheck, Globe, Palette,
-  Sun, Moon, Monitor, Plus, Trash2, Edit3, Search, Download, Upload, X,
+  BookOpen, Sparkles, Plus, Trash2, Edit3, Search, Download, Upload, X,
   FileSpreadsheet, Copy, Check, Type, Languages, Tag, FileText, WifiOff,
-  HardDriveDownload, CloudUpload,
+  HardDriveDownload, CopyPlus, Layers,
 } from 'lucide-react';
 import { useSettingsStore } from '../../../stores/useSettingsStore';
 import { useAppTheme } from '../../../hooks/useAppTheme';
 import { GlassSelect } from '../../Common/GlassSelect';
 import { GeneralDictCard } from './GeneralDictCard';
 import {
-  cmdGetOcrEngineStatus, cmdFetchLlmModels, cmdOfflineStatus, cmdOfflineInstall,
-  cmdOfflineUninstall, cmdGetAutoStart, cmdSetAutoStart,
+  cmdOfflineStatus, cmdOfflineInstall, cmdOfflineUninstall,
 } from '../../../services/tauri';
-import { normalizeHotkeyForCompare } from '../../../services/hotkeys';
 import type { OfflineEngineStatus } from '../../../services/tauri';
-import type {
-  LlmConfig, OcrEngineStatus, ThemeMode, FontFamilyOption, FontSizeOption, CustomDictItem,
-} from '../../../services/types';
+import type { CustomDictItem, PresetDicts } from '../../../services/types';
+import { OcrModelsCard } from '../OcrModelsCard';
 
-const isTestEnv = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
-const PRESET_DICTS_DATA: Record<string, { title: string; desc: string; terms: Record<string, string> }> = {
+type PresetDictKey = keyof PresetDicts;
+type GlobalSearchScope = 'all' | PresetDictKey | 'custom';
+
+interface PresetDictMeta {
+  id: PresetDictKey;
+  keyt: PresetDictKey;
+  shortLabel: string;
+  categoryLabel: string;
+  title: string;
+  desc: string;
+  icon: string;
+  badgeLight: string;
+  badgeDark: string;
+}
+
+const PRESET_DICT_META: readonly PresetDictMeta[] = [
+  {
+    id: 'blender',
+    keyt: 'blender',
+    shortLabel: 'Blender',
+    categoryLabel: 'Blender',
+    title: 'Blender 材质与节点词库',
+    desc: 'Principled BSDF、Subsurface Scattering、Emission 等 31+ 核心节点',
+    icon: '🧊',
+    badgeLight: 'bg-orange-50 text-orange-700 border-orange-200',
+    badgeDark: 'bg-orange-500/15 text-orange-300 border-orange-400/30',
+  },
+  {
+    id: 'substance',
+    keyt: 'substance',
+    shortLabel: 'Substance',
+    categoryLabel: 'Substance',
+    title: 'Substance Painter 词库',
+    desc: 'Height Range、AO 混合模式、Curvature 等 18+ 贴图绘制术语',
+    icon: '🎨',
+    badgeLight: 'bg-rose-50 text-rose-700 border-rose-200',
+    badgeDark: 'bg-rose-500/15 text-rose-300 border-rose-400/30',
+  },
+  {
+    id: 'unity',
+    keyt: 'unity',
+    shortLabel: 'Unity',
+    categoryLabel: 'Unity',
+    title: 'Unity 引擎词库',
+    desc: 'NavMesh Surface、Rigidbody、Skinned Mesh Renderer 等 15+ 组件属性',
+    icon: '🎮',
+    badgeLight: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    badgeDark: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30',
+  },
+  {
+    id: 'unreal',
+    keyt: 'unreal',
+    shortLabel: 'Unreal',
+    categoryLabel: 'Unreal Engine',
+    title: 'Unreal Engine 5 词库',
+    desc: 'Nanite、Lumen、Virtual Shadow Map 等 24+ 次时代渲染管线术语',
+    icon: '⚡',
+    badgeLight: 'bg-sky-50 text-sky-700 border-sky-200',
+    badgeDark: 'bg-sky-500/15 text-sky-300 border-sky-400/30',
+  },
+  {
+    id: 'maya',
+    keyt: 'maya',
+    shortLabel: 'Maya',
+    categoryLabel: 'Maya',
+    title: 'Autodesk Maya 词库',
+    desc: 'Bifrost、XGen、Arnold 渲染与程序化建模 17+ 术语',
+    icon: '🧩',
+    badgeLight: 'bg-teal-50 text-teal-700 border-teal-200',
+    badgeDark: 'bg-teal-500/15 text-teal-300 border-teal-400/30',
+  },
+  {
+    id: 'houdini',
+    keyt: 'houdini',
+    shortLabel: 'Houdini',
+    categoryLabel: 'Houdini',
+    title: 'Houdini 程序化词库',
+    desc: 'SOP/DOP 层级、VEX 表达式、FLIP 解算等 16+ 节点术语',
+    icon: '🌀',
+    badgeLight: 'bg-violet-50 text-violet-700 border-violet-200',
+    badgeDark: 'bg-violet-500/15 text-violet-300 border-violet-400/30',
+  },
+];
+
+const QUICK_SEARCH_HINTS = ['Principled BSDF', 'Subsurface', 'Nanite', 'Bifrost', 'Vellum', 'NavMesh'];
+
+const PRESET_DICTS_DATA: Record<PresetDictKey, { title: string; desc: string; terms: Record<string, string> }> = {
   blender: {
     title: 'Blender 材质与节点词库',
     desc: '3D/CG 节点、Shader 着色器与材质术语',
@@ -181,9 +261,33 @@ const PRESET_DICTS_DATA: Record<string, { title: string; desc: string; terms: Re
     }
   }
 };
-import { OcrModelsCard } from '../OcrModelsCard';
 
-/** 专业词库：六个预置 DCC 词库浏览、自定义词条 CRUD(CSV 导入导出)、离线词条引擎、OCR 模型。
+interface UnifiedSearchEntry {
+  uid: string;
+  source: PresetDictKey | 'custom';
+  softwareLabel: string;
+  icon: string;
+  categoryLabel: string;
+  badgeLight: string;
+  badgeDark: string;
+  original: string;
+  translated: string;
+  note?: string;
+  enabled: boolean;
+  customItem?: CustomDictItem;
+}
+
+const safeCopyText = (text: string) => {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard.writeText(text);
+    }
+  } catch {
+    // 忽略无剪贴板权限环境异常
+  }
+};
+
+/** 专业词库：六个预置 DCC 词库跨库联合检索、自定义词条 CRUD(CSV 导入导出)、离线词条引擎、OCR 模型。
  * 自定义词条同时作为「术语强制表」参与全部翻译:精确命中直接出结果,未命中时注入 LLM 强制约束。 */
 export const DictsPanel: React.FC = () => {
   const { isLight } = useAppTheme();
@@ -194,18 +298,20 @@ export const DictsPanel: React.FC = () => {
     updateCustomDictItem,
     deleteCustomDictItem,
     importCustomDictItems,
-    setOfflineModelInstalled,
-    setOfflineModelEnabled,
     installOfflineModel,
     uninstallOfflineModel,
-    setActiveOfflineModel,
     setAutoDetectPreset,
-} = useSettingsStore();
+  } = useSettingsStore();
+
+  // 跨库联合检索台状态
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [globalSearchScope, setGlobalSearchScope] = useState<GlobalSearchScope>('all');
+  const [recentlyClonedKey, setRecentlyClonedKey] = useState<string | null>(null);
 
   // 词库浏览与自定义词条 CRUD 状态
-  const [presetViewerDictKey, setPresetViewerDictKey] = useState<string | null>(null);
+  const [presetViewerDictKey, setPresetViewerDictKey] = useState<PresetDictKey | null>(null);
   const [presetSearchQuery, setPresetSearchQuery] = useState('');
-  
+
   const [customSearchQuery, setCustomSearchQuery] = useState('');
   const [showAddEditModal, setShowAddEditModal] = useState(false);
   const [editingCustomItem, setEditingCustomItem] = useState<CustomDictItem | null>(null);
@@ -229,6 +335,100 @@ export const DictsPanel: React.FC = () => {
       .catch((err) => { if (!cancelled) setOfflineError(`读取离线引擎状态失败：${String(err)}`); });
     return () => { cancelled = true; };
   }, []);
+
+  const customItems = settings.customDictItems || [];
+
+  // 已自定义原词快速查找表（用于判断内置词条是否已被克隆覆写）
+  const customByLowerOriginal = useMemo(() => {
+    const map = new Map<string, CustomDictItem>();
+    for (const item of customItems) {
+      map.set(item.original.trim().toLowerCase(), item);
+    }
+    return map;
+  }, [customItems]);
+
+  // 构建 6 大内置 DCC 词库 + 自定义词典统一索引
+  const unifiedEntries = useMemo<UnifiedSearchEntry[]>(() => {
+    const list: UnifiedSearchEntry[] = [];
+    for (const item of customItems) {
+      list.push({
+        uid: `custom:${item.id}`,
+        source: 'custom',
+        softwareLabel: '自定义',
+        icon: '✨',
+        categoryLabel: item.category || '通用CG',
+        badgeLight: 'bg-blue-50 text-blue-700 border-blue-200',
+        badgeDark: 'bg-blue-500/15 text-blue-300 border-blue-400/30',
+        original: item.original,
+        translated: item.translated,
+        note: item.note,
+        enabled: true,
+        customItem: item,
+      });
+    }
+    for (const meta of PRESET_DICT_META) {
+      const terms = PRESET_DICTS_DATA[meta.keyt]?.terms || {};
+      const enabled = !!settings.presetDicts[meta.keyt];
+      for (const [orig, trans] of Object.entries(terms)) {
+        list.push({
+          uid: `${meta.keyt}:${orig}`,
+          source: meta.keyt,
+          softwareLabel: meta.shortLabel,
+          icon: meta.icon,
+          categoryLabel: meta.categoryLabel,
+          badgeLight: meta.badgeLight,
+          badgeDark: meta.badgeDark,
+          original: orig,
+          translated: trans,
+          enabled,
+        });
+      }
+    }
+    return list;
+  }, [customItems, settings.presetDicts]);
+
+  const trimmedGlobalQuery = globalSearchQuery.trim().toLowerCase();
+
+  const globalSearchMatches = useMemo(() => {
+    if (!trimmedGlobalQuery && globalSearchScope === 'all') return [];
+    return unifiedEntries.filter((entry) => {
+      if (globalSearchScope !== 'all' && entry.source !== globalSearchScope) return false;
+      if (!trimmedGlobalQuery) return true;
+      return (
+        entry.original.toLowerCase().includes(trimmedGlobalQuery) ||
+        entry.translated.toLowerCase().includes(trimmedGlobalQuery) ||
+        entry.softwareLabel.toLowerCase().includes(trimmedGlobalQuery) ||
+        (entry.note && entry.note.toLowerCase().includes(trimmedGlobalQuery))
+      );
+    });
+  }, [unifiedEntries, trimmedGlobalQuery, globalSearchScope]);
+
+  const enabledPresetCount = PRESET_DICT_META.filter((d) => !!settings.presetDicts[d.keyt]).length;
+
+  const handleToggleAllPresets = (enabled: boolean) => {
+    for (const meta of PRESET_DICT_META) {
+      setPresetDictToggle(meta.keyt, enabled);
+    }
+  };
+
+  const handleClonePresetTerm = (original: string, translated: string, categoryLabel: string, sourceLabel: string) => {
+    const existing = customByLowerOriginal.get(original.trim().toLowerCase());
+    if (existing) {
+      openEditModal(existing);
+      return;
+    }
+    addCustomDictItem({
+      original,
+      translated,
+      category: categoryLabel,
+      note: `克隆自内置 ${sourceLabel} 词库（可自由微调覆盖）`,
+    });
+    const key = `${sourceLabel}:${original}`;
+    setRecentlyClonedKey(key);
+    setTimeout(() => {
+      setRecentlyClonedKey((prev) => (prev === key ? null : prev));
+    }, 1800);
+  };
 
   const handleOfflineInstall = async () => {
     setOfflineError(null);
@@ -262,9 +462,9 @@ export const DictsPanel: React.FC = () => {
     }
   };
 
-  const openAddModal = () => {
+  const openAddModal = (prefillOriginal = '') => {
     setEditingCustomItem(null);
-    setFormOriginal('');
+    setFormOriginal(prefillOriginal);
     setFormTranslated('');
     setFormCategory('通用CG');
     setFormNote('');
@@ -304,11 +504,10 @@ export const DictsPanel: React.FC = () => {
   };
 
   const handleExportCsv = () => {
-    const items = settings.customDictItems || [];
-    if (items.length === 0) return;
+    if (customItems.length === 0) return;
     const csvLines = [
       '原词,译文,分类,备注',
-      ...items.map(i => `"${i.original}","${i.translated}","${i.category || '通用CG'}","${i.note || ''}"`)
+      ...customItems.map(i => `"${i.original}","${i.translated}","${i.category || '通用CG'}","${i.note || ''}"`)
     ];
     const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -350,6 +549,28 @@ export const DictsPanel: React.FC = () => {
     e.target.value = '';
   };
 
+  const glassSubSurface = isLight
+    ? 'bg-white/75 border-slate-200/90 hover:border-slate-300/90 shadow-2xs'
+    : 'bg-white/[0.035] border-white/[0.09] hover:border-white/[0.16] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]';
+
+  const glassInputCls = isLight
+    ? 'bg-white/85 border-slate-200/90 text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)]'
+    : 'bg-white/[0.05] border-white/[0.12] text-zinc-100 placeholder:text-zinc-500 focus:bg-white/[0.08] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)]';
+
+  const filterScopes: { key: GlobalSearchScope; label: string; icon?: string }[] = [
+    { key: 'all', label: '全部' },
+    { key: 'blender', label: 'Blender', icon: '🧊' },
+    { key: 'substance', label: 'Substance', icon: '🎨' },
+    { key: 'unity', label: 'Unity', icon: '🎮' },
+    { key: 'unreal', label: 'Unreal', icon: '⚡' },
+    { key: 'maya', label: 'Maya', icon: '🧩' },
+    { key: 'houdini', label: 'Houdini', icon: '🌀' },
+    { key: 'custom', label: '自定义', icon: '✨' },
+  ];
+
+  const showSearchResults = trimmedGlobalQuery.length > 0 || globalSearchScope !== 'all';
+  const visibleMatches = globalSearchMatches.slice(0, 60);
+
   return (
     <>
         <div className="space-y-6 animate-in fade-in duration-150">
@@ -360,12 +581,12 @@ export const DictsPanel: React.FC = () => {
           <div className={`settings-glass-card p-5 space-y-3.5 ${
             isLight ? 'text-slate-800' : 'text-zinc-100'
           }`}>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b pb-2.5 border-slate-200 dark:border-white/10">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b pb-2.5 border-slate-200/80 dark:border-white/10">
               <div>
                 <div className={`flex items-center space-x-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
                   <WifiOff className="h-4 w-4 text-amber-500" />
                   <span>离线词库引擎 (内置，断网可用)</span>
-                  <span className={`text-[10px] font-mono px-2 py-0.2 rounded-full font-bold border ${
+                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold border ${
                     offlineEngineStatus?.installed
                       ? (isLight ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30')
                       : (isLight ? 'bg-slate-100 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/15')
@@ -384,8 +605,8 @@ export const DictsPanel: React.FC = () => {
             <div
               className={`flex items-center justify-between rounded-xl p-3.5 border transition-all ${
                 offlineEngineStatus?.installed
-                  ? (isLight ? 'bg-emerald-50/80 border-emerald-300' : 'bg-zinc-950/70 border-emerald-500/30')
-                  : (isLight ? 'bg-white border-slate-200 hover:border-slate-300' : 'bg-zinc-950/40 border-white/[0.06] hover:border-white/15')
+                  ? (isLight ? 'bg-emerald-50/75 border-emerald-300/90' : 'bg-emerald-500/[0.08] border-emerald-400/30')
+                  : glassSubSurface
               }`}
             >
               <div className="flex items-center space-x-3 min-w-0 flex-1 pr-2">
@@ -395,9 +616,14 @@ export const DictsPanel: React.FC = () => {
                     <span className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
                       {offlineEngineStatus?.modelName || '离线词条引擎 v1'}
                     </span>
-                    <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border font-semibold ${
-                      isLight ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-blue-500/20 text-blue-300 border-blue-400/30'
-                    }`}>
+                    <span
+                      className="text-[9px] font-mono px-1.5 py-0.5 rounded border font-semibold"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }}
+                    >
                       确定性词库对译
                     </span>
                   </div>
@@ -431,7 +657,8 @@ export const DictsPanel: React.FC = () => {
                     type="button"
                     onClick={handleOfflineInstall}
                     disabled={offlineBusy}
-                    className="flex items-center space-x-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-[11px] px-3 py-1.5 rounded-xl shadow-xs transition cursor-pointer active:scale-95"
+                    className="flex items-center space-x-1 disabled:opacity-50 text-white font-bold text-[11px] px-3 py-1.5 rounded-xl shadow-xs transition cursor-pointer active:scale-95"
+                    style={{ background: 'var(--accent)' }}
                   >
                     <HardDriveDownload className="h-3.5 w-3.5" />
                     <span>{offlineBusy ? '安装中...' : '安装 (内置, 即装即用)'}</span>
@@ -442,53 +669,364 @@ export const DictsPanel: React.FC = () => {
             {offlineError && <p role="alert" className="text-xs text-rose-500">{offlineError}</p>}
           </div>
 
-          {/* 1. 内置 6 套 CG/3D 软件专属词库 */}
-          <div className={`settings-glass-card p-5 space-y-4 ${
-            isLight ? 'text-slate-800' : 'text-zinc-100'
-          }`}>
-            <div className="flex items-center justify-between">
+          {/* 0.5 🔍 六大 CG 词库跨库联合检索台 */}
+          <div
+            data-testid="dicts-global-search-card"
+            className={`settings-glass-card p-5 space-y-3.5 ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <div className={`flex items-center space-x-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
-                  <BookOpen className="h-4 w-4 text-emerald-500" />
-                  <span>系统内置专业词库 (6 套核心 CG 引擎已激活)</span>
+                  <Layers className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+                  <span>六大 CG 词库跨库联合检索台</span>
+                  <span
+                    className="text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold"
+                    style={{
+                      background: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }}
+                  >
+                    {unifiedEntries.length} 条联合索引
+                  </span>
                 </div>
-                <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  划词翻译与对译引擎将优先检索命中的专业术语。点击“浏览词条”可检索内置映射表。
+                <p className={`mt-0.5 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  输入英文或中文跨 6 套内置 DCC 词库与个人自定义词典秒级检索；支持一键复制或克隆至自定义词典覆盖微调。
                 </p>
               </div>
             </div>
 
+            {/* 统一搜索框 */}
+            <div className="relative">
+              <Search className={`absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 ${
+                isLight ? 'text-slate-400' : 'text-zinc-400'
+              }`} />
+              <input
+                type="text"
+                data-testid="dicts-global-search-input"
+                value={globalSearchQuery}
+                onChange={(e) => setGlobalSearchQuery(e.target.value)}
+                placeholder="跨库秒搜中英文术语（例如：Subsurface、Nanite、次表面、VEX、蓝图）..."
+                className={`w-full pl-10 pr-9 py-2 rounded-xl text-xs border outline-none transition ${glassInputCls}`}
+              />
+              {globalSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setGlobalSearchQuery('')}
+                  className={`absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg transition cursor-pointer ${
+                    isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-700' : 'text-zinc-400 hover:bg-white/10 hover:text-white'
+                  }`}
+                  title="清空搜索词"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* 软件过滤胶囊 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {filterScopes.map((scope) => {
+                const isActive = globalSearchScope === scope.key;
+                return (
+                  <button
+                    key={scope.key}
+                    type="button"
+                    data-testid={`dicts-filter-${scope.key}`}
+                    onClick={() => setGlobalSearchScope(scope.key)}
+                    style={
+                      isActive
+                        ? {
+                            background: 'var(--accent)',
+                            borderColor: 'var(--accent)',
+                            color: '#ffffff',
+                          }
+                        : undefined
+                    }
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer flex items-center gap-1 ${
+                      isActive
+                        ? 'shadow-xs'
+                        : isLight
+                          ? 'bg-white/75 border-slate-200/90 text-slate-600 hover:bg-white hover:border-slate-300'
+                          : 'bg-white/[0.04] border-white/[0.1] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+                    }`}
+                  >
+                    {scope.icon && <span className="text-[10px] leading-none">{scope.icon}</span>}
+                    <span>{scope.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 检索结果或热门快捷词提示 */}
+            {!showSearchResults ? (
+              <div className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-[11px] ${
+                isLight ? 'bg-white/60 border-slate-200/80 text-slate-500' : 'bg-white/[0.025] border-white/[0.08] text-zinc-400'
+              }`}>
+                <span className="font-medium shrink-0">试试秒搜：</span>
+                {QUICK_SEARCH_HINTS.map((hint) => (
+                  <button
+                    key={hint}
+                    type="button"
+                    onClick={() => setGlobalSearchQuery(hint)}
+                    className={`px-2 py-0.5 rounded-lg border font-mono text-[10.5px] transition cursor-pointer ${
+                      isLight
+                        ? 'bg-white border-slate-200 text-slate-700 hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]'
+                        : 'bg-white/[0.05] border-white/10 text-zinc-200 hover:bg-white/[0.1] hover:border-[var(--accent-border)]'
+                    }`}
+                  >
+                    {hint}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className={isLight ? 'text-slate-500' : 'text-zinc-400'}>
+                    命中 <strong className={isLight ? 'text-slate-800' : 'text-white'}>{globalSearchMatches.length}</strong> 条术语
+                    {globalSearchMatches.length > visibleMatches.length && `（仅展示前 ${visibleMatches.length} 条）`}
+                  </span>
+                  {globalSearchScope !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setGlobalSearchScope('all')}
+                      className="text-[11px] font-medium cursor-pointer hover:underline"
+                      style={{ color: 'var(--accent-text)' }}
+                    >
+                      查看全部软件
+                    </button>
+                  )}
+                </div>
+
+                {visibleMatches.length === 0 ? (
+                  <div className={`rounded-xl border border-dashed p-5 text-center space-y-2 ${
+                    isLight ? 'bg-white/50 border-slate-300 text-slate-500' : 'bg-white/[0.02] border-white/10 text-zinc-400'
+                  }`}>
+                    <p className="text-xs">未在当前筛选范围内找到匹配的术语</p>
+                    {globalSearchQuery.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => openAddModal(globalSearchQuery.trim())}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-[11px] font-semibold text-white cursor-pointer transition active:scale-95"
+                        style={{ background: 'var(--accent)' }}
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>将「{globalSearchQuery.trim()}」添加至自定义词典</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-[280px] overflow-y-auto scrollbar-thin pr-1">
+                    {visibleMatches.map((entry) => {
+                      const existingCustom =
+                        entry.source !== 'custom'
+                          ? customByLowerOriginal.get(entry.original.trim().toLowerCase())
+                          : undefined;
+                      const cloneKey = `${entry.softwareLabel}:${entry.original}`;
+                      const isJustCloned = recentlyClonedKey === cloneKey;
+
+                      return (
+                        <div
+                          key={entry.uid}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs transition ${glassSubSurface}`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border shrink-0 flex items-center gap-1 ${
+                                isLight ? entry.badgeLight : entry.badgeDark
+                              }`}
+                            >
+                              <span>{entry.icon}</span>
+                              <span>{entry.softwareLabel}</span>
+                            </span>
+
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                              <span className={`font-mono font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                                {entry.original}
+                              </span>
+                              <span className={isLight ? 'text-slate-400' : 'text-zinc-500'}>➔</span>
+                              <span
+                                className="font-semibold truncate"
+                                style={{ color: 'var(--accent-text)' }}
+                              >
+                                {entry.translated}
+                              </span>
+                              {!entry.enabled && (
+                                <span className={`text-[9.5px] px-1.5 py-0.2 rounded border ${
+                                  isLight ? 'bg-slate-100 text-slate-500 border-slate-200' : 'bg-white/5 text-zinc-400 border-white/10'
+                                }`}>
+                                  词库已关
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                safeCopyText(`${entry.original} ${entry.translated}`);
+                                setCopiedTerm(entry.uid);
+                                setTimeout(() => setCopiedTerm(null), 1500);
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 border transition cursor-pointer ${
+                                isLight
+                                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                                  : 'bg-white/[0.05] border-white/10 text-zinc-300 hover:bg-white/[0.1]'
+                              }`}
+                              title="复制原文与译文"
+                            >
+                              {copiedTerm === entry.uid ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                              <span>{copiedTerm === entry.uid ? '已复制' : '复制'}</span>
+                            </button>
+
+                            {entry.source !== 'custom' ? (
+                              <button
+                                type="button"
+                                data-testid="clone-preset-term-btn"
+                                onClick={() =>
+                                  handleClonePresetTerm(
+                                    entry.original,
+                                    entry.translated,
+                                    entry.categoryLabel,
+                                    entry.softwareLabel
+                                  )
+                                }
+                                className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 border transition cursor-pointer ${
+                                  isJustCloned || existingCustom
+                                    ? isLight
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                      : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300 hover:bg-emerald-500/25'
+                                    : isLight
+                                      ? 'bg-blue-50/80 border-blue-200 text-blue-700 hover:bg-blue-100'
+                                      : 'bg-white/[0.06] border-[var(--accent-border)] text-[var(--accent-text)] hover:bg-[var(--accent-soft)]'
+                                }`}
+                                title={existingCustom ? '已在自定义词典中，点击立即微调译法' : '克隆到自定义词典，便于覆盖微调译法'}
+                              >
+                                {isJustCloned ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    <span>已克隆</span>
+                                  </>
+                                ) : existingCustom ? (
+                                  <>
+                                    <Edit3 className="h-3 w-3" />
+                                    <span>微调自定义</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CopyPlus className="h-3 w-3" />
+                                    <span>克隆至自定义</span>
+                                  </>
+                                )}
+                              </button>
+                            ) : (
+                              entry.customItem && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(entry.customItem!)}
+                                  className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 border transition cursor-pointer ${
+                                    isLight
+                                      ? 'bg-white border-slate-200 text-blue-700 hover:bg-blue-50'
+                                      : 'bg-white/[0.06] border-white/12 text-sky-300 hover:bg-white/[0.12]'
+                                  }`}
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  <span>编辑</span>
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 1. 内置 6 套 CG/3D 软件专属词库 */}
+          <div className={`settings-glass-card p-5 space-y-4 ${
+            isLight ? 'text-slate-800' : 'text-zinc-100'
+          }`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <div className={`flex items-center space-x-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
+                  <BookOpen className="h-4 w-4 text-emerald-500" />
+                  <span>系统内置专业词库 ({enabledPresetCount}/6 套核心 CG 引擎已激活)</span>
+                </div>
+                <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  划词翻译与对译引擎将优先检索命中的专业术语。点击“浏览”可检索单套内置映射表。
+                </p>
+              </div>
+
+              {/* 批量开启 / 全部关闭按钮 */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="preset-dicts-enable-all"
+                  onClick={() => handleToggleAllPresets(true)}
+                  disabled={enabledPresetCount === PRESET_DICT_META.length}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition cursor-pointer disabled:opacity-45 disabled:cursor-default ${
+                    isLight
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                      : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300 hover:bg-emerald-500/25'
+                  }`}
+                >
+                  全部开启
+                </button>
+                <button
+                  type="button"
+                  data-testid="preset-dicts-disable-all"
+                  onClick={() => handleToggleAllPresets(false)}
+                  disabled={enabledPresetCount === 0}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition cursor-pointer disabled:opacity-45 disabled:cursor-default ${
+                    isLight
+                      ? 'bg-white/80 border-slate-200 text-slate-600 hover:bg-slate-100'
+                      : 'bg-white/[0.05] border-white/12 text-zinc-300 hover:bg-white/[0.1]'
+                  }`}
+                >
+                  全部关闭
+                </button>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {([
-                { id: 'blender', keyt: 'blender', title: 'Blender 材质与节点词库', desc: 'Principled BSDF、Subsurface Scattering、Emission 等 32+ 核心节点', icon: '🧊' },
-                { id: 'substance', keyt: 'substance', title: 'Substance Painter 词库', desc: 'Height Range、AO 混合模式、Curvature 等 18+ 贴图绘制术语', icon: '🎨' },
-                { id: 'unity', keyt: 'unity', title: 'Unity 引擎词库', desc: 'NavMesh Surface、Rigidbody、Skinned Mesh Renderer 等 16+ 组件属性', icon: '🎮' },
-                { id: 'unreal', keyt: 'unreal', title: 'Unreal Engine 5 词库', desc: 'Nanite、Lumen、Virtual Shadow Map 等 24+ 次时代渲染管线术语', icon: '⚡' },
-                { id: 'maya', keyt: 'maya', title: 'Autodesk Maya 词库', desc: 'Bifrost、XGen、Arnold 渲染与程序化建模 18+ 术语', icon: '🧩' },
-                { id: 'houdini', keyt: 'houdini', title: 'Houdini 程序化词库', desc: 'SOP/DOP 层级、VEX 表达式、FLIP 解算等 17+ 节点术语', icon: '🌀' },
-              ] as const).map((dict) => {
+              {PRESET_DICT_META.map((dict) => {
                 const enabled = settings.presetDicts[dict.keyt];
                 const count = Object.keys(PRESET_DICTS_DATA[dict.keyt]?.terms || {}).length;
                 return (
                   <div
                     key={dict.id}
+                    style={
+                      enabled
+                        ? {
+                            borderColor: 'var(--accent-border)',
+                            background: isLight ? 'rgba(0, 113, 227, 0.06)' : 'rgba(10, 132, 255, 0.09)',
+                          }
+                        : undefined
+                    }
                     className={`flex items-center justify-between rounded-xl p-3 border transition-all duration-200 ${
                       enabled
-                        ? (isLight ? 'bg-blue-50/70 border-blue-300 shadow-xs' : 'bg-zinc-900/80 border-blue-500/35 shadow-sm')
-                        : (isLight ? 'bg-slate-50 border-slate-200 opacity-75' : 'bg-zinc-950/40 border-white/[0.05] opacity-75')
+                        ? 'shadow-xs'
+                        : isLight
+                          ? 'bg-white/55 border-slate-200/80 opacity-75'
+                          : 'bg-white/[0.025] border-white/[0.07] opacity-75'
                     }`}
                   >
                     <div className="flex items-center space-x-3 min-w-0">
-                      <div className={`flex h-8 w-8 items-center justify-center rounded-lg text-sm shrink-0 ${
-                        isLight ? 'bg-slate-200/80' : 'bg-zinc-800/80'
+                      <div className={`flex h-8 w-8 items-center justify-center rounded-lg text-sm shrink-0 border ${
+                        isLight ? 'bg-white/90 border-slate-200/80' : 'bg-white/[0.06] border-white/10'
                       }`}>
                         {dict.icon}
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center space-x-2">
                           <span className={`text-xs font-bold truncate ${isLight ? 'text-slate-900' : 'text-zinc-100'}`}>{dict.title}</span>
-                          <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded border shrink-0 ${
-                            isLight ? 'bg-slate-200 text-slate-700 border-slate-300' : 'bg-white/10 text-zinc-300 border-white/20'
+                          <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+                            isLight ? 'bg-white/90 text-slate-600 border-slate-200' : 'bg-white/10 text-zinc-300 border-white/15'
                           }`}>
                             {count} 词条
                           </span>
@@ -497,16 +1035,17 @@ export const DictsPanel: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex items-center space-x-2 shrink-0">
+                    <div className="flex items-center space-x-2 shrink-0 ml-2">
                       <button
                         type="button"
                         onClick={() => setPresetDictToggle(dict.keyt, !settings.presetDicts[dict.keyt])}
+                        style={settings.presetDicts[dict.keyt] ? { background: 'var(--accent)' } : undefined}
                         className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
-                          settings.presetDicts[dict.keyt] ? 'bg-blue-600' : (isLight ? 'bg-slate-300' : 'bg-zinc-700')
+                          settings.presetDicts[dict.keyt] ? '' : (isLight ? 'bg-slate-300' : 'bg-white/15')
                         }`}
                       >
                         <span
-                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
                             settings.presetDicts[dict.keyt] ? 'translate-x-5' : 'translate-x-1'
                           }`}
                         />
@@ -520,12 +1059,12 @@ export const DictsPanel: React.FC = () => {
                         }}
                         className={`text-xs font-semibold px-2.5 py-1 rounded-lg border transition cursor-pointer flex items-center space-x-1 ${
                           isLight
-                            ? 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
-                            : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-white/15'
+                            ? 'bg-white/90 hover:bg-white text-slate-700 border-slate-200/90'
+                            : 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 border-white/12'
                         }`}
                         title="查看词库内部词条"
                       >
-                        <Search className="h-3 w-3 text-blue-500" />
+                        <Search className="h-3 w-3" style={{ color: 'var(--accent)' }} />
                         <span>浏览</span>
                       </button>
                     </div>
@@ -539,24 +1078,34 @@ export const DictsPanel: React.FC = () => {
           <div className={`settings-glass-card p-5 space-y-4 ${
             isLight ? 'text-slate-800' : 'text-zinc-100'
           }`}>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3 border-slate-200 dark:border-white/10">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3 border-slate-200/80 dark:border-white/10">
               <div>
                 <div className={`flex items-center space-x-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
-                  <Sparkles className="h-4 w-4 text-blue-500" />
+                  <Sparkles className="h-4 w-4" style={{ color: 'var(--accent)' }} />
                   <span>自定义专业词典 (增删改查 & 个人术语库)</span>
-                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-bold ${
-                    isLight ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-blue-500/20 text-blue-400 border-blue-500/30'
-                  }`}>
-                    {(settings.customDictItems || []).length} 条自定义词条
+                  <span
+                    className="text-[10px] font-mono px-2 py-0.5 rounded-full border font-bold"
+                    style={{
+                      background: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }}
+                  >
+                    {customItems.length} 条自定义词条
                   </span>
                 </div>
                 <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                   添加您工作流程中的专属英文缩写、品牌名称或 CG 术语，翻译时将享有第一最高优先级匹配！
                   词条同时作为<span className="font-semibold">术语强制表</span>：精确命中直接出结果，未命中的句子也会把相关术语注入 AI 翻译，保证术语始终按您的译法输出。
                 </p>
-                <div className={`mt-2 p-2 rounded-xl border flex items-center justify-between text-[11px] font-medium ${
-                  isLight ? 'bg-blue-50/80 border-blue-200/80 text-blue-800' : 'bg-blue-950/30 border-blue-800/40 text-blue-300'
-                }`}>
+                <div
+                  className="mt-2 p-2.5 rounded-xl border flex items-center justify-between text-[11px] font-medium"
+                  style={{
+                    background: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: isLight ? '#0051a8' : '#b5dbff',
+                  }}
+                >
                   <span>💡 提示：如需拖拽导入 Excel (.xlsx)、TSV、TXT 文本或配置 Anki 联动，请直接点击顶部导航栏中的<strong>「专属术语库」</strong>选项卡。</span>
                 </div>
               </div>
@@ -565,27 +1114,28 @@ export const DictsPanel: React.FC = () => {
               <div className="flex items-center gap-2 flex-wrap shrink-0">
                 <button
                   type="button"
-                  onClick={openAddModal}
-                  className="flex items-center space-x-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl shadow-md transition cursor-pointer active:scale-95"
+                  onClick={() => openAddModal()}
+                  className="flex items-center space-x-1.5 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl shadow-md transition cursor-pointer active:scale-95 hover:brightness-110"
+                  style={{ background: 'var(--accent)' }}
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>添加词条</span>
                 </button>
 
                 <label className={`flex items-center space-x-1 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                  isLight ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-white/15'
+                  isLight ? 'bg-white/85 hover:bg-white text-slate-700 border-slate-200/90' : 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 border-white/15'
                 }`}>
                   <Upload className="h-3.5 w-3.5 text-emerald-500" />
                   <span>导入 CSV</span>
                   <input type="file" accept=".csv" onChange={handleImportCsv} className="hidden" />
                 </label>
 
-                {(settings.customDictItems || []).length > 0 && (
+                {customItems.length > 0 && (
                   <button
                     type="button"
                     onClick={handleExportCsv}
                     className={`flex items-center space-x-1 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                      isLight ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-white/15'
+                      isLight ? 'bg-white/85 hover:bg-white text-slate-700 border-slate-200/90' : 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 border-white/15'
                     }`}
                     title="导出自定义词典为 CSV"
                   >
@@ -597,49 +1147,45 @@ export const DictsPanel: React.FC = () => {
             </div>
 
             {/* 实时搜索过滤框 */}
-            {(settings.customDictItems || []).length > 0 && (
+            {customItems.length > 0 && (
               <div className="relative">
                 <Search className={`absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 ${
-                  isLight ? 'text-slate-400' : 'text-zinc-500'
+                  isLight ? 'text-slate-400' : 'text-zinc-400'
                 }`} />
                 <input
                   type="text"
                   value={customSearchQuery}
                   onChange={(e) => setCustomSearchQuery(e.target.value)}
                   placeholder="搜索自定义词条原词、译文或分类标签..."
-                  className={`w-full pl-9 pr-3 py-1.5 rounded-xl text-xs border outline-none transition ${
-                    isLight
-                      ? 'bg-white border-slate-200 text-slate-800 focus:border-blue-500'
-                      : 'bg-zinc-950/80 border-white/10 text-zinc-100 focus:border-blue-400'
-                  }`}
+                  className={`w-full pl-9 pr-3 py-1.5 rounded-xl text-xs border outline-none transition ${glassInputCls}`}
                 />
               </div>
             )}
 
             {/* 词条列表容器 */}
             {(() => {
-              const items = settings.customDictItems || [];
-              const filtered = items.filter(
+              const filtered = customItems.filter(
                 (i) =>
                   i.original.toLowerCase().includes(customSearchQuery.toLowerCase()) ||
                   i.translated.toLowerCase().includes(customSearchQuery.toLowerCase()) ||
                   (i.category && i.category.toLowerCase().includes(customSearchQuery.toLowerCase()))
               );
 
-              if (items.length === 0) {
+              if (customItems.length === 0) {
                 return (
                   <div className={`p-8 text-center rounded-xl border border-dashed flex flex-col items-center justify-center space-y-3 ${
-                    isLight ? 'bg-slate-50 border-slate-300 text-slate-500' : 'bg-zinc-950/40 border-white/10 text-zinc-400'
+                    isLight ? 'bg-white/55 border-slate-300 text-slate-500' : 'bg-white/[0.025] border-white/12 text-zinc-400'
                   }`}>
-                    <FileSpreadsheet className="h-10 w-10 text-blue-500/70" />
+                    <FileSpreadsheet className="h-10 w-10 opacity-75" style={{ color: 'var(--accent)' }} />
                     <div>
-                      <p className="text-xs font-bold text-slate-700 dark:text-zinc-200">暂无自定义词条</p>
-                      <p className="text-[11px] mt-1 text-slate-500 dark:text-zinc-500">点击右上角“添加词条”或批量导入 CSV，建立您的私人专业字典库。</p>
+                      <p className={`text-xs font-bold ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>暂无自定义词条</p>
+                      <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>点击右上角“添加词条”、批量导入 CSV，或在上方跨库检索台一键克隆内置术语。</p>
                     </div>
                     <button
                       type="button"
-                      onClick={openAddModal}
-                      className="flex items-center space-x-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs px-4 py-2 rounded-xl shadow-md transition cursor-pointer"
+                      onClick={() => openAddModal()}
+                      className="flex items-center space-x-1.5 text-white font-bold text-xs px-4 py-2 rounded-xl shadow-md transition cursor-pointer hover:brightness-110"
+                      style={{ background: 'var(--accent)' }}
                     >
                       <Plus className="h-3.5 w-3.5" />
                       <span>添加第一条术语</span>
@@ -653,18 +1199,17 @@ export const DictsPanel: React.FC = () => {
                   {filtered.map((item) => (
                     <div
                       key={item.id}
-                      className={`flex items-center justify-between rounded-xl p-3 border transition-all ${
-                        isLight
-                          ? 'bg-slate-50 hover:bg-slate-100/80 border-slate-200'
-                          : 'bg-zinc-950/60 hover:bg-zinc-900 border-white/[0.06]'
-                      }`}
+                      className={`flex items-center justify-between rounded-xl p-3 border transition-all ${glassSubSurface}`}
                     >
                       <div className="flex items-center space-x-3 min-w-0 flex-1">
-                        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded border shrink-0 ${
-                          isLight
-                            ? 'bg-blue-100 text-blue-800 border-blue-200'
-                            : 'bg-blue-500/20 text-blue-300 border-blue-500/30'
-                        }`}>
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded border shrink-0"
+                          style={{
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }}
+                        >
                           {item.category || '通用CG'}
                         </span>
 
@@ -674,7 +1219,7 @@ export const DictsPanel: React.FC = () => {
                               {item.original}
                             </span>
                             <span className={isLight ? 'text-slate-400' : 'text-zinc-500'}>➔</span>
-                            <span className={`text-xs font-semibold ${isLight ? 'text-blue-700' : 'text-sky-300'}`}>
+                            <span className="text-xs font-semibold" style={{ color: 'var(--accent-text)' }}>
                               {item.translated}
                             </span>
                           </div>
@@ -693,20 +1238,20 @@ export const DictsPanel: React.FC = () => {
                           onClick={() => openEditModal(item)}
                           className={`p-1.5 rounded-lg transition border cursor-pointer ${
                             isLight
-                              ? 'hover:bg-slate-200 text-slate-600 border-slate-300'
-                              : 'hover:bg-zinc-800 text-zinc-400 border-white/10'
+                              ? 'bg-white/80 hover:bg-slate-100 text-slate-600 border-slate-200'
+                              : 'bg-white/[0.04] hover:bg-white/[0.1] text-zinc-300 border-white/10'
                           }`}
                           title="修改词条"
                         >
-                          <Edit3 className="h-3.5 w-3.5 text-blue-500" />
+                          <Edit3 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
                         </button>
                         <button
                           type="button"
                           onClick={() => deleteCustomDictItem(item.id)}
                           className={`p-1.5 rounded-lg transition border cursor-pointer ${
                             isLight
-                              ? 'hover:bg-rose-100 text-rose-600 border-rose-200'
-                              : 'hover:bg-rose-950/60 text-rose-400 border-rose-500/20'
+                              ? 'bg-white/80 hover:bg-rose-50 text-rose-600 border-rose-200'
+                              : 'bg-white/[0.04] hover:bg-rose-500/20 text-rose-400 border-rose-500/25'
                           }`}
                           title="删除词条"
                         >
@@ -729,10 +1274,10 @@ export const DictsPanel: React.FC = () => {
               }`}
             >
               <div className={`w-full max-w-2xl h-[560px] max-h-[85vh] rounded-2xl border p-5 flex flex-col shadow-2xl animate-in zoom-in-95 duration-150 ${
-                isLight ? 'bg-white/95 backdrop-blur-xl text-slate-800 border-slate-200' : 'bg-zinc-900/95 backdrop-blur-xl text-zinc-100 border-white/15'
+                isLight ? 'bg-white/95 backdrop-blur-xl text-slate-800 border-slate-200' : 'bg-[#151823]/95 backdrop-blur-xl text-zinc-100 border-white/15'
               }`}>
                 {/* Modal Header */}
-                <div className="flex items-center justify-between border-b pb-3 border-slate-200 dark:border-white/10 shrink-0">
+                <div className="flex items-center justify-between border-b pb-3 border-slate-200/80 dark:border-white/10 shrink-0">
                   <div>
                     <h3 className="text-sm font-bold flex items-center space-x-2">
                       <BookOpen className="h-4 w-4 text-emerald-500" />
@@ -745,7 +1290,7 @@ export const DictsPanel: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setPresetViewerDictKey(null)}
-                    className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+                    className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
                   >
                     <X className="h-4 w-4" />
                   </button>
@@ -754,15 +1299,13 @@ export const DictsPanel: React.FC = () => {
                 {/* Search in Preset Modal */}
                 <div className="py-3 shrink-0">
                   <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-zinc-500" />
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-zinc-400" />
                     <input
                       type="text"
                       value={presetSearchQuery}
                       onChange={(e) => setPresetSearchQuery(e.target.value)}
                       placeholder="快速检索该词典中的英文或中文术语..."
-                      className={`w-full pl-9 pr-3 py-1.5 rounded-xl text-xs border outline-none ${
-                        isLight ? 'bg-slate-50 border-slate-300 text-slate-800' : 'bg-zinc-950 border-white/15 text-white'
-                      }`}
+                      className={`w-full pl-9 pr-3 py-1.5 rounded-xl text-xs border outline-none ${glassInputCls}`}
                     />
                   </div>
                 </div>
@@ -774,43 +1317,60 @@ export const DictsPanel: React.FC = () => {
                       orig.toLowerCase().includes(presetSearchQuery.toLowerCase()) ||
                       trans.toLowerCase().includes(presetSearchQuery.toLowerCase())
                     )
-                    .map(([orig, trans], idx) => (
-                      <div
-                        key={idx}
-                        className={`flex items-center justify-between p-2.5 rounded-xl border text-xs ${
-                          isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/60 border-white/[0.05]'
-                        }`}
-                      >
-                        <div className="flex items-center space-x-3 font-mono font-medium min-w-0">
-                          <span className={`font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>{orig}</span>
-                          <span className="text-slate-400 shrink-0">➔</span>
-                          <span className="text-blue-500 font-sans font-semibold truncate">{trans}</span>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(`${orig} ${trans}`);
-                            setCopiedTerm(orig);
-                            setTimeout(() => setCopiedTerm(null), 1500);
-                          }}
-                          className={`p-1 rounded-md text-[10px] flex items-center space-x-1 border cursor-pointer shrink-0 ml-2 ${
-                            isLight ? 'bg-white border-slate-300 text-slate-600 hover:bg-slate-50' : 'bg-zinc-800 border-white/10 text-zinc-300 hover:bg-zinc-700'
-                          }`}
+                    .map(([orig, trans], idx) => {
+                      const meta = PRESET_DICT_META.find((m) => m.keyt === presetViewerDictKey)!;
+                      const existingCustom = customByLowerOriginal.get(orig.trim().toLowerCase());
+                      return (
+                        <div
+                          key={idx}
+                          className={`flex items-center justify-between p-2.5 rounded-xl border text-xs ${glassSubSurface}`}
                         >
-                          {copiedTerm === orig ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                          <span>{copiedTerm === orig ? '已复制' : '复制'}</span>
-                        </button>
-                      </div>
-                    ))}
+                          <div className="flex items-center space-x-3 font-mono font-medium min-w-0">
+                            <span className={`font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>{orig}</span>
+                            <span className="text-slate-400 shrink-0">➔</span>
+                            <span className="font-sans font-semibold truncate" style={{ color: 'var(--accent-text)' }}>{trans}</span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 ml-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                safeCopyText(`${orig} ${trans}`);
+                                setCopiedTerm(orig);
+                                setTimeout(() => setCopiedTerm(null), 1500);
+                              }}
+                              className={`px-2 py-1 rounded-md text-[10px] flex items-center space-x-1 border cursor-pointer ${
+                                isLight ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50' : 'bg-white/[0.06] border-white/10 text-zinc-300 hover:bg-white/[0.12]'
+                              }`}
+                            >
+                              {copiedTerm === orig ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                              <span>{copiedTerm === orig ? '已复制' : '复制'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleClonePresetTerm(orig, trans, meta.categoryLabel, meta.shortLabel)}
+                              className={`px-2 py-1 rounded-md text-[10px] font-semibold flex items-center space-x-1 border cursor-pointer ${
+                                existingCustom
+                                  ? isLight ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                                  : isLight ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-white/[0.06] border-[var(--accent-border)] text-[var(--accent-text)]'
+                              }`}
+                            >
+                              <CopyPlus className="h-3 w-3" />
+                              <span>{existingCustom ? '微调自定义' : '克隆'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                 </div>
 
                 {/* Modal Footer */}
-                <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex justify-end shrink-0">
+                <div className="pt-3 border-t border-slate-200/80 dark:border-white/10 flex justify-end shrink-0">
                   <button
                     type="button"
                     onClick={() => setPresetViewerDictKey(null)}
-                    className="px-4 py-1.5 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-500 transition cursor-pointer shadow-sm"
+                    className="px-4 py-1.5 rounded-xl text-xs font-bold text-white transition cursor-pointer shadow-sm hover:brightness-110"
+                    style={{ background: 'var(--accent)' }}
                   >
                     关闭
                   </button>
@@ -832,15 +1392,22 @@ export const DictsPanel: React.FC = () => {
                 onSubmit={handleSaveCustomTerm}
                 className={`w-full max-w-lg max-h-[90vh] flex flex-col rounded-3xl border p-6 space-y-4 shadow-2xl transition-all animate-in zoom-in-95 duration-200 overflow-y-auto scrollbar-thin ${
                   isLight
-                    ? 'bg-white text-slate-900 border-slate-300 shadow-slate-900/25 ring-1 ring-slate-200'
-                    : 'bg-[#181824] text-zinc-100 border-white/15 shadow-[0_25px_60px_rgba(0,0,0,0.85)] ring-1 ring-white/10'
+                    ? 'bg-white/95 backdrop-blur-xl text-slate-900 border-slate-300 shadow-slate-900/25 ring-1 ring-slate-200'
+                    : 'bg-[#161925]/95 backdrop-blur-xl text-zinc-100 border-white/15 shadow-[0_25px_60px_rgba(0,0,0,0.85)] ring-1 ring-white/10'
                 }`}
               >
                 <div className={`flex items-center justify-between border-b pb-3.5 shrink-0 ${
                   isLight ? 'border-slate-200' : 'border-white/10'
                 }`}>
                   <h3 className="text-sm font-extrabold flex items-center space-x-2">
-                    <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-blue-500/15 border border-blue-400/30 text-blue-500">
+                    <div
+                      className="flex h-7 w-7 items-center justify-center rounded-xl border"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent)',
+                      }}
+                    >
                       <Plus className="h-4 w-4" />
                     </div>
                     <span className={isLight ? 'text-slate-900' : 'text-white'}>
@@ -861,7 +1428,7 @@ export const DictsPanel: React.FC = () => {
                 <div className="space-y-4 text-xs">
                   <div>
                     <div className={`flex items-center space-x-1.5 font-bold mb-1.5 ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>
-                      <Type className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+                      <Type className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
                       <span>英文原词 / 术语 (Original)</span>
                     </div>
                     <input
@@ -870,11 +1437,7 @@ export const DictsPanel: React.FC = () => {
                       value={formOriginal}
                       onChange={(e) => setFormOriginal(e.target.value)}
                       placeholder="例: Anisotropy 或 Specular"
-                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs font-mono outline-none transition shadow-xs ${
-                        isLight
-                          ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
-                          : 'bg-zinc-950/80 border-white/15 text-white placeholder:text-zinc-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20'
-                      }`}
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs font-mono outline-none transition shadow-xs ${glassInputCls}`}
                     />
                   </div>
 
@@ -889,11 +1452,7 @@ export const DictsPanel: React.FC = () => {
                       value={formTranslated}
                       onChange={(e) => setFormTranslated(e.target.value)}
                       placeholder="例: 各向异性 (材质切线拉伸)"
-                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs outline-none transition shadow-xs ${
-                        isLight
-                          ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
-                          : 'bg-zinc-950/80 border-white/15 text-white placeholder:text-zinc-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20'
-                      }`}
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs outline-none transition shadow-xs ${glassInputCls}`}
                     />
                   </div>
 
@@ -931,11 +1490,7 @@ export const DictsPanel: React.FC = () => {
                       value={formNote}
                       onChange={(e) => setFormNote(e.target.value)}
                       placeholder="例: 原理化材质节点中的切线高光属性"
-                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs outline-none transition shadow-xs ${
-                        isLight
-                          ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
-                          : 'bg-zinc-950/80 border-white/15 text-white placeholder:text-zinc-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20'
-                      }`}
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs outline-none transition shadow-xs ${glassInputCls}`}
                     />
                   </div>
                 </div>
@@ -971,7 +1526,7 @@ export const DictsPanel: React.FC = () => {
         <div className="settings-glass-card p-4 sm:p-5 flex items-center justify-between gap-3" data-testid="auto-detect-preset-card">
           <div className="min-w-0">
             <div className={`text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>智能词库 · 自动识别 3D 软件</div>
-            <p className={`mt-1 text-[11px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
+            <p className={`mt-1 text-[11px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
               按下截图快捷键的瞬间识别前台软件（Blender / Maya / Houdini / Substance / Unity / Unreal），
               本次划词自动切换为对应专业词库，无需手动选择。
             </p>
@@ -984,7 +1539,9 @@ export const DictsPanel: React.FC = () => {
               className="sr-only peer"
               data-testid="auto-detect-preset-toggle"
             />
-            <div className="w-9 h-5 bg-zinc-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"></div>
+            <div className={`w-9 h-5 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600 ${
+              isLight ? 'bg-slate-300' : 'bg-white/20'
+            }`}></div>
           </label>
         </div>
 
