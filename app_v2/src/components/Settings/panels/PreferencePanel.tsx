@@ -68,7 +68,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: 'academic',
     name: '学术论文精读模式',
     badge: 'LLM 优先 · 上下文意译',
-    desc: 'AI 大语言模型直出长难句精准意译，开启快慢双流渐进翻译大幅缩短首字等待。',
+    desc: 'AI 大语言模型直出长难句精准意译，开启双流渐进精翻大幅缩短首字等待。',
     tiers: ['LLM API', 'Online Fallback', 'Preset Dictionary'],
     defaultPreset: 'general',
     enableLlmProgressiveRefine: true,
