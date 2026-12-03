@@ -1,12 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { X, Copy, Check, Volume2 } from 'lucide-react';
-import { cmdGetLookupPayload, cmdHideLookupPopup, isTauri } from '../../services/tauri';
+import { X, Copy, Check, Volume2, Star, Pin } from 'lucide-react';
+import {
+  cmdAddHistory,
+  cmdGetHistory,
+  cmdGetLookupPayload,
+  cmdHideLookupPopup,
+  cmdOpenPin,
+  cmdToggleFavorite,
+  isTauri,
+} from '../../services/tauri';
 import { speakText } from '../../services/tts';
 import { detectSpeechLang } from '../../services/langDetect';
 import { isTranslationFailure } from '../../services/translationStatus';
 import { useAppTheme } from '../../hooks/useAppTheme';
 import { useSettingsStore } from '../../stores/useSettingsStore';
-import type { WordDetail, MultiEngineTranslation } from '../../services/types';
+import type { WordDetail, MultiEngineTranslation, HistoryItem, PinPayload } from '../../services/types';
 
 /** 无感查词浮窗(load = lookup_popup 窗口):划词句子翻译 / 悬停词卡。
  *  不抢焦点:靠关闭按钮、鼠标移出、12 秒无操作或下一次取词收起。 */
@@ -23,10 +31,14 @@ export interface LookupPayload {
 export const LookupPopupApp: React.FC = () => {
   const [payload, setPayload] = useState<LookupPayload | null>(null);
   const [copied, setCopied] = useState(false);
+  const [isFavorite, setIsFavorite] = useState(false);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
   const { isLight } = useAppTheme();
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isHoveringRef = useRef(false);
+  const payloadSeqRef = useRef(0);
 
   const hide = useCallback(() => {
     cmdHideLookupPopup().catch(() => undefined);
@@ -78,9 +90,13 @@ export const LookupPopupApp: React.FC = () => {
 
   // 12 秒无操作自动收起(每次新 payload 重置)
   useEffect(() => {
+    payloadSeqRef.current += 1;
     if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     setCopied(false);
+    setIsFavorite(false);
+    setFavoriteBusy(false);
+    setPinBusy(false);
     if (payload) {
       hideTimerRef.current = setTimeout(hide, 12_000);
     }
@@ -95,14 +111,23 @@ export const LookupPopupApp: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [hide]);
 
+  const resolvePrimaryTranslation = (p: LookupPayload): string => {
+    const detail = p.wordDetail ?? null;
+    const firstEngine = (p.engines ?? []).find((e) => e.translated?.trim())?.translated;
+    if (p.kind === 'hover') {
+      return detail?.definition?.trim() || firstEngine?.trim() || p.translation?.trim() || p.text;
+    }
+    return p.translation?.trim() || detail?.definition?.trim() || firstEngine?.trim() || p.text;
+  };
+
+  const resolveSourceTier = (p: LookupPayload): string => {
+    const firstEngineTier = (p.engines ?? []).find((e) => e.translated?.trim())?.sourceTier;
+    return p.sourceTier || firstEngineTier || (p.kind === 'hover' ? '悬停取词' : '划词翻译');
+  };
+
   const handleCopy = async () => {
     if (!payload) return;
-    const detail = payload.wordDetail ?? null;
-    const firstEngine = (payload.engines ?? []).find((e) => e.translated?.trim())?.translated;
-    const text =
-      payload.kind === 'hover'
-        ? detail?.definition || firstEngine || payload.text
-        : payload.translation || payload.text;
+    const text = resolvePrimaryTranslation(payload);
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -115,6 +140,96 @@ export const LookupPopupApp: React.FC = () => {
   const handleSpeak = () => {
     if (!payload) return;
     speakText(payload.text, { lang: detectSpeechLang(payload.text) });
+  };
+
+  const handleToggleFavorite = async () => {
+    if (!payload || favoriteBusy) return;
+    const original = payload.text.trim();
+    if (!original) return;
+    const translated = resolvePrimaryTranslation(payload);
+    const sourceTier = resolveSourceTier(payload);
+    const seq = payloadSeqRef.current;
+    setFavoriteBusy(true);
+    try {
+      const history = await cmdGetHistory();
+      const existed = history.find((item) => item.original.trim() === original);
+      let nextFav: boolean;
+      if (existed) {
+        nextFav = await cmdToggleFavorite(existed.id);
+      } else {
+        const idSuffix =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : String(Date.now());
+        const newItem: HistoryItem = {
+          id: `hist_${idSuffix}`,
+          original,
+          translated,
+          sourceTier,
+          timestamp: new Date().toLocaleTimeString(),
+          isFavorite: true,
+        };
+        await cmdAddHistory(newItem);
+        nextFav = true;
+      }
+      if (seq === payloadSeqRef.current) {
+        setIsFavorite(nextFav);
+      }
+    } catch (err) {
+      console.warn('LookupPopup toggle favorite failed:', err);
+    } finally {
+      if (seq === payloadSeqRef.current) {
+        setFavoriteBusy(false);
+      }
+    }
+  };
+
+  const handlePin = async () => {
+    if (!payload || pinBusy) return;
+    const validEngines = (payload.engines ?? []).filter((e) => e.translated?.trim());
+    const translated = resolvePrimaryTranslation(payload);
+    const sourceTier = resolveSourceTier(payload);
+    const alternatives = validEngines.map((e) =>
+      e.engineName ? `${e.translated} (${e.engineName})` : e.translated
+    );
+    const engineOptions = validEngines.map((e) => ({
+      engineName: e.engineName,
+      translated: e.translated,
+      sourceTier: e.sourceTier,
+    }));
+    const pinX = Math.max(8, Math.round(typeof window !== 'undefined' ? window.screenX || 120 : 120));
+    const pinY = Math.max(8, Math.round(typeof window !== 'undefined' ? window.screenY || 120 : 120));
+    const pinPayload: PinPayload = {
+      id: `pin_lookup_${Date.now()}`,
+      title: payload.kind === 'hover' ? `词卡 · ${payload.text.slice(0, 24)}` : '划词贴图',
+      blocks: [
+        {
+          original: payload.text,
+          translated,
+          sourceTier,
+          wordDetail: payload.wordDetail ?? undefined,
+          engineOptions: engineOptions.length > 0 ? engineOptions : undefined,
+          selectedEngineName: validEngines[0]?.engineName,
+          alternatives: alternatives.length > 0 ? alternatives : undefined,
+        },
+      ],
+      x: pinX,
+      y: pinY,
+      width: 420,
+      height: 340,
+    };
+    const seq = payloadSeqRef.current;
+    setPinBusy(true);
+    try {
+      await cmdOpenPin(pinPayload);
+      hide();
+    } catch (err) {
+      console.warn('LookupPopup pin failed:', err);
+    } finally {
+      if (seq === payloadSeqRef.current) {
+        setPinBusy(false);
+      }
+    }
   };
 
   if (!payload) {
@@ -255,6 +370,42 @@ export const LookupPopupApp: React.FC = () => {
               title="朗读原文"
             >
               <Volume2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="lookup-favorite-btn"
+              aria-label="收藏生词"
+              aria-pressed={isFavorite}
+              data-favorited={isFavorite ? 'true' : 'false'}
+              disabled={favoriteBusy}
+              onClick={() => void handleToggleFavorite()}
+              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
+                isFavorite
+                  ? isLight
+                    ? 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/20'
+                    : 'bg-amber-400/15 text-amber-400 hover:bg-amber-400/25'
+                  : isLight
+                  ? 'hover:bg-[var(--accent-soft)] text-slate-400 hover:text-amber-500'
+                  : 'hover:bg-white/10 text-zinc-400 hover:text-amber-300'
+              }`}
+              title={isFavorite ? '已收藏至生词本（点击取消）' : '收藏至生词本'}
+            >
+              <Star className={`h-3.5 w-3.5 ${isFavorite ? 'fill-current' : ''}`} />
+            </button>
+            <button
+              type="button"
+              data-testid="lookup-pin-btn"
+              aria-label="固定为贴图"
+              disabled={pinBusy}
+              onClick={() => void handlePin()}
+              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
+                isLight
+                  ? 'hover:bg-[var(--accent-soft)] text-slate-400 hover:text-[var(--accent-text)]'
+                  : 'hover:bg-white/10 text-zinc-400 hover:text-zinc-100'
+              }`}
+              title="固定为桌面贴图"
+            >
+              <Pin className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"

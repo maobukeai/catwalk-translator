@@ -282,6 +282,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (textAnnotationDraftRef.current) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA' || targetEl.isContentEditable)) {
+        return;
+      }
       if (e.key === 'Alt') setAltPreview(true);
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -324,6 +329,57 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
   const [drawingAnnotation, setDrawingAnnotation] = useState<AnnotationItem | null>(null);
   const drawingAnnotationRef = useRef<AnnotationItem | null>(null);
+  const [textAnnotationDraft, setTextAnnotationDraft] = useState<{ x: number; y: number; text: string } | null>(null);
+  const textAnnotationDraftRef = useRef<{ x: number; y: number; text: string } | null>(null);
+  textAnnotationDraftRef.current = textAnnotationDraft;
+  const textAnnotationInputRef = useRef<HTMLInputElement | null>(null);
+
+  const commitTextAnnotationDraft = useCallback(
+    (draftOverride?: { x: number; y: number; text: string } | null) => {
+      const draft = draftOverride !== undefined ? draftOverride : textAnnotationDraftRef.current;
+      if (!draft) return;
+      const trimmed = draft.text.trim();
+      if (trimmed) {
+        setAnnotations((prev) => {
+          const baseId = 'ann_' + Date.now();
+          const id = prev.some((a) => a.id === baseId) ? `${baseId}_${prev.length}` : baseId;
+          return [
+            ...prev,
+            {
+              id,
+              type: 'text',
+              color: annotationColor,
+              strokeWidth: annotationStrokeWidth,
+              text: trimmed,
+              x: draft.x,
+              y: draft.y,
+            },
+          ];
+        });
+      }
+      textAnnotationDraftRef.current = null;
+      setTextAnnotationDraft(null);
+    },
+    [annotationColor, annotationStrokeWidth]
+  );
+
+  const cancelTextAnnotationDraft = useCallback(() => {
+    textAnnotationDraftRef.current = null;
+    setTextAnnotationDraft(null);
+  }, []);
+
+  useEffect(() => {
+    if (activeTool !== 'text' || (phase !== 'adjusting' && phase !== 'overlay')) {
+      textAnnotationDraftRef.current = null;
+      setTextAnnotationDraft(null);
+    }
+  }, [activeTool, phase]);
+
+  useEffect(() => {
+    if (textAnnotationDraft) {
+      textAnnotationInputRef.current?.focus();
+    }
+  }, [textAnnotationDraft?.x, textAnnotationDraft?.y]);
 
   // ── OCR 提取文本浮窗状态 ────────────────────────────────────────────────
   const [ocrModalText, setOcrModalText] = useState<string | null>(null);
@@ -633,6 +689,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setRenderedSizes({});
       setCardViewMode('translated');
       setAnnotations([]);
+      textAnnotationDraftRef.current = null;
+      setTextAnnotationDraft(null);
       setActiveTool(null);
       setOcrModalText(null);
       setPipelineDiagnostics({});
@@ -1026,6 +1084,24 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         return;
       }
 
+      // 内联文字标注草稿打开或事件源位于输入控件内时，放行普通按键，禁止误触覆盖层单键快捷键
+      const targetEl = e.target as HTMLElement | null;
+      const isEditableTarget =
+        !!targetEl &&
+        (targetEl.tagName === 'INPUT' ||
+          targetEl.tagName === 'TEXTAREA' ||
+          targetEl.isContentEditable ||
+          !!targetEl.closest?.('input, textarea, [contenteditable="true"]'));
+      if (textAnnotationDraftRef.current || isEditableTarget) {
+        if (!isEditableTarget && textAnnotationDraftRef.current && e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          textAnnotationDraftRef.current = null;
+          setTextAnnotationDraft(null);
+        }
+        return;
+      }
+
       // ? or F1: toggle the shortcut cheat sheet
       if (e.key === '?' || e.key === 'F1') {
         e.preventDefault();
@@ -1321,6 +1397,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     if (!(e.target as HTMLElement).closest('.overlay-card-menu')) {
       setCardMenu(null);
     }
+    if ((e.target as HTMLElement).closest('.overlay-text-annotation-box')) return;
     if ((e.target as HTMLElement).closest('.overlay-toolbar')) return;
     if ((e.target as HTMLElement).closest('.snipping-toolbar-container')) return;
     if (!activeTool && (e.target as HTMLElement).closest('.overlay-block')) return;
@@ -1377,23 +1454,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           return;
         }
         if (activeTool === 'text') {
-          const userText = window.prompt('请输入标注文字：');
-          if (userText && userText.trim()) {
-            setAnnotations((prev) => [
-              ...prev,
-              {
-                id: 'ann_' + Date.now(),
-                type: 'text',
-                color: annotationColor,
-                strokeWidth: annotationStrokeWidth,
-                text: userText.trim(),
-                x: pos.x,
-                y: pos.y,
-              },
-            ]);
+          if (textAnnotationDraftRef.current) {
+            commitTextAnnotationDraft(textAnnotationDraftRef.current);
           }
+          const nextDraft = { x: pos.x, y: pos.y, text: '' };
+          textAnnotationDraftRef.current = nextDraft;
+          setTextAnnotationDraft(nextDraft);
           return;
         }
+      }
+
+      // 若存在未关闭的内联文字标注草稿且点击了画布其它区域，非空草稿自动落字提交
+      if (textAnnotationDraftRef.current) {
+        commitTextAnnotationDraft(textAnnotationDraftRef.current);
       }
 
       // Adjust mode: grab a resize handle, or move the frozen rect from inside
@@ -1424,7 +1497,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       }
       e.preventDefault();
     }
-  }, [phase, isPinned, adjustRect, overlayResult, activeTool, annotationColor, annotationStrokeWidth]);
+  }, [phase, isPinned, adjustRect, overlayResult, activeTool, annotationColor, annotationStrokeWidth, commitTextAnnotationDraft]);
 
   const onMouseMove = useCallback((e: React.MouseEvent) => {
     if (!containerRef.current) return;
@@ -2554,6 +2627,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const onDoubleClick = useCallback(async (e: React.MouseEvent) => {
     if ((phase !== 'selecting' && phase !== 'adjusting') || isDragging) return;
     if ((e.target as HTMLElement).closest('.overlay-block')) return;
+    if ((e.target as HTMLElement).closest('.overlay-text-annotation-box')) return;
     if ((e.target as HTMLElement).closest('.overlay-toolbar')) return;
     if ((e.target as HTMLElement).closest('.snipping-toolbar-container')) return;
     if ((e.target as HTMLElement).closest('.overlay-panel')) return;
@@ -2642,6 +2716,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setAnnotations([]);
     drawingAnnotationRef.current = null;
     setDrawingAnnotation(null);
+    textAnnotationDraftRef.current = null;
+    setTextAnnotationDraft(null);
     setActiveTool(null);
     setOcrModalText(null);
     setSnapping(false);
@@ -3041,6 +3117,92 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         </svg>
       )}
 
+      {/* ── 内联画布文字标注浮层 (替代 WebView2 下易阻塞的 window.prompt) ────── */}
+      {textAnnotationDraft && (
+        <div
+          className={`overlay-text-annotation-box vision-modal-shell absolute z-[235] rounded-2xl px-2.5 py-2 border backdrop-blur-xl shadow-2xl min-w-[220px] max-w-[320px] ${
+            isLight
+              ? 'bg-white/92 border-slate-200/90 text-slate-800'
+              : 'bg-zinc-900/90 border-white/15 text-zinc-100'
+          }`}
+          style={{
+            left: Math.min(Math.max(8, textAnnotationDraft.x), Math.max(8, vw - 260)),
+            top: Math.min(Math.max(8, textAnnotationDraft.y - 18), Math.max(8, vh - 96)),
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <input
+            ref={textAnnotationInputRef}
+            data-testid="overlay-text-annotation-input"
+            type="text"
+            autoFocus
+            value={textAnnotationDraft.text}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setTextAnnotationDraft((prev) => {
+                if (!prev) return prev;
+                const updated = { ...prev, text: nextVal };
+                textAnnotationDraftRef.current = updated;
+                return updated;
+              });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.stopPropagation();
+                commitTextAnnotationDraft();
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                cancelTextAnnotationDraft();
+                return;
+              }
+              e.stopPropagation();
+            }}
+            placeholder="输入标注文字…"
+            className={`w-full rounded-xl px-2.5 py-1.5 text-sm font-bold outline-none border transition ${
+              isLight
+                ? 'bg-white/90 border-slate-300/80 focus:border-[var(--accent)] placeholder:text-slate-400'
+                : 'bg-black/35 border-white/15 focus:border-[var(--accent)] placeholder:text-zinc-500'
+            }`}
+            style={{ color: annotationColor }}
+          />
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] select-none">
+            <span className={isLight ? 'text-slate-500' : 'text-zinc-400'}>
+              Enter 确认 · Esc 取消
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="overlay-text-annotation-confirm"
+                onClick={() => commitTextAnnotationDraft()}
+                className="px-2 py-0.5 rounded-lg bg-[var(--accent)] text-white font-semibold hover:brightness-110 transition cursor-pointer"
+                title="确认标注 (Enter)"
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-text-annotation-cancel"
+                onClick={cancelTextAnnotationDraft}
+                className={`px-1.5 py-0.5 rounded-lg font-medium transition cursor-pointer ${
+                  isLight
+                    ? 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    : 'bg-white/10 text-zinc-300 hover:bg-white/15'
+                }`}
+                title="取消标注 (Esc)"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── 现代选区悬浮工具条 (SnippingToolbar: 仅在已划定选区 adjusting/overlay 时在选区下方贴附展示，不再常驻屏幕顶部) ── */}
       {(phase === 'adjusting' || phase === 'overlay') && effectiveRect && (
         <SnippingToolbar
@@ -3091,6 +3253,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               setAdjustRect(null);
               setPendingRects([]);
               setAnnotations([]);
+              textAnnotationDraftRef.current = null;
+              setTextAnnotationDraft(null);
               setPhase('selecting');
             } else {
               handleClose(true);

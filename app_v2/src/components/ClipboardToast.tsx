@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Copy, Check, X, Sparkles, ClipboardCheck } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Copy, Check, X, Sparkles, ClipboardCheck, Star, ArrowUpRight } from 'lucide-react';
 import { useAppTheme } from '../hooks/useAppTheme';
+import { cmdAddHistory } from '../services/tauri';
+import type { HistoryItem } from '../services/types';
 
 export interface ClipboardPayload {
   id: string;
@@ -18,28 +20,76 @@ interface ClipboardToastProps {
   onDisableWatch?: () => void;
 }
 
+const DEFAULT_AUTO_CLOSE_MS = 3800;
+const HOVER_LEAVE_CLOSE_MS = 2200;
+
 export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose, onDisableWatch }) => {
   const [copied, setCopied] = useState(false);
+  const [favorited, setFavorited] = useState(false);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
   const { isLight } = useAppTheme();
 
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
+    clearCloseTimer();
     if (payload) {
       setCopied(false);
-      const timer = setTimeout(() => {
-        onClose();
-      }, 3800);
-      return () => clearTimeout(timer);
+      setFavorited(false);
+      setFavoriteBusy(false);
+      setIsHovered(false);
+      closeTimerRef.current = setTimeout(() => {
+        onCloseRef.current();
+      }, DEFAULT_AUTO_CLOSE_MS);
     }
-  }, [payload, onClose]);
+    return () => {
+      clearCloseTimer();
+    };
+  }, [payload]);
+
+  useEffect(() => {
+    return () => {
+      clearCloseTimer();
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (!payload) return null;
+
+  const handleMouseEnter = () => {
+    setIsHovered(true);
+    clearCloseTimer();
+  };
+
+  const handleMouseLeave = () => {
+    setIsHovered(false);
+    clearCloseTimer();
+    closeTimerRef.current = setTimeout(() => {
+      onCloseRef.current();
+    }, HOVER_LEAVE_CLOSE_MS);
+  };
 
   const handleCopy = () => {
     void (async () => {
       try {
         await navigator.clipboard.writeText(payload.translated);
         setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(() => setCopied(false), 1500);
       } catch {
         /* clipboard unavailable (e.g. page not focused) — keep the toast so
            the user can still read and manually copy the text */
@@ -47,10 +97,50 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
     })();
   };
 
+  const handleFavorite = () => {
+    if (favoriteBusy) return;
+    setFavoriteBusy(true);
+    void (async () => {
+      try {
+        const idSuffix =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}_${payload.id}`;
+        const item: HistoryItem = {
+          id: `hist_${idSuffix}`,
+          original: payload.original,
+          translated: payload.translated,
+          sourceTier: payload.sourceTier || '剪贴板速译',
+          timestamp: new Date().toLocaleTimeString(),
+          isFavorite: true,
+        };
+        await cmdAddHistory(item);
+        setFavorited(true);
+      } catch (err) {
+        console.warn('ClipboardToast favorite failed:', err);
+      } finally {
+        setFavoriteBusy(false);
+      }
+    })();
+  };
+
+  const handleOpenInMain = () => {
+    window.dispatchEvent(
+      new CustomEvent('catwalk:open-in-translator', {
+        detail: { text: payload.original },
+      })
+    );
+    clearCloseTimer();
+    onCloseRef.current();
+  };
+
   return (
     <div className="fixed bottom-6 right-6 z-[350] max-w-sm w-full">
       <div
         key={payload.id}
+        data-testid="clipboard-toast-card"
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
         className={`vision-toast-shell vision-modal-enter rounded-[22px] p-4 space-y-2.5 overflow-hidden ${
           isLight ? 'text-slate-800' : 'text-zinc-100'
         }`}
@@ -120,22 +210,62 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
             <p className="text-[12.5px] font-bold leading-relaxed flex-1 text-[var(--accent-text)]">
               {payload.translated}
             </p>
-            <button
-              type="button"
-              onClick={handleCopy}
-              className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
-                isLight
-                  ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-600 shadow-2xs'
-                  : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-200'
-              }`}
-              title="复制译文"
-            >
-              {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="clipboard-favorite-btn"
+                aria-label="收藏至生词本"
+                aria-pressed={favorited}
+                data-favorited={favorited ? 'true' : 'false'}
+                disabled={favoriteBusy}
+                onClick={handleFavorite}
+                className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
+                  favorited
+                    ? isLight
+                      ? 'bg-amber-50 border-amber-300/90 text-amber-500 shadow-2xs'
+                      : 'bg-amber-400/15 border-amber-400/35 text-amber-300'
+                    : isLight
+                    ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-500 hover:text-amber-500 shadow-2xs'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-300 hover:text-amber-300'
+                }`}
+                title="收藏至生词本"
+              >
+                <Star className={`h-3 w-3 ${favorited ? 'fill-current' : ''}`} />
+              </button>
+              <button
+                type="button"
+                data-testid="clipboard-open-main-btn"
+                aria-label="送入主窗口精翻"
+                onClick={handleOpenInMain}
+                className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                  isLight
+                    ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-600 hover:text-[var(--accent-text)] shadow-2xs'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-200 hover:text-[var(--accent-text)]'
+                }`}
+                title="送入主窗口精翻"
+              >
+                <ArrowUpRight className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                  isLight
+                    ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-600 shadow-2xs'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-200'
+                }`}
+                title="复制译文"
+              >
+                {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+              </button>
+            </div>
           </div>
         </div>
 
-        <div className="vision-toast-life pointer-events-none" />
+        <div
+          className="vision-toast-life pointer-events-none"
+          style={{ animationPlayState: isHovered ? 'paused' : 'running' }}
+        />
       </div>
     </div>
   );
