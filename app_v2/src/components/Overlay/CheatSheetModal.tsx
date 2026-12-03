@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { X, Keyboard, MousePointer2, Copy, Sliders, CircleHelp, Search } from 'lucide-react';
 import { useAppTheme } from '../../hooks/useAppTheme';
 
 const CATEGORY_ICONS: Record<string, React.ElementType> = {
@@ -7,7 +8,6 @@ const CATEGORY_ICONS: Record<string, React.ElementType> = {
   channel: Sliders,
   help: CircleHelp,
 };
-import { X, Keyboard, MousePointer2, Copy, Sliders, CircleHelp } from 'lucide-react';
 
 export interface CheatSheetModalProps {
   isOpen: boolean;
@@ -17,6 +17,7 @@ export interface CheatSheetModalProps {
 interface ShortcutItem {
   label: string;
   keys: string[];
+  keywords?: string;
 }
 
 interface ShortcutCategory {
@@ -54,6 +55,8 @@ const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
       { label: 'Ctrl+D收藏', keys: ['Ctrl', 'D'] },
       { label: '卡片右键菜单（复制/朗读/收藏/隐藏）', keys: ['右键'] },
       { label: 'O 译文/原文/双语对照', keys: ['O'] },
+      { label: 'B 切换浮层底板模式', keys: ['B'], keywords: 'backdrop 底板 磨砂 透明 浮层' },
+      { label: 'Shift 悬停微卡高清放大镜', keys: ['Shift'], keywords: 'magnifier 放大镜 微卡 高清 悬停' },
       { label: '↑↓ 切换激活卡片', keys: ['↑', '↓'] },
       { label: 'Ctrl+滚轮 缩放卡片字号', keys: ['Ctrl', '滚轮'] },
       { label: 'A 提取纯文本 · Ctrl+Z 撤销 · Ctrl+S 保存', keys: ['A / Ctrl+Z / S'] },
@@ -75,6 +78,8 @@ const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
     id: 'help',
     title: '主窗口与帮助指引',
     items: [
+      { label: 'Ctrl+Shift+P 全局命令面板', keys: ['Ctrl', 'Shift', 'P'], keywords: 'command palette 命令 面板 f2' },
+      { label: 'Alt+1~5 快速切换主导航', keys: ['Alt', '1~5'], keywords: 'tab nav 主导航 切换 页面' },
       { label: 'Spotlight 查词', keys: ['Ctrl', 'K'] },
       { label: '打开系统设置', keys: ['Ctrl', ','] },
       { label: '立即重译', keys: ['Ctrl', 'Enter'] },
@@ -88,6 +93,28 @@ const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
 export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClose }) => {
   const { isLight } = useAppTheme();
   const modalRef = React.useRef<HTMLDivElement>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    if (!isOpen) {
+      setSearchQuery('');
+    }
+  }, [isOpen]);
+
+  const filteredCategories = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return SHORTCUT_CATEGORIES;
+    return SHORTCUT_CATEGORIES.map((category) => {
+      const catMatches = category.title.toLowerCase().includes(q);
+      const items = catMatches
+        ? category.items
+        : category.items.filter((item) => {
+            const haystack = `${item.label} ${item.keys.join(' ')} ${item.keywords || ''}`.toLowerCase();
+            return haystack.includes(q);
+          });
+      return { ...category, items };
+    }).filter((category) => category.items.length > 0);
+  }, [searchQuery]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -95,9 +122,28 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
     const focusableElementsString = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === '?' || e.key === 'F1') {
+      if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+
+      if (e.key === 'F1') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+
+      if (e.key === '?') {
+        const target = e.target as HTMLElement | null;
+        const active = document.activeElement as HTMLElement | null;
+        const typingInInput =
+          (target && typeof target.closest === 'function' && !!target.closest('input, textarea, select, [contenteditable="true"]')) ||
+          (active && typeof active.closest === 'function' && !!active.closest('input, textarea, select, [contenteditable="true"]'));
+        if (!typingInInput) {
+          e.preventDefault();
+          onClose();
+        }
         return;
       }
 
@@ -123,15 +169,18 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
     };
 
     // Auto focus close button initially
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (modalRef.current) {
-        const closeBtn = modalRef.current.querySelector('button');
+        const closeBtn = modalRef.current.querySelector('button[aria-label="关闭"]') as HTMLElement | null;
         if (closeBtn) closeBtn.focus();
       }
     }, 50);
 
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -144,7 +193,7 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
     >
       <div
         ref={modalRef}
-        className="vision-modal-shell vision-modal-enter relative w-full max-w-3xl p-6 space-y-6 transition-all overflow-hidden rounded-[26px]"
+        className="vision-modal-shell vision-modal-enter relative w-full max-w-3xl max-h-[86vh] flex flex-col p-6 space-y-4 transition-all overflow-hidden rounded-[26px]"
         style={{
           color: 'var(--g-text-1)',
         }}
@@ -158,7 +207,7 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
         <div className="absolute -bottom-24 -right-24 w-64 h-64 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
 
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b pb-4" style={{ borderColor: 'var(--g-border)' }}>
+        <div className="flex items-center justify-between border-b pb-4 shrink-0" style={{ borderColor: 'var(--g-border)' }}>
           <div className="flex items-center gap-3">
             <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-500 shadow-inner">
               <Keyboard className="w-5 h-5" />
@@ -192,49 +241,115 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
           </button>
         </div>
 
-        {/* Modal Body: 4 Category Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {SHORTCUT_CATEGORIES.map((category) => (
-            <div
-              key={category.id}
-              className="lg-panel rounded-xl p-4 space-y-3 shadow-lg transition"
-              data-testid={`category-${category.id}`}
-              style={{
-                background: 'var(--g-surface-2)',
-                borderColor: 'var(--g-border)',
-              }}
+        {/* Top Instant Filter Search Bar */}
+        <div
+          className="relative flex items-center gap-2.5 rounded-xl border px-3 py-2 shrink-0"
+          style={{
+            background: 'var(--g-surface-2)',
+            borderColor: 'var(--g-border)',
+          }}
+        >
+          <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--g-text-3)' }} />
+          <input
+            type="text"
+            data-testid="cheatsheet-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索快捷键或功能（如：底板、放大镜、命令）..."
+            aria-label="搜索快捷键或功能"
+            className={`w-full bg-transparent text-xs font-medium outline-none pr-6 ${
+              isLight
+                ? 'text-slate-800 placeholder:text-slate-400'
+                : 'text-zinc-100 placeholder:text-zinc-500'
+            }`}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery('')}
+              className={`absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full transition cursor-pointer ${
+                isLight
+                  ? 'text-slate-400 hover:text-slate-700 hover:bg-black/5'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/10'
+              }`}
+              title="清空搜索"
             >
-              <h3 className="text-sm font-semibold flex items-center gap-2 border-b pb-2" style={{ color: 'var(--accent-text)', borderColor: 'var(--g-hairline)' }}>
-                {(() => { const CatIcon = CATEGORY_ICONS[category.id] || Keyboard; return <CatIcon className="h-4 w-4" />; })()}
-                <span>{category.title}</span>
-              </h3>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
 
-              <div className="space-y-2">
-                {category.items.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center justify-between text-xs py-1 px-2 rounded-lg hover:bg-[var(--g-surface-3)] transition"
-                  >
-                    <span className="font-medium" style={{ color: 'var(--g-text-1)' }}>{item.label}</span>
-                    <div className="flex items-center gap-1">
-                      {item.keys.map((k, kIdx) => (
-                        <React.Fragment key={kIdx}>
-                          {kIdx > 0 && <span className="text-[10px]" style={{ color: 'var(--g-text-3)' }}>+</span>}
-                          <kbd className="px-2 py-0.5 text-xs font-mono font-semibold rounded-md shadow-xs inline-flex items-center justify-center min-w-[24px]">
-                            {k}
-                          </kbd>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
+        {/* Modal Body: 4 Category Cards Grid (or Empty Result State) */}
+        <div className="flex-1 overflow-y-auto scrollbar-thin pr-0.5">
+          {filteredCategories.length === 0 ? (
+            <div
+              data-testid="cheatsheet-empty-state"
+              className="flex flex-col items-center justify-center gap-2 py-12 text-center rounded-xl border border-dashed"
+              style={{ borderColor: 'var(--g-border)', color: 'var(--g-text-2)' }}
+            >
+              <Search className="h-6 w-6 opacity-50" />
+              <p className="text-xs font-medium">
+                未找到与「{searchQuery.trim()}」匹配的快捷键
+              </p>
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="mt-1 px-3 py-1 rounded-full text-[11px] font-medium border cursor-pointer transition hover:bg-[var(--g-surface-3)]"
+                style={{
+                  borderColor: 'var(--g-border)',
+                  background: 'var(--g-surface-2)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                清空搜索条件
+              </button>
             </div>
-          ))}
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredCategories.map((category) => (
+                <div
+                  key={category.id}
+                  className="lg-panel rounded-xl p-4 space-y-3 shadow-lg transition"
+                  data-testid={`category-${category.id}`}
+                  style={{
+                    background: 'var(--g-surface-2)',
+                    borderColor: 'var(--g-border)',
+                  }}
+                >
+                  <h3 className="text-sm font-semibold flex items-center gap-2 border-b pb-2" style={{ color: 'var(--accent-text)', borderColor: 'var(--g-hairline)' }}>
+                    {(() => { const CatIcon = CATEGORY_ICONS[category.id] || Keyboard; return <CatIcon className="h-4 w-4" />; })()}
+                    <span>{category.title}</span>
+                  </h3>
+
+                  <div className="space-y-2">
+                    {category.items.map((item, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between text-xs py-1 px-2 rounded-lg hover:bg-[var(--g-surface-3)] transition gap-2"
+                      >
+                        <span className="font-medium" style={{ color: 'var(--g-text-1)' }}>{item.label}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {item.keys.map((k, kIdx) => (
+                            <React.Fragment key={kIdx}>
+                              {kIdx > 0 && <span className="text-[10px]" style={{ color: 'var(--g-text-3)' }}>+</span>}
+                              <kbd className="px-2 py-0.5 text-xs font-mono font-semibold rounded-md shadow-xs inline-flex items-center justify-center min-w-[24px]">
+                                {k}
+                              </kbd>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Modal Footer / Guidance */}
-        <div className="flex items-center justify-between pt-2 text-[11px] border-t" style={{ borderColor: 'var(--g-border)', color: 'var(--g-text-3)' }}>
+        <div className="flex items-center justify-between pt-2 text-[11px] border-t shrink-0" style={{ borderColor: 'var(--g-border)', color: 'var(--g-text-3)' }}>
           <div className="flex items-center gap-1.5" style={{ color: 'var(--g-text-2)' }}>
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             <span>符合 WCAG 4.5:1 AA 对比度标准</span>

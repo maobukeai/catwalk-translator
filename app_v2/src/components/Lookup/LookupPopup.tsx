@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { X, Copy, Check, Volume2, Star, Pin } from 'lucide-react';
+import { X, Copy, Check, Volume2, Star, Pin, BookPlus, ArrowUpRight } from 'lucide-react';
 import {
   cmdAddHistory,
   cmdGetHistory,
   cmdGetLookupPayload,
   cmdHideLookupPopup,
   cmdOpenPin,
+  cmdShowMainWindow,
   cmdToggleFavorite,
+  cmdUpsertCustomGlossaryEntry,
   isTauri,
 } from '../../services/tauri';
 import { speakText } from '../../services/tts';
@@ -34,6 +36,8 @@ export const LookupPopupApp: React.FC = () => {
   const [isFavorite, setIsFavorite] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
+  const [glossarySaved, setGlossarySaved] = useState(false);
+  const [glossaryBusy, setGlossaryBusy] = useState(false);
   const { isLight } = useAppTheme();
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -97,6 +101,8 @@ export const LookupPopupApp: React.FC = () => {
     setIsFavorite(false);
     setFavoriteBusy(false);
     setPinBusy(false);
+    setGlossarySaved(false);
+    setGlossaryBusy(false);
     if (payload) {
       hideTimerRef.current = setTimeout(hide, 12_000);
     }
@@ -230,6 +236,54 @@ export const LookupPopupApp: React.FC = () => {
         setPinBusy(false);
       }
     }
+  };
+
+  const handleAddToGlossary = async () => {
+    if (!payload || glossaryBusy) return;
+    const source = payload.text.trim();
+    if (!source) return;
+    const target = resolvePrimaryTranslation(payload).trim();
+    if (!target) return;
+    const seq = payloadSeqRef.current;
+    setGlossaryBusy(true);
+    try {
+      const idSuffix =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}`;
+      await cmdUpsertCustomGlossaryEntry({
+        id: `gloss_lookup_${idSuffix}`,
+        source,
+        target,
+        category: '划词摘录',
+        createdAt: Date.now(),
+      });
+      if (seq === payloadSeqRef.current) {
+        setGlossarySaved(true);
+      }
+    } catch (err) {
+      console.warn('LookupPopup add glossary failed:', err);
+    } finally {
+      if (seq === payloadSeqRef.current) {
+        setGlossaryBusy(false);
+      }
+    }
+  };
+
+  const handleOpenInMain = async () => {
+    if (!payload) return;
+    const text = payload.text.trim() || payload.text;
+    window.dispatchEvent(
+      new CustomEvent('catwalk:open-in-translator', {
+        detail: { text },
+      })
+    );
+    try {
+      await cmdShowMainWindow();
+    } catch (err) {
+      console.warn('LookupPopup show main window failed:', err);
+    }
+    hide();
   };
 
   if (!payload) {
@@ -391,6 +445,41 @@ export const LookupPopupApp: React.FC = () => {
               title={isFavorite ? '已收藏至生词本（点击取消）' : '收藏至生词本'}
             >
               <Star className={`h-3.5 w-3.5 ${isFavorite ? 'fill-current' : ''}`} />
+            </button>
+            <button
+              type="button"
+              data-testid="lookup-add-glossary-btn"
+              aria-label="记入术语库"
+              aria-pressed={glossarySaved}
+              data-saved={glossarySaved ? 'true' : 'false'}
+              disabled={glossaryBusy}
+              onClick={() => void handleAddToGlossary()}
+              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
+                glossarySaved
+                  ? isLight
+                    ? 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/20'
+                    : 'bg-emerald-400/15 text-emerald-400 hover:bg-emerald-400/25'
+                  : isLight
+                  ? 'hover:bg-[var(--accent-soft)] text-slate-400 hover:text-[var(--accent-text)]'
+                  : 'hover:bg-white/10 text-zinc-400 hover:text-zinc-100'
+              }`}
+              title={glossarySaved ? '已记入术语库' : '记入术语库'}
+            >
+              {glossarySaved ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <BookPlus className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              data-testid="lookup-open-main-btn"
+              aria-label="主窗打开"
+              onClick={() => void handleOpenInMain()}
+              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                isLight
+                  ? 'hover:bg-[var(--accent-soft)] text-slate-400 hover:text-[var(--accent-text)]'
+                  : 'hover:bg-white/10 text-zinc-400 hover:text-zinc-100'
+              }`}
+              title="送入主窗口精翻"
+            >
+              <ArrowUpRight className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"

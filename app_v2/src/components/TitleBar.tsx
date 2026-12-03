@@ -10,6 +10,7 @@ interface TitleBarProps {
   onTriggerCapture?: () => void;
   hotkey?: string;
   onQuickSearch?: () => void;
+  onOpenCommandPalette?: () => void;
   onOpenAbout?: () => void;
   onRequestClose?: () => void;
   onOpenQuickWindow?: () => void;
@@ -27,6 +28,7 @@ const INTERACTIVE_DRAG_EXCLUDE =
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   onQuickSearch,
+  onOpenCommandPalette,
   onOpenAbout,
   onRequestClose,
   onOpenQuickWindow,
@@ -165,7 +167,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     status === 'failed' ? 'OCR 异常' :
     'OCR 待机';
 
-  const hasUtilityPill = Boolean(onToggleAlwaysOnTop || onOpenQuickWindow || onQuickSearch || onOpenAbout);
+  const hasUtilityPill = Boolean(onToggleAlwaysOnTop || onOpenQuickWindow || onQuickSearch || onOpenCommandPalette || onOpenAbout);
 
   return (
     <header
@@ -316,6 +318,28 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 ) : (
                   <span className="font-mono text-[10.5px]">Ctrl+K</span>
                 )}
+              </button>
+            )}
+
+            {/* 全局命令面板入口（Ctrl+Shift+P / F2） */}
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                data-tauri-drag-region={false}
+                data-testid="titlebar-command-palette-btn"
+                onClick={onOpenCommandPalette}
+                className={`group flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                  isLight
+                    ? 'text-slate-600 hover:text-slate-900 hover:bg-black/5'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+                title="全局命令面板 (Ctrl+Shift+P / F2)"
+                aria-label="全局命令面板"
+              >
+                <Command className={`h-3 w-3 shrink-0 transition-colors ${
+                  isLight ? 'text-sky-600 group-hover:text-sky-700' : 'text-sky-400 group-hover:text-sky-300'
+                }`} />
+                <span className="hidden sm:inline">命令</span>
               </button>
             )}
 
