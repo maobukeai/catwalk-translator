@@ -672,7 +672,7 @@ pub async fn cmd_fetch_tts_audio(
         _ => "5",
     };
 
-    let client = crate::translator::create_http_client(4000);
+    let client = crate::translator::shared_pipeline().client();
 
     let encoded_text = crate::translator::urlencoding_encode(trimmed);
 
