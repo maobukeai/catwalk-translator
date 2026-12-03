@@ -221,6 +221,13 @@ describe("Quick Lookup, PinWindow, SearchPanel & Vocabulary Boost", () => {
       expect(opacityBtn).toHaveTextContent("100%");
       expect(rootEl.style.opacity).toBe("1");
 
+      // Header pills and title must keep shrink-0 + whitespace-nowrap to prevent wrapping at 440-460px
+      expect(screen.getByTestId("tab-translate").className).toContain("whitespace-nowrap");
+      expect(screen.getByTestId("tab-translate").className).toContain("shrink-0");
+      expect(screen.getByTestId("tab-chat").className).toContain("whitespace-nowrap");
+      expect(screen.getByTestId("tab-chat").className).toContain("shrink-0");
+      expect(screen.getByTitle("复制全部译文").className).toContain("w-6");
+
       fireEvent.click(opacityBtn);
       expect(opacityBtn).toHaveTextContent("80%");
       expect(rootEl.style.opacity).toBe("0.8");
