@@ -29,11 +29,55 @@ import {
   Command,
   X,
   CornerDownLeft,
+  Clock,
+  Wand2,
 } from "lucide-react";
 import { useAppTheme } from "../hooks/useAppTheme";
+import {
+  useAppAccent,
+  ACCENT_PALETTES,
+  AURORA_INTENSITY_OPTIONS,
+} from "../hooks/useAppAccent";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import type { AppSettings } from "../services/types";
 import type { AppTab } from "./Dock";
+
+export const RECENT_COMMANDS_STORAGE_KEY = "catwalk_cmd_recent_v1";
+const MAX_RECENT_COMMANDS = 5;
+
+function readRecentCommandIds(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_COMMANDS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const id of parsed) {
+      if (typeof id === "string" && id.trim() && !seen.has(id)) {
+        seen.add(id);
+        result.push(id);
+        if (result.length >= MAX_RECENT_COMMANDS) break;
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentCommandIds(ids: string[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      RECENT_COMMANDS_STORAGE_KEY,
+      JSON.stringify(ids.slice(0, MAX_RECENT_COMMANDS))
+    );
+  } catch {
+    /* ignore restricted storage */
+  }
+}
 
 export type SettingsCategoryKey =
   | "appearance"
@@ -58,6 +102,7 @@ export interface CommandPaletteModalProps {
 }
 
 type CommandGroup =
+  | "最近执行"
   | "翻译与取词"
   | "页面与设置直达"
   | "外观与窗口快捷控制"
@@ -72,6 +117,7 @@ interface CommandItem {
   keywords: string;
   shortcut?: string[];
   badge?: string;
+  swatchGradient?: string;
   icon: React.ElementType;
   run: () => void;
 }
@@ -155,8 +201,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onOpenCheatSheet,
 }) => {
   const { isLight } = useAppTheme();
+  const { accent, auroraIntensity, setAccent, setAuroraIntensity } = useAppAccent();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [recentIds, setRecentIds] = useState<string[]>(() => readRecentCommandIds());
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -423,9 +471,34 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           window.dispatchEvent(new CustomEvent("open-onboarding"));
         },
       },
+      // ── 6 套强调色切换命令 ──
+      ...ACCENT_PALETTES.map<CommandItem>((palette) => ({
+        id: `accent-${palette.id}`,
+        group: "外观与窗口快捷控制",
+        title: `切换强调色：${palette.label}`,
+        subtitle: `立即将全局强调色与极光色板切换为 ${palette.label} (${palette.subLabel})`,
+        keywords: `accent palette color ${palette.id} ${palette.subLabel.toLowerCase()} ${palette.label} 强调色 主题色 配色`,
+        badge: accent === palette.id ? "当前" : undefined,
+        swatchGradient: palette.swatchGradient,
+        icon: Palette,
+        run: () => setAccent(palette.id),
+      })),
+      // ── 极光流光强度命令 ──
+      ...AURORA_INTENSITY_OPTIONS.map<CommandItem>((opt) => ({
+        id: `aurora-${opt.id}`,
+        group: "外观与窗口快捷控制",
+        title: `极光流光：${opt.label}`,
+        subtitle: `${opt.desc}（调整窗口液态极光氛围强度）`,
+        keywords: `aurora intensity glow ${opt.id} ${opt.label} 极光 流光 氛围 强度`,
+        badge: auroraIntensity === opt.id ? "当前" : undefined,
+        icon: Wand2,
+        run: () => setAuroraIntensity(opt.id),
+      })),
     ];
   }, [
     activeTheme,
+    accent,
+    auroraIntensity,
     alwaysOnTop,
     blurEnabled,
     captureHotkey,
@@ -438,6 +511,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onTriggerClipboard,
     onOpenQuickWindow,
     onOpenCheatSheet,
+    setAccent,
+    setAuroraIntensity,
   ]);
 
   const { groupedSections, filteredCommands } = useMemo(() => {
@@ -465,14 +540,52 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       });
     }
 
-    const sections: { group: CommandGroup; entries: { item: CommandItem; flatIndex: number }[] }[] = [];
+    const sections: {
+      group: CommandGroup;
+      sectionTestId?: string;
+      isRecent?: boolean;
+      entries: { item: CommandItem; flatIndex: number; entryKey: string; entryTestId: string }[];
+    }[] = [];
     const flat: CommandItem[] = [];
+
+    // 搜索框为空时，顶部置顶呈现最近执行的最多 5 条命令
+    if (!trimmed && recentIds.length > 0) {
+      const commandById = new Map(baseCommands.map((cmd) => [cmd.id, cmd]));
+      const recentCommands = recentIds
+        .map((id) => commandById.get(id))
+        .filter((cmd): cmd is CommandItem => Boolean(cmd))
+        .slice(0, MAX_RECENT_COMMANDS);
+
+      if (recentCommands.length > 0) {
+        const recentEntries = recentCommands.map((item) => {
+          const flatIndex = flat.length;
+          flat.push(item);
+          return {
+            item,
+            flatIndex,
+            entryKey: `recent-${item.id}`,
+            entryTestId: `cmd-recent-item-${item.id}`,
+          };
+        });
+        sections.push({
+          group: "最近执行",
+          sectionTestId: "cmd-recent-group",
+          isRecent: true,
+          entries: recentEntries,
+        });
+      }
+    }
 
     for (const group of baseGroups) {
       const entries = bucketMap.get(group)!.map(({ item }) => {
         const flatIndex = flat.length;
         flat.push(item);
-        return { item, flatIndex };
+        return {
+          item,
+          flatIndex,
+          entryKey: item.id,
+          entryTestId: item.testId ?? `cmd-item-${item.id}`,
+        };
       });
       sections.push({ group, entries });
     }
@@ -515,19 +628,25 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       const fallbackEntries = fallbackItems.map((item) => {
         const flatIndex = flat.length;
         flat.push(item);
-        return { item, flatIndex };
+        return {
+          item,
+          flatIndex,
+          entryKey: item.id,
+          entryTestId: item.testId ?? `cmd-item-${item.id}`,
+        };
       });
       sections.push({ group: "快捷文本直达", entries: fallbackEntries });
     }
 
     return { groupedSections: sections, filteredCommands: flat };
-  }, [baseCommands, query]);
+  }, [baseCommands, query, recentIds]);
 
-  // 打开时重置查询与焦点
+  // 打开时重置查询、同步最近执行记忆与焦点
   useEffect(() => {
     if (!isOpen) return;
     setQuery("");
     setSelectedIndex(0);
+    setRecentIds(readRecentCommandIds());
     const raf = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
@@ -554,6 +673,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
   const executeCommand = (item: CommandItem | undefined) => {
     if (!item) return;
+    if (!item.id.startsWith("fallback-")) {
+      const nextRecent = [
+        item.id,
+        ...readRecentCommandIds().filter((id) => id !== item.id),
+      ].slice(0, MAX_RECENT_COMMANDS);
+      writeRecentCommandIds(nextRecent);
+      setRecentIds(nextRecent);
+    }
     onClose();
     item.run();
   };
@@ -607,9 +734,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         className="vision-modal-shell vision-modal-enter relative w-full max-w-2xl overflow-hidden rounded-[24px] flex flex-col max-h-[76vh]"
         style={{ color: "var(--g-text-1)" }}
       >
-        {/* 顶部棱镜光晕 */}
-        <div className="pointer-events-none absolute -top-20 -left-16 h-48 w-48 rounded-full bg-sky-500/12 blur-3xl" />
-        <div className="pointer-events-none absolute -bottom-20 -right-16 h-48 w-48 rounded-full bg-indigo-500/10 blur-3xl" />
+        {/* 顶部棱镜光晕（随强调色联动） */}
+        <div
+          className="pointer-events-none absolute -top-20 -left-16 h-48 w-48 rounded-full blur-3xl opacity-55"
+          style={{ background: "var(--accent-soft)" }}
+        />
+        <div
+          className="pointer-events-none absolute -bottom-20 -right-16 h-48 w-48 rounded-full blur-3xl opacity-45"
+          style={{ background: "var(--accent-soft)" }}
+        />
 
         {/* 搜索输入框 */}
         <div
@@ -671,26 +804,32 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           aria-label="可执行命令列表"
         >
           {groupedSections.map((section) => (
-            <div key={section.group} className="space-y-1">
+            <div
+              key={section.group}
+              data-testid={section.sectionTestId}
+              className="space-y-1"
+            >
               <div
-                className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider select-none"
-                style={{ color: "var(--g-text-3)" }}
+                className="flex items-center gap-1.5 px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider select-none"
+                style={{ color: section.isRecent ? "var(--accent-text)" : "var(--g-text-3)" }}
               >
-                {section.group}
+                {section.isRecent && <Clock className="h-3 w-3 shrink-0" />}
+                <span>{section.group}</span>
               </div>
-              {section.entries.map(({ item, flatIndex }) => {
+              {section.entries.map(({ item, flatIndex, entryKey, entryTestId }) => {
                 const Icon = item.icon;
                 const isSelected = flatIndex === selectedIndex;
                 return (
                   <button
-                    key={item.id}
+                    key={entryKey}
                     ref={(el) => {
                       itemRefs.current[flatIndex] = el;
                     }}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
-                    data-testid={item.testId ?? `cmd-item-${item.id}`}
+                    data-testid={entryTestId}
+                    data-command-id={item.id}
                     data-selected={isSelected ? "true" : "false"}
                     onMouseEnter={() => setSelectedIndex(flatIndex)}
                     onClick={() => executeCommand(item)}
@@ -714,7 +853,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                             : "bg-white/[0.05] border-white/10 text-zinc-400"
                         }`}
                       >
-                        <Icon className="h-3.5 w-3.5" />
+                        {item.swatchGradient ? (
+                          <span
+                            className="h-3.5 w-3.5 rounded-full shrink-0"
+                            style={{
+                              background: item.swatchGradient,
+                              boxShadow: "0 0 0 1px rgba(255,255,255,0.35)",
+                            }}
+                          />
+                        ) : (
+                          <Icon className="h-3.5 w-3.5" />
+                        )}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">

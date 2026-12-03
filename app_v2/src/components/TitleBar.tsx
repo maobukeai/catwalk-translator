@@ -1,10 +1,21 @@
-import React, { useState, useEffect } from "react";
-import { X, Minus, Square, Command, Info, Pin } from "lucide-react";
+import React, { useState, useEffect, useRef } from "react";
+import { X, Minus, Square, Command, Info, Pin, Sun, Moon, Monitor, Check } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "../services/tauri";
 import { useAppTheme } from "../hooks/useAppTheme";
+import { useAppAccent, ACCENT_PALETTES } from "../hooks/useAppAccent";
 import { useOcrStatus } from "../hooks/useOcrStatus";
+import { useSettingsStore } from "../stores/useSettingsStore";
 import appIcon from "../assets/app_icon_v2.png";
+
+type CycleThemeMode = "light" | "dark" | "system";
+
+const THEME_CYCLE_ORDER: readonly CycleThemeMode[] = ["light", "dark", "system"];
+const THEME_MODE_LABELS: Record<CycleThemeMode, string> = {
+  light: "浅色主题",
+  dark: "深色主题",
+  system: "跟随系统",
+};
 
 interface TitleBarProps {
   onTriggerCapture?: () => void;
@@ -146,9 +157,45 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     void handleMaximize(e);
   };
 
-  const { isLight } = useAppTheme();
+  const { isLight, theme } = useAppTheme();
+  const { accent, accentMeta, setAccent } = useAppAccent();
+  const [accentPopoverOpen, setAccentPopoverOpen] = useState(false);
+  const accentMenuRef = useRef<HTMLDivElement>(null);
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   const { status, detail } = useOcrStatus();
+
+  const normalizedTheme: CycleThemeMode =
+    theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+  const nextTheme: CycleThemeMode =
+    THEME_CYCLE_ORDER[(THEME_CYCLE_ORDER.indexOf(normalizedTheme) + 1) % THEME_CYCLE_ORDER.length];
+
+  const handleCycleTheme = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    useSettingsStore.getState().setThemeMode(nextTheme);
+  };
+
+  useEffect(() => {
+    if (!accentPopoverOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (!accentMenuRef.current?.contains(e.target as Node)) {
+        setAccentPopoverOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccentPopoverOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [accentPopoverOpen]);
+
+  const ThemeIcon =
+    normalizedTheme === 'light' ? Sun : normalizedTheme === 'dark' ? Moon : Monitor;
 
   const ocrDotColor =
     status === 'ready' ? 'var(--ok)' :
@@ -236,7 +283,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       {/* 中间：原生窗口可拖拽区域 */}
       <div data-tauri-drag-region className="flex-1 h-full min-w-8" />
 
-      {/* 右侧：统一轻磨砂功能胶囊（置顶 + 贴图 + ⌘K + 关于） + Windows 11 Fluent 窗口控制三件套 */}
+      {/* 右侧：统一轻磨砂功能胶囊（主题循环 + 强调色球 + 置顶 + 贴图 + ⌘K + 关于） + Windows 11 Fluent 窗口控制三件套 */}
       <div className="flex items-center gap-2" data-tauri-drag-region={false}>
         {hasUtilityPill && (
           <div
@@ -247,6 +294,108 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               boxShadow: 'var(--g-inset-top)',
             }}
           >
+            {/* 昼夜主题一键循环（light → dark → system） */}
+            <button
+              type="button"
+              data-tauri-drag-region={false}
+              data-testid="titlebar-theme-cycle-btn"
+              data-theme-mode={normalizedTheme}
+              onClick={handleCycleTheme}
+              aria-label={`切换主题（当前：${THEME_MODE_LABELS[normalizedTheme]}）`}
+              title={`当前主题：${THEME_MODE_LABELS[normalizedTheme]}（点击切换至${THEME_MODE_LABELS[nextTheme]}）`}
+              className={`group flex items-center justify-center rounded-full px-2 py-1 text-[11px] font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                isLight
+                  ? 'text-slate-600 hover:text-[var(--accent-text)] hover:bg-[var(--accent-soft)]'
+                  : 'text-zinc-300 hover:text-[var(--accent-text)] hover:bg-[var(--accent-soft)]'
+              }`}
+            >
+              <ThemeIcon
+                className="h-3.5 w-3.5 shrink-0 transition-transform duration-150 group-hover:scale-110"
+                style={{ color: 'var(--accent-text)' }}
+              />
+            </button>
+
+            {/* 6 色强调色极速切换圆点与气泡 */}
+            <div ref={accentMenuRef} className="relative flex items-center" data-tauri-drag-region={false}>
+              <button
+                type="button"
+                data-tauri-drag-region={false}
+                data-testid="titlebar-accent-dot"
+                data-accent={accent}
+                aria-haspopup="menu"
+                aria-expanded={accentPopoverOpen}
+                aria-label={`切换强调色（当前：${accentMeta.label}）`}
+                title={`强调色：${accentMeta.label}（点击切换 6 套主题色）`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAccentPopoverOpen((prev) => !prev);
+                }}
+                className={`group flex items-center justify-center rounded-full px-1.5 py-1 transition-all duration-150 cursor-pointer active:scale-95 ${
+                  accentPopoverOpen
+                    ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent-border)]'
+                    : isLight
+                      ? 'hover:bg-black/5'
+                      : 'hover:bg-white/10'
+                }`}
+              >
+                <span
+                  className="h-3 w-3 rounded-full shrink-0 transition-transform duration-150 group-hover:scale-110"
+                  style={{
+                    background: accentMeta.swatchGradient,
+                    boxShadow: '0 0 0 1.5px var(--accent-border), 0 0 8px var(--accent-soft)',
+                  }}
+                />
+              </button>
+
+              {accentPopoverOpen && (
+                <div
+                  data-testid="titlebar-accent-popover"
+                  data-tauri-drag-region={false}
+                  role="menu"
+                  aria-label="选择强调色"
+                  onClick={(e) => e.stopPropagation()}
+                  className="tooltip-pop absolute right-0 top-[calc(100%+8px)] z-[120] flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 backdrop-blur-xl"
+                  style={{
+                    background: 'var(--g-dock-bg)',
+                    borderColor: 'var(--g-dock-border)',
+                    boxShadow: 'var(--g-dock-shadow)',
+                  }}
+                >
+                  {ACCENT_PALETTES.map((palette) => {
+                    const isSelected = palette.id === accent;
+                    return (
+                      <button
+                        key={palette.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        data-testid={`titlebar-accent-option-${palette.id}`}
+                        data-active={isSelected ? 'true' : 'false'}
+                        aria-label={`强调色：${palette.label}`}
+                        title={`${palette.label} (${palette.subLabel})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setAccent(palette.id);
+                          setAccentPopoverOpen(false);
+                        }}
+                        className={`relative flex h-5 w-5 items-center justify-center rounded-full transition-transform duration-150 cursor-pointer hover:scale-115 active:scale-95 ${
+                          isSelected ? 'ring-2 ring-offset-1 ring-[var(--accent-border)]' : 'opacity-85 hover:opacity-100'
+                        }`}
+                        style={{
+                          background: palette.swatchGradient,
+                          boxShadow: isSelected ? '0 0 10px var(--accent-soft)' : undefined,
+                        }}
+                      >
+                        {isSelected && <Check className="h-2.5 w-2.5 text-white drop-shadow" strokeWidth={3} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className={`mx-0.5 h-3 w-px ${isLight ? 'bg-black/10' : 'bg-white/12'}`} aria-hidden />
+
             {/* 主窗口置顶一键开关 */}
             {onToggleAlwaysOnTop && (
               <button
@@ -259,9 +408,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 title={alwaysOnTop ? "取消窗口置顶" : "置顶主窗口"}
                 className={`group flex items-center justify-center rounded-full px-2 py-1 text-[11px] font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
                   alwaysOnTop
-                    ? isLight
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-border)]'
-                      : 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/40'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-border)]'
                     : isLight
                       ? 'text-slate-600 hover:text-slate-900 hover:bg-black/5'
                       : 'text-zinc-300 hover:text-white hover:bg-white/10'
@@ -289,9 +436,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 title={`打开/收起桌面贴图 (${quickWindowHotkey})`}
                 aria-label="贴图"
               >
-                <Pin className={`h-3 w-3 shrink-0 transition-colors ${
-                  isLight ? 'text-indigo-500 group-hover:text-indigo-600' : 'text-indigo-400 group-hover:text-indigo-300'
-                }`} />
+                <Pin
+                  className="h-3 w-3 shrink-0 opacity-85 transition-opacity group-hover:opacity-100"
+                  style={{ color: 'var(--accent-text)' }}
+                />
                 <span>贴图</span>
               </button>
             )}
@@ -336,9 +484,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 title="全局命令面板 (Ctrl+Shift+P / F2)"
                 aria-label="全局命令面板"
               >
-                <Command className={`h-3 w-3 shrink-0 transition-colors ${
-                  isLight ? 'text-sky-600 group-hover:text-sky-700' : 'text-sky-400 group-hover:text-sky-300'
-                }`} />
+                <Command
+                  className="h-3 w-3 shrink-0 opacity-85 transition-opacity group-hover:opacity-100"
+                  style={{ color: 'var(--accent-text)' }}
+                />
                 <span className="hidden sm:inline">命令</span>
               </button>
             )}
@@ -357,9 +506,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 title="查看软件信息、版本更新与技术架构"
                 aria-label="软件信息"
               >
-                <Info className={`h-3.5 w-3.5 shrink-0 transition-colors ${
-                  isLight ? 'text-blue-500 group-hover:text-blue-600' : 'text-blue-400 group-hover:text-blue-300'
-                }`} />
+                <Info
+                  className="h-3.5 w-3.5 shrink-0 opacity-85 transition-opacity group-hover:opacity-100"
+                  style={{ color: 'var(--accent-text)' }}
+                />
               </button>
             )}
           </div>
