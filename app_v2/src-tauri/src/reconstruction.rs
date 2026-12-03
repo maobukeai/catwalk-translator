@@ -28,6 +28,87 @@ fn is_cjk_or_fullwidth(c: char) -> bool {
     )
 }
 
+/// 判断前段与后段是否为英文自然断词连字符（如 `"subsur-"` + `"face"`、`"configu-"` + `"ration"`）。
+/// 规则：
+/// - 前段去尾空白后以 `[A-Za-z]-` 结尾（排除 `--` 破折号）；
+/// - 连字符前一个字母为小写，或连字符前紧贴词长 >= 3（保留 `"3D-Coat"`、`"X-ray"` 等专名/缩写连字符）；
+/// - 后段去首空白后以小写 ASCII 字母 `[a-z]` 开头。
+fn should_dehyphenate_join(left: &str, right: &str) -> bool {
+    let left_trimmed = left.trim_end();
+    let right_trimmed = right.trim_start();
+    if !left_trimmed.ends_with('-') || left_trimmed.ends_with("--") {
+        return false;
+    }
+    let before = &left_trimmed[..left_trimmed.len() - 1];
+    let Some(prev_ch) = before.chars().last() else {
+        return false;
+    };
+    if !prev_ch.is_ascii_alphabetic() {
+        return false;
+    }
+    let word_len = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    if !prev_ch.is_ascii_lowercase() && word_len < 3 {
+        return false;
+    }
+    right_trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+}
+
+/// 温和清洗多词行首尾被 UI 边框误识的孤立单个竖线 `|` / `¦`
+/// （例如 `"| Render Settings"` → `"Render Settings"`），
+/// 绝不误伤代码管道符 `a | b`、逻辑或 `||`、单 token `|x|` 或表格分隔符 `| a | b |`。
+fn strip_isolated_edge_pipes(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || (!trimmed.starts_with(['|', '¦']) && !trimmed.ends_with(['|', '¦']))
+    {
+        return text.to_string();
+    }
+
+    let mut inner = trimmed;
+    let mut stripped = false;
+
+    if let Some(first) = inner.chars().next() {
+        if matches!(first, '|' | '¦') {
+            let rest = &inner[first.len_utf8()..];
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                inner = rest.trim_start();
+                stripped = true;
+            }
+        }
+    }
+
+    if let Some(last) = inner.chars().next_back() {
+        if matches!(last, '|' | '¦') {
+            let prefix = &inner[..inner.len() - last.len_utf8()];
+            if prefix.chars().next_back().is_some_and(char::is_whitespace) {
+                inner = prefix.trim_end();
+                stripped = true;
+            }
+        }
+    }
+
+    if !stripped || inner.contains('|') || inner.contains('¦') {
+        return text.to_string();
+    }
+
+    let word_count = inner.split_whitespace().count();
+    let has_meaningful = inner
+        .chars()
+        .any(|c| c.is_alphanumeric() || is_cjk_or_fullwidth(c));
+    if word_count >= 2 && has_meaningful {
+        inner.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 pub struct LineClusterer;
 
 impl LineClusterer {
@@ -222,6 +303,9 @@ impl WordMerger {
     /// gaps between cards look like arbitrary spaces in the sentence.
     pub fn merge_prose_rows(mut blocks: Vec<TextBlock>) -> Vec<TextBlock> {
         if blocks.len() < 2 {
+            for block in &mut blocks {
+                block.text = strip_isolated_edge_pipes(&block.text);
+            }
             return blocks;
         }
         blocks.sort_by_key(|block| (block.box_rect.y, block.box_rect.x));
@@ -307,6 +391,9 @@ impl WordMerger {
             && span >= 150;
         let prose = cjk_prose || punctuated_sentence || latin_prose;
         if !prose {
+            for block in run.iter_mut() {
+                block.text = strip_isolated_edge_pipes(&block.text);
+            }
             output.append(run);
             return;
         }
@@ -320,17 +407,25 @@ impl WordMerger {
         let mut weight = 0usize;
         for block in run.drain(..) {
             if !text.is_empty() {
-                let previous = text.chars().last().unwrap();
-                let next = block.text.chars().next().unwrap_or_default();
-                let prev_needs_space = previous.is_ascii_alphanumeric()
-                    || matches!(previous, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']');
-                let next_needs_space = next.is_ascii_alphanumeric()
-                    || matches!(next, '(' | '"' | '\'');
-                if prev_needs_space && next_needs_space {
-                    text.push(' ');
+                if should_dehyphenate_join(&text, &block.text) {
+                    let trimmed_len = text.trim_end().len();
+                    text.truncate(trimmed_len - 1);
+                    text.push_str(block.text.trim_start());
+                } else {
+                    let previous = text.chars().last().unwrap();
+                    let next = block.text.chars().next().unwrap_or_default();
+                    let prev_needs_space = previous.is_ascii_alphanumeric()
+                        || matches!(previous, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']');
+                    let next_needs_space = next.is_ascii_alphanumeric()
+                        || matches!(next, '(' | '"' | '\'');
+                    if prev_needs_space && next_needs_space {
+                        text.push(' ');
+                    }
+                    text.push_str(&block.text);
                 }
+            } else {
+                text.push_str(&block.text);
             }
-            text.push_str(&block.text);
             min_x = min_x.min(block.box_rect.x);
             min_y = min_y.min(block.box_rect.y);
             max_x = max_x.max(block.box_rect.x + block.box_rect.width as i32);
@@ -339,6 +434,7 @@ impl WordMerger {
             weighted_confidence += block.confidence * chars as f32;
             weight += chars;
         }
+        let text = strip_isolated_edge_pipes(&text);
         output.push(TextBlock {
             text,
             confidence: weighted_confidence / weight as f32,
@@ -552,6 +648,7 @@ impl WordMerger {
         let final_y = min_y.max(0);
         let final_w = (max_x - final_x).max(0) as u32;
         let final_h = (max_y - final_y).max(0) as u32;
+        let text = strip_isolated_edge_pipes(&text);
 
         Some(TextBlock {
             text,
@@ -1063,5 +1160,71 @@ mod tests {
         let merged_call = WordMerger::merge_line_segments(call_expr, 20.0);
         assert_eq!(merged_call.len(), 1);
         assert_eq!(merged_call[0].text, "func(x)");
+    }
+
+    #[test]
+    fn prose_dehyphenation_rejoins_broken_english_words_and_preserves_proper_nouns_and_dashes() {
+        let block = |text: &str, x, width| TextBlock {
+            text: text.into(),
+            confidence: 0.97,
+            box_rect: BoundingBox { x, y: 120, width, height: 16 },
+        };
+        // 自然断词："subsur-" + "face" 与 "configu-" + "ration" 应无缝拼接，
+        // 而首字母大写专名 "3D-" + "Coat"、单字母大写 "X-" + "ray"、双横线 "note--" + "also" 必须保留。
+        let blocks = vec![
+            block("The", 10, 22),
+            block("subsur-", 38, 44),
+            block("face", 88, 28),
+            block("configu-", 122, 50),
+            block("ration", 178, 38),
+            block("in", 222, 14),
+            block("3D-", 242, 22),
+            block("Coat", 270, 28),
+            block("and", 304, 24),
+            block("X-", 334, 14),
+            block("ray", 354, 20),
+            block("mode--", 380, 42),
+            block("works", 428, 36),
+        ];
+        let merged = WordMerger::merge_prose_rows(blocks);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].text,
+            "The subsurface configuration in 3D-Coat and X-ray mode--works"
+        );
+    }
+
+    #[test]
+    fn isolated_edge_pipes_are_cleaned_without_touching_code_or_tables() {
+        let block = |text: &str, x, width| TextBlock {
+            text: text.into(),
+            confidence: 0.96,
+            box_rect: BoundingBox { x, y: 40, width, height: 18 },
+        };
+
+        // 首尾孤立边框竖线应被温和清除
+        let leading = WordMerger::merge_line_segments(
+            vec![block("|", 10, 6), block("Render", 22, 48), block("Settings", 76, 56)],
+            20.0,
+        );
+        assert_eq!(leading.len(), 1);
+        assert_eq!(leading[0].text, "Render Settings");
+
+        let broken_bar = WordMerger::merge_prose_rows(vec![block("¦ Viewport Shading |", 10, 140)]);
+        assert_eq!(broken_bar[0].text, "Viewport Shading");
+
+        // 代码管道符、逻辑或、表格分隔符、非空格包裹竖线绝不误伤
+        let preserved = [
+            "a | b",
+            "| Name | Value |",
+            "|| Render Settings",
+            "Render Settings ||",
+            "|Settings|",
+            "| Single",
+        ];
+        for sample in preserved {
+            let out = WordMerger::merge_prose_rows(vec![block(sample, 10, 120)]);
+            assert_eq!(out[0].text, sample, "不应误伤非边框竖线: {sample}");
+        }
     }
 }

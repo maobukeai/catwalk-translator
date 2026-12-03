@@ -339,6 +339,303 @@ fn should_merge_terminal_rows(bmp: &[u8], width: u32, height: u32, blocks: &[Tex
     dark * 100 >= blocks.len() * 80
 }
 
+const TINY_OCR_RESCUE_PAD: u32 = 8;
+
+/// 对紧凑/低对比度小选区 BMP 做温和局部对比度拉伸（避免放大纯白/纯黑平坦噪点），
+/// 并在四周补 `pad` 像素的边缘中位色留白后输出 2× 双线性超分 32bpp top-down BMP。
+/// 输出尺寸为 `(w * 2 + pad * 2, h * 2 + pad * 2)`，1× 像素 `(x, y)` 对应 2× 坐标 `(pad + 2*x, pad + 2*y)`。
+pub fn upscale_bmp_2x_with_contrast(
+    bmp: &[u8],
+    w: u32,
+    h: u32,
+    pad: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    const HEADER: usize = 54;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || pad > 256 {
+        return None;
+    }
+    let src_pixels = (w as usize).checked_mul(h as usize)?;
+    let expected_len = HEADER.checked_add(src_pixels.checked_mul(4)?)?;
+    if bmp.len() < expected_len {
+        return None;
+    }
+
+    let scaled_w = w.checked_mul(2)?;
+    let scaled_h = h.checked_mul(2)?;
+    let out_w = scaled_w.checked_add(pad.checked_mul(2)?)?;
+    let out_h = scaled_h.checked_add(pad.checked_mul(2)?)?;
+    if out_w > 8192 || out_h > 8192 {
+        return None;
+    }
+
+    let dib_h = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+    let bottom_up = dib_h > 0;
+
+    // 1. 读取源像素为 top-down BGRA，同时统计亮度直方图（O(N)）
+    let mut src = vec![0u8; src_pixels * 4];
+    let mut hist = [0u32; 256];
+    for y in 0..h {
+        let src_row = if bottom_up { h - 1 - y } else { y };
+        let row_in = HEADER + (src_row as usize) * (w as usize) * 4;
+        let row_out = (y as usize) * (w as usize) * 4;
+        for x in 0..w as usize {
+            let si = row_in + x * 4;
+            let di = row_out + x * 4;
+            let b = bmp[si];
+            let g = bmp[si + 1];
+            let r = bmp[si + 2];
+            src[di] = b;
+            src[di + 1] = g;
+            src[di + 2] = r;
+            src[di + 3] = 255;
+            let lum = ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as usize;
+            hist[lum.min(255)] += 1;
+        }
+    }
+
+    // 2. 温和局部对比度拉伸：取 1%~99% 亮度动态范围，仅在存在真实低对比度纹理（span ∈ [12, 210)）时拉伸，
+    //    平坦纯白/纯黑微噪（span < 12）或已高对比度区域（span >= 210）保持原样不放大噪点。
+    let total = src_pixels as u32;
+    let lo_target = (total / 100).max(1);
+    let hi_target = total.saturating_sub(total / 100).max(1);
+    let mut acc = 0u32;
+    let mut p_lo = 0u8;
+    let mut p_hi = 255u8;
+    let mut found_lo = false;
+    for (v, &count) in hist.iter().enumerate() {
+        acc += count;
+        if !found_lo && acc >= lo_target {
+            p_lo = v as u8;
+            found_lo = true;
+        }
+        if acc >= hi_target {
+            p_hi = v as u8;
+            break;
+        }
+    }
+    let span = p_hi.saturating_sub(p_lo) as f32;
+    if (12.0..210.0).contains(&span) {
+        let mid = (p_lo as f32 + p_hi as f32) * 0.5;
+        let gain = (210.0 / span).min(2.2);
+        let mut lut = [0u8; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = ((i as f32 - mid) * gain + mid).round().clamp(0.0, 255.0) as u8;
+        }
+        for px in src.chunks_exact_mut(4) {
+            px[0] = lut[px[0] as usize];
+            px[1] = lut[px[1] as usize];
+            px[2] = lut[px[2] as usize];
+        }
+    }
+
+    // 3. 采样外围 1px 边框中位色作为留白底色
+    let mut border_b = Vec::with_capacity(((w + h) * 2) as usize);
+    let mut border_g = Vec::with_capacity(((w + h) * 2) as usize);
+    let mut border_r = Vec::with_capacity(((w + h) * 2) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                let idx = ((y * w + x) * 4) as usize;
+                border_b.push(src[idx]);
+                border_g.push(src[idx + 1]);
+                border_r.push(src[idx + 2]);
+            }
+        }
+    }
+    border_b.sort_unstable();
+    border_g.sort_unstable();
+    border_r.sort_unstable();
+    let mid_idx = border_b.len() / 2;
+    let pad_bg = [
+        border_b.get(mid_idx).copied().unwrap_or(245),
+        border_g.get(mid_idx).copied().unwrap_or(245),
+        border_r.get(mid_idx).copied().unwrap_or(245),
+        255u8,
+    ];
+
+    // 4. 构造输出 32bpp top-down BMP，填充边缘中位色留白并做 2× 双线性超分
+    let out_pixel_bytes = (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?;
+    let out_file_size = HEADER.checked_add(out_pixel_bytes)?;
+    let mut out = vec![0u8; out_file_size];
+    out[0] = b'B';
+    out[1] = b'M';
+    out[2..6].copy_from_slice(&(out_file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&(HEADER as u32).to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(out_w as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(-(out_h as i32)).to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&32u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(out_pixel_bytes as u32).to_le_bytes());
+
+    for dst in out[HEADER..].chunks_exact_mut(4) {
+        dst.copy_from_slice(&pad_bg);
+    }
+
+    let w_usize = w as usize;
+    let out_w_usize = out_w as usize;
+    let max_sx = (w - 1) as f32;
+    let max_sy = (h - 1) as f32;
+    for uy in 0..scaled_h {
+        let sy = ((uy as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, max_sy);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        let iy0 = 1.0 - fy;
+        let dy = (pad + uy) as usize;
+        let row0 = (y0 as usize) * w_usize;
+        let row1 = (y1 as usize) * w_usize;
+        let dst_row = HEADER + dy * out_w_usize * 4;
+
+        for ux in 0..scaled_w {
+            let sx = ((ux as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+            let ix0 = 1.0 - fx;
+
+            let p00 = (row0 + x0 as usize) * 4;
+            let p10 = (row0 + x1 as usize) * 4;
+            let p01 = (row1 + x0 as usize) * 4;
+            let p11 = (row1 + x1 as usize) * 4;
+
+            let w00 = ix0 * iy0;
+            let w10 = fx * iy0;
+            let w01 = ix0 * fy;
+            let w11 = fx * fy;
+
+            let di = dst_row + (pad + ux) as usize * 4;
+            for c in 0..3 {
+                let v = src[p00 + c] as f32 * w00
+                    + src[p10 + c] as f32 * w10
+                    + src[p01 + c] as f32 * w01
+                    + src[p11 + c] as f32 * w11;
+                out[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out[di + 3] = 255;
+        }
+    }
+
+    Some((out, out_w, out_h))
+}
+
+fn should_attempt_2x_ocr_rescue(w: u32, h: u32, first_pass: &[TextBlock]) -> bool {
+    if w < 2 || h < 2 {
+        return false;
+    }
+    let is_compact = h < 72 || w < 300 || (w as u64).saturating_mul(h as u64) < 90_000;
+    if !is_compact {
+        return false;
+    }
+    if first_pass.is_empty() {
+        return true;
+    }
+    let avg_conf = first_pass.iter().map(|b| b.confidence).sum::<f32>() / first_pass.len() as f32;
+    avg_conf < 0.58
+}
+
+fn prefer_rescue_ocr_blocks(first_pass: &[TextBlock], rescue_pass: &[TextBlock]) -> bool {
+    if rescue_pass.is_empty() {
+        return false;
+    }
+    if first_pass.is_empty() {
+        return true;
+    }
+    if rescue_pass.len() > first_pass.len() {
+        return true;
+    }
+    let first_avg = first_pass.iter().map(|b| b.confidence).sum::<f32>() / first_pass.len() as f32;
+    let rescue_avg = rescue_pass.iter().map(|b| b.confidence).sum::<f32>() / rescue_pass.len() as f32;
+    if rescue_pass.len() == first_pass.len() {
+        return rescue_avg >= first_avg + 0.05;
+    }
+    let first_chars: usize = first_pass
+        .iter()
+        .map(|b| b.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    let rescue_chars: usize = rescue_pass
+        .iter()
+        .map(|b| b.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    rescue_avg >= first_avg + 0.15 && rescue_chars * 4 >= first_chars * 3
+}
+
+fn map_upscaled_blocks_to_1x(
+    blocks: Vec<TextBlock>,
+    orig_w: u32,
+    orig_h: u32,
+    pad: u32,
+) -> Vec<TextBlock> {
+    if orig_w == 0 || orig_h == 0 {
+        return Vec::new();
+    }
+    let pad_i = pad as i32;
+    let max_w = orig_w as i32;
+    let max_h = orig_h as i32;
+    blocks
+        .into_iter()
+        .map(|mut block| {
+            let bx = block.box_rect.x;
+            let by = block.box_rect.y;
+            let bx2 = bx.saturating_add(block.box_rect.width as i32);
+            let by2 = by.saturating_add(block.box_rect.height as i32);
+
+            let x0 = (((bx - pad_i) as f32) * 0.5)
+                .floor()
+                .clamp(0.0, (max_w - 1) as f32) as i32;
+            let y0 = (((by - pad_i) as f32) * 0.5)
+                .floor()
+                .clamp(0.0, (max_h - 1) as f32) as i32;
+            let x1 = (((bx2 - pad_i) as f32) * 0.5)
+                .ceil()
+                .clamp((x0 + 1).min(max_w) as f32, max_w as f32) as i32;
+            let y1 = (((by2 - pad_i) as f32) * 0.5)
+                .ceil()
+                .clamp((y0 + 1).min(max_h) as f32, max_h as f32) as i32;
+
+            block.box_rect = BoundingBox {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(1).min(max_w - x0) as u32,
+                height: (y1 - y0).max(1).min(max_h - y0) as u32,
+            };
+            block
+        })
+        .collect()
+}
+
+fn run_ocr_with_tiny_region_rescue(
+    bmp: &[u8],
+    w: u32,
+    h: u32,
+    ocr_engine: Option<&str>,
+) -> Result<Vec<TextBlock>, String> {
+    let ocr_result = crate::ocr::execute_native_ocr_with_engine(bmp, ocr_engine)?;
+    let first_pass = retain_usable_ocr_with_context(ocr_result.blocks);
+
+    if should_attempt_2x_ocr_rescue(w, h, &first_pass) {
+        if let Some((upscaled_bmp, _uw, _uh)) =
+            upscale_bmp_2x_with_contrast(bmp, w, h, TINY_OCR_RESCUE_PAD)
+        {
+            if let Ok(rescue_raw) =
+                crate::ocr::execute_native_ocr_with_engine(&upscaled_bmp, ocr_engine)
+            {
+                let rescue_usable = retain_usable_ocr_with_context(rescue_raw.blocks);
+                if prefer_rescue_ocr_blocks(&first_pass, &rescue_usable) {
+                    return Ok(map_upscaled_blocks_to_1x(
+                        rescue_usable,
+                        w,
+                        h,
+                        TINY_OCR_RESCUE_PAD,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(first_pass)
+}
+
 fn region_ocr_layout(
     selection: PhysicalRect,
     scale_factor: Option<f64>,
@@ -383,18 +680,14 @@ fn region_ocr_layout(
     let crop_bmp = crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, phys)
         .ok_or("Selection out of desktop bounds")?;
 
-    // 5. Feed clean region BMP to the OCR engine (routed by user setting)
-    let ocr_result = crate::ocr::execute_native_ocr_with_engine(
+    // 5 & 5.5 Feed clean region BMP to the OCR engine (routed by user setting),
+    // drop obvious noise, and rescue tiny/low-contrast compact crops with a 2× upscale pass.
+    let mut confident_blocks = run_ocr_with_tiny_region_rescue(
         &crop_bmp,
+        phys.width,
+        phys.height,
         ocr_engine.as_deref(),
     )?;
-
-    // 5.5 Drop obvious OCR noise before clustering: detection-only boxes fired
-    // on texture/shadow carry near-zero recognition probability. Real text from
-    // every engine (WinRT 0.99 / daemon ≥0.9 default / ONNX real CTC probs)
-    // stays far above this threshold. 物理高度 <6px 的框必是误检——真实文本
-    // 在任何缩放下都不可能低于该值，进 rec/聚类只会产出乱码。
-    let mut confident_blocks = retain_usable_ocr_with_context(ocr_result.blocks);
 
     // UIA is an optional second text source for native controls. Limit it to
     // the foreground application captured at session start and the selected
@@ -996,9 +1289,8 @@ pub async fn cmd_image_ocr_translate(
                 dst[3] = 0xFF;
             }
 
-            let ocr_result =
-                crate::ocr::execute_native_ocr_with_engine(&bmp, ocr_engine.as_deref())?;
-            let confident_blocks = retain_usable_ocr_with_context(ocr_result.blocks);
+            let confident_blocks =
+                run_ocr_with_tiny_region_rescue(&bmp, w, h, ocr_engine.as_deref())?;
             let lines = LineClusterer::cluster_into_lines(confident_blocks, 8.0);
             let merged_blocks: Vec<TextBlock> = lines
                 .into_iter()
@@ -2331,6 +2623,129 @@ mod watch_cache_tests {
         assert!(clamped.x >= 0 && clamped.y >= 0);
         assert!(clamped.x as u32 + clamped.width <= 1920);
         assert!(clamped.y as u32 + clamped.height <= 1080);
+    }
+
+    fn build_test_bmp(w: u32, h: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let px_bytes = (w * h * 4) as usize;
+        let file_size = (54 + px_bytes) as u32;
+        let mut bmp = vec![0u8; file_size as usize];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&(px_bytes as u32).to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = pixel(x, y);
+                let idx = 54 + ((y * w + x) * 4) as usize;
+                bmp[idx] = b;
+                bmp[idx + 1] = g;
+                bmp[idx + 2] = r;
+                bmp[idx + 3] = 255;
+            }
+        }
+        bmp
+    }
+
+    #[test]
+    fn upscale_bmp_2x_with_contrast_pads_stretches_low_contrast_and_keeps_flat_noise_calm() {
+        // 1. 低对比度小选区：背景 [100,100,100]，文字 [132,132,132]（原始差值 32）
+        let low_contrast = build_test_bmp(60, 24, |x, y| {
+            if (10..50).contains(&x) && (6..18).contains(&y) {
+                [132, 132, 132]
+            } else {
+                [100, 100, 100]
+            }
+        });
+        let (up, uw, uh) = super::upscale_bmp_2x_with_contrast(&low_contrast, 60, 24, 8)
+            .expect("2x 超分应成功");
+        assert_eq!((uw, uh), (60 * 2 + 16, 24 * 2 + 16));
+        assert_eq!(up.len(), 54 + (uw * uh * 4) as usize);
+        assert_eq!(&up[0..2], b"BM");
+
+        // 留白区应为拉伸后的边缘背景色，文字中心应比留白显著更亮（对比度从 32 拉开至 > 55）
+        let pad_px = 54 + ((2 * uw + 2) * 4) as usize;
+        let center_px = 54 + (((uh / 2) * uw + (uw / 2)) * 4) as usize;
+        let bg_r = up[pad_px + 2] as i32;
+        let fg_r = up[center_px + 2] as i32;
+        assert!(
+            fg_r - bg_r > 55,
+            "低对比度小图拉伸后前背景差应显著增大，得到 fg={} bg={}",
+            fg_r,
+            bg_r
+        );
+
+        // 2. 纯白微噪平坦图（span=3 < 12）：不得放大噪点
+        let flat_white = build_test_bmp(40, 20, |x, y| {
+            let v = 252 + ((x + y) % 4) as u8;
+            [v, v, v]
+        });
+        let (up_flat, fw, fh) = super::upscale_bmp_2x_with_contrast(&flat_white, 40, 20, 8)
+            .expect("平坦图超分应成功");
+        let mut min_v = 255u8;
+        for px in up_flat[54..].chunks_exact(4) {
+            min_v = min_v.min(px[2]);
+        }
+        assert_eq!((fw, fh), (96, 56));
+        assert!(min_v >= 250, "平坦白底微噪不应被拉伸放大，最小像素={}", min_v);
+    }
+
+    #[test]
+    fn tiny_region_2x_rescue_triggers_prefers_better_and_maps_1x_coordinates_safely() {
+        use crate::models::{BoundingBox, TextBlock};
+
+        let make = |text: &str, conf: f32, x: i32, y: i32, w: u32, h: u32| TextBlock {
+            text: text.into(),
+            confidence: conf,
+            box_rect: BoundingBox { x, y, width: w, height: h },
+        };
+
+        // 紧凑区域 + 0 块 或 平均置信度 < 0.58 → 触发救援
+        assert!(super::should_attempt_2x_ocr_rescue(240, 40, &[]));
+        assert!(super::should_attempt_2x_ocr_rescue(
+            240,
+            40,
+            &[make("ab", 0.52, 4, 4, 20, 12)]
+        ));
+        // 紧凑区域但首轮置信度高 → 不触发
+        assert!(!super::should_attempt_2x_ocr_rescue(
+            240,
+            40,
+            &[make("Settings", 0.94, 4, 4, 80, 14)]
+        ));
+        // 大选区（800×400 = 320_000）→ 不触发
+        assert!(!super::should_attempt_2x_ocr_rescue(800, 400, &[]));
+
+        // 优选判定：块数更多或置信度显著更高时采纳救援
+        let first = vec![make("foo", 0.45, 2, 2, 20, 10)];
+        let better_conf = vec![make("foo", 0.88, 12, 12, 40, 20)];
+        let worse_conf = vec![make("foo", 0.46, 12, 12, 40, 20)];
+        assert!(super::prefer_rescue_ocr_blocks(&first, &better_conf));
+        assert!(!super::prefer_rescue_ocr_blocks(&first, &worse_conf));
+        assert!(super::prefer_rescue_ocr_blocks(&[], &better_conf));
+
+        // 2× 坐标减 pad(8) 后除以 2 精确还原，并严格钳制在 [0, w/h] 内
+        let mapped = super::map_upscaled_blocks_to_1x(
+            vec![
+                make("Normal", 0.95, 28, 18, 80, 30),
+                make("EdgeClamp", 0.92, 2, 0, 230, 90),
+            ],
+            100,
+            30,
+            8,
+        );
+        assert_eq!(
+            mapped[0].box_rect,
+            BoundingBox { x: 10, y: 5, width: 40, height: 15 }
+        );
+        assert!(mapped[1].box_rect.x >= 0 && mapped[1].box_rect.y >= 0);
+        assert!(mapped[1].box_rect.x as u32 + mapped[1].box_rect.width <= 100);
+        assert!(mapped[1].box_rect.y as u32 + mapped[1].box_rect.height <= 30);
     }
 }
 

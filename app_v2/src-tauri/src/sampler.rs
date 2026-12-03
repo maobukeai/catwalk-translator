@@ -159,11 +159,42 @@ impl ColorSampler {
             return [30, 32, 38];
         }
 
-        r_vals.sort_unstable();
-        g_vals.sort_unstable();
-        b_vals.sort_unstable();
-        let mid = r_vals.len() / 2;
-        [r_vals[mid], g_vals[mid], b_vals[mid]]
+        [
+            Self::trimmed_channel_median(&mut r_vals),
+            Self::trimmed_channel_median(&mut g_vals),
+            Self::trimmed_channel_median(&mut b_vals),
+        ]
+    }
+
+    /// 截尾中值：先取初始中位数，再剔除最偏离中值的 20% 极值像素后再取中位，
+    /// 防止外环单侧紧邻高对比度图标或边框时污染采样背景色。
+    fn trimmed_channel_median(vals: &mut [u8]) -> u8 {
+        if vals.is_empty() {
+            return 0;
+        }
+        vals.sort_unstable();
+        let n = vals.len();
+        if n < 5 {
+            return vals[n / 2];
+        }
+        let med = vals[n / 2];
+        let drop_count = n / 5;
+        let mut lo = 0usize;
+        let mut hi = n - 1;
+        for _ in 0..drop_count {
+            if lo >= hi {
+                break;
+            }
+            let d_lo = med.abs_diff(vals[lo]);
+            let d_hi = vals[hi].abs_diff(med);
+            if d_hi >= d_lo {
+                hi -= 1;
+            } else {
+                lo += 1;
+            }
+        }
+        let slice = &vals[lo..=hi];
+        slice[slice.len() / 2]
     }
 }
 
@@ -204,5 +235,37 @@ mod tests {
         let tiny_bmp = make_solid_bmp_with_inner_text(1, 1, tiny_box, [12, 34, 56], [12, 34, 56]);
         let tiny_sampled = ColorSampler::sample_from_full_bmp(&tiny_bmp, 1, 1, tiny_box, 4);
         assert_eq!(tiny_sampled, [12, 34, 56]);
+    }
+
+    #[test]
+    fn sampler_trimmed_median_rejects_one_sided_high_contrast_icon() {
+        // 80×50 画布：深色微渐变背景 [26..36, 30..40, 38..48]，但文本框左侧外环紧邻一块高对比纯白图标 [252,252,252]
+        let bbox = BoundingBox { x: 24, y: 16, width: 32, height: 18 };
+        let w = 80u32;
+        let h = 50u32;
+        let mut bmp = vec![0u8; 54 + (w * h * 4) as usize];
+        bmp[0..2].copy_from_slice(b"BM");
+        for y in 0..h {
+            for x in 0..w {
+                let is_icon = x >= 18 && x < 24 && y >= 12 && y < 38;
+                let rgb = if is_icon {
+                    [252u8, 252, 252]
+                } else {
+                    let delta = (x % 10) as u8;
+                    [26 + delta, 30 + delta, 38 + delta]
+                };
+                let idx = 54 + ((y * w + x) * 4) as usize;
+                bmp[idx] = rgb[2];
+                bmp[idx + 1] = rgb[1];
+                bmp[idx + 2] = rgb[0];
+                bmp[idx + 3] = 255;
+            }
+        }
+        let sampled = ColorSampler::sample_from_full_bmp(&bmp, w, h, bbox, 4);
+        assert!(
+            sampled[0] <= 38 && sampled[1] <= 42 && sampled[2] <= 50,
+            "外环单侧高对比图标不应把背景中位色拉偏，实际={:?}",
+            sampled
+        );
     }
 }
