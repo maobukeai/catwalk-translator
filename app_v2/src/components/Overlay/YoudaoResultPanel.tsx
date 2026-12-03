@@ -1,7 +1,43 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import type { OverlayBlock } from '../../services/types';
+import { cmdAddHistory } from '../../services/tauri';
 import { isDenseProseLayout } from '../../services/overlayDisplayPolicy';
 import { isSuccessfulLlmTier } from '../../services/pipelineDiagnostics';
+
+type CopyFormat = 'translated' | 'bilingual' | 'markdown';
+
+const COPY_FORMAT_ORDER: CopyFormat[] = ['translated', 'bilingual', 'markdown'];
+
+const COPY_FORMAT_META: Record<CopyFormat, { label: string; buttonLabel: string; title: string }> = {
+  translated: {
+    label: '纯译文',
+    buttonLabel: '📋 复制译文',
+    title: '当前复制格式：纯译文（点击切换为双语对照）',
+  },
+  bilingual: {
+    label: '双语对照',
+    buttonLabel: '📋 复制双语',
+    title: '当前复制格式：双语对照（点击切换为编号 Markdown）',
+  },
+  markdown: {
+    label: '编号 Markdown',
+    buttonLabel: '📋 复制 Markdown',
+    title: '当前复制格式：编号 Markdown（点击切回纯译文）',
+  },
+};
+
+function formatBlocksForCopy(blocks: OverlayBlock[], format: CopyFormat): string {
+  const getTranslated = (b: OverlayBlock) => (!b.translationFailed && b.translated) || b.original;
+  if (format === 'bilingual') {
+    return blocks.map((b) => `${b.original}\n${getTranslated(b)}`).join('\n\n');
+  }
+  if (format === 'markdown') {
+    return blocks
+      .map((b, idx) => `${idx + 1}. **${getTranslated(b)}**\n   > ${b.original}`)
+      .join('\n');
+  }
+  return blocks.map(getTranslated).join('\n');
+}
 
 interface YoudaoResultPanelProps {
   blocks: OverlayBlock[];
@@ -22,6 +58,7 @@ interface YoudaoResultPanelProps {
   onPin: () => void;
   onExportImage: () => void;
   onAskAi?: (source: string, translation: string) => void;
+  onStarAllFeedback?: (message: string) => void;
   onClose: () => void;
 }
 
@@ -44,6 +81,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   onPin,
   onExportImage,
   onAskAi,
+  onStarAllFeedback,
   onClose,
 }) => {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
@@ -159,6 +197,72 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   const translatedText = blocks.map((b) => (!b.translationFailed && b.translated) || b.original).join('\n');
   const allTranslated = blocks.length > 0 && blocks.every((b) => !!b.translated && !b.translationFailed);
 
+  // ── 复制格式循环胶囊（纯译文 / 双语对照 / 编号 Markdown） ────────────────
+  const [copyFormat, setCopyFormat] = useState<CopyFormat>('translated');
+  const copyFormatMeta = COPY_FORMAT_META[copyFormat];
+  const formattedCopyText = useMemo(() => formatBlocksForCopy(blocks, copyFormat), [blocks, copyFormat]);
+  const handleCycleCopyFormat = useCallback(() => {
+    setCopyFormat((prev) => {
+      const idx = COPY_FORMAT_ORDER.indexOf(prev);
+      return COPY_FORMAT_ORDER[(idx + 1) % COPY_FORMAT_ORDER.length];
+    });
+  }, []);
+
+  // ── 一键全部收藏至生词本 ──────────────────────────────────────────────────
+  const [starringAll, setStarringAll] = useState(false);
+  const [starAllFeedback, setStarAllFeedback] = useState<string | null>(null);
+  const starTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (starTimerRef.current) clearTimeout(starTimerRef.current);
+    };
+  }, []);
+
+  const handleStarAll = useCallback(async () => {
+    if (starringAll || blocks.length === 0) return;
+    setStarringAll(true);
+    try {
+      const seen = new Set<string>();
+      const targets = blocks.filter((b) => {
+        const orig = (b.original || '').trim();
+        if (!orig || seen.has(orig)) return false;
+        seen.add(orig);
+        return true;
+      });
+      let savedCount = 0;
+      const now = Date.now();
+      const timeStr = new Date(now).toLocaleTimeString();
+      for (let i = 0; i < targets.length; i += 1) {
+        const b = targets[i];
+        const orig = b.original.trim();
+        const trans = (!b.translationFailed && b.translated?.trim()) || orig;
+        try {
+          await cmdAddHistory({
+            id: `hist_youdao_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+            original: orig,
+            translated: trans,
+            sourceTier: b.sourceTier || 'Screenshot',
+            timestamp: timeStr,
+            isFavorite: true,
+          });
+          savedCount += 1;
+        } catch (err) {
+          console.warn('[YoudaoResultPanel] cmdAddHistory failed:', err);
+        }
+      }
+      const msg = savedCount > 0 ? `已收藏 ${savedCount} 条` : '无可收藏条目';
+      setStarAllFeedback(msg);
+      onStarAllFeedback?.(savedCount > 0 ? `⭐ 已将 ${savedCount} 条全部收入生词本` : '⚠️ 暂无可收藏的段落');
+      if (starTimerRef.current) clearTimeout(starTimerRef.current);
+      starTimerRef.current = setTimeout(() => {
+        setStarAllFeedback(null);
+      }, 2400);
+    } finally {
+      setStarringAll(false);
+    }
+  }, [starringAll, blocks, onStarAllFeedback]);
+
   const handleAskAiClick = useCallback(() => {
     if (onAskAi) {
       onAskAi(sourceText, translatedText);
@@ -206,7 +310,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
       {/* Panel header (draggable, double-click to reset position) */}
       <div
         data-testid="youdao-panel-drag-handle"
-        className={`flex items-center justify-between gap-2 px-4 py-2.5 border-b shrink-0 select-none ${
+        className={`flex items-center justify-between gap-2 px-3.5 py-2 border-b shrink-0 select-none ${
           isDragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}
         style={{ borderColor: 'var(--g-hairline)', background: 'var(--g-surface-2)' }}
@@ -214,11 +318,11 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
         onMouseDown={handleHeaderDragStart}
         onDoubleClick={handleHeaderDoubleClick}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm">🖼️</span>
-          <span className="text-xs font-bold">截图翻译</span>
+        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+          <span className="text-sm leading-none">🖼️</span>
+          <span className="text-xs font-bold tracking-tight whitespace-nowrap">截图翻译</span>
           <span
-            className="text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold"
+            className="text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold whitespace-nowrap"
             style={{
               background: 'var(--accent-soft)',
               borderColor: 'var(--accent-border)',
@@ -228,19 +332,55 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
             {srcLabel} → {targetLabel}
           </span>
           {isAiRefined && (
-            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-500/15 to-indigo-500/15 border border-amber-500/30 text-amber-500 dark:text-amber-400 shrink-0 select-none shadow-xs">
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-500/15 to-indigo-500/15 border border-amber-500/30 text-amber-500 dark:text-amber-400 shrink-0 select-none shadow-xs whitespace-nowrap">
               ✨ AI 精翻
             </span>
           )}
           {translating && (
-            <span className="text-[10px] font-mono animate-pulse" style={{ color: 'var(--accent-text)' }}>翻译中…</span>
+            <span className="text-[10px] font-mono animate-pulse whitespace-nowrap" style={{ color: 'var(--accent-text)' }}>
+              翻译中…
+            </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="youdao-copy-format-btn"
+            data-copy-format={copyFormat}
+            onClick={handleCycleCopyFormat}
+            className="lg-btn !px-2 !py-1 !rounded-full text-[10px] font-semibold cursor-pointer whitespace-nowrap transition-all"
+            style={{
+              background: copyFormat === 'translated' ? 'var(--g-surface-3)' : 'var(--accent-soft)',
+              borderColor: copyFormat === 'translated' ? 'var(--g-border)' : 'var(--accent-border)',
+              color: copyFormat === 'translated' ? 'var(--g-text-1)' : 'var(--accent-text)',
+            }}
+            title={copyFormatMeta.title}
+          >
+            格式：{copyFormatMeta.label}
+          </button>
+          <button
+            type="button"
+            data-testid="youdao-star-all-btn"
+            disabled={starringAll || blocks.length === 0}
+            onClick={() => void handleStarAll()}
+            className="lg-btn !px-2 !py-1 !rounded-full text-[10px] font-semibold cursor-pointer whitespace-nowrap transition-all disabled:opacity-50"
+            style={
+              starAllFeedback
+                ? {
+                    background: 'rgba(245, 158, 11, 0.16)',
+                    borderColor: 'rgba(245, 158, 11, 0.45)',
+                    color: isLight ? '#b45309' : '#fbbf24',
+                  }
+                : undefined
+            }
+            title="将本屏全部段落一键收入生词本"
+          >
+            {starringAll ? '⭐ 收藏中…' : starAllFeedback ? `✓ ${starAllFeedback}` : '⭐ 全部收藏'}
+          </button>
           <button
             type="button"
             onClick={onSwitchMode}
-            className="lg-btn !px-2.5 !py-1 !rounded-full text-[10px] font-semibold cursor-pointer"
+            className="lg-btn !px-2 !py-1 !rounded-full text-[10px] font-semibold cursor-pointer whitespace-nowrap"
             title="切换为原位覆盖模式 (M)"
           >
             🃏 原位模式
@@ -330,7 +470,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                 <div
                   data-row-index={i}
                   data-row-side="src"
-                  className={`px-4 py-2 transition-all cursor-default border-l-2 flex items-start gap-2 ${dualColumn ? 'border-r' : 'border-b'}`}
+                  className={`px-4 py-2.5 transition-all cursor-default border-l-2 flex items-start gap-2.5 ${dualColumn ? 'border-r' : 'border-b'}`}
                   style={{
                     borderRightColor: 'var(--g-hairline)',
                     borderBottomColor: 'var(--g-hairline)',
@@ -346,17 +486,32 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                 >
                   <span
                     data-testid={`youdao-row-badge-${i}`}
-                    className="shrink-0 mt-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold leading-none select-none transition-colors"
+                    className="shrink-0 mt-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold leading-none select-none transition-all border"
                     style={
                       hovered
-                        ? { background: 'var(--accent)', color: '#ffffff' }
-                        : { background: 'var(--g-surface-3)', color: 'var(--g-text-3)' }
+                        ? {
+                            background: 'var(--accent)',
+                            color: '#ffffff',
+                            borderColor: 'var(--accent)',
+                            boxShadow: '0 0 0 2px var(--accent-soft)',
+                          }
+                        : isLight
+                        ? {
+                            background: 'rgba(15, 23, 42, 0.08)',
+                            color: '#334155',
+                            borderColor: 'rgba(15, 23, 42, 0.14)',
+                          }
+                        : {
+                            background: 'rgba(255, 255, 255, 0.12)',
+                            color: '#e2e8f0',
+                            borderColor: 'rgba(255, 255, 255, 0.16)',
+                          }
                     }
                   >
                     #{i + 1}
                   </span>
                   <p
-                    className={`min-w-0 flex-1 ${denseProse ? 'text-[13px] font-normal break-words' : 'text-[11.5px] font-mono break-all'} leading-relaxed`}
+                    className={`min-w-0 flex-1 ${denseProse ? 'text-[13px] font-normal break-words' : 'text-[12px] font-mono break-all'} leading-relaxed`}
                     style={{ color: 'var(--g-text-2)' }}
                   >
                     {b.original}
@@ -366,7 +521,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                 <div
                   data-row-index={i}
                   data-row-side="dst"
-                  className="px-4 py-2 transition-all cursor-default border-l-2 flex items-start justify-between gap-2"
+                  className="px-4 py-2.5 transition-all cursor-default border-l-2 flex items-start justify-between gap-2.5"
                   style={
                     hovered
                       ? { background: 'var(--accent-soft)', borderColor: 'var(--accent)' }
@@ -376,7 +531,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                   onMouseLeave={() => onHover(null)}
                 >
                   <p
-                    className={`min-w-0 flex-1 ${denseProse ? 'text-[14px] font-normal' : 'text-[15px] font-semibold'} leading-relaxed break-words ${
+                    className={`min-w-0 flex-1 ${denseProse ? 'text-[14px] font-normal' : 'text-[15px] font-semibold tracking-[-0.01em]'} leading-relaxed break-words ${
                       failed ? 'text-rose-500 text-xs font-medium' : hasTrans ? '' : 'italic opacity-60'
                     }`}
                     style={failed ? undefined : { color: hasTrans ? 'var(--g-text-1)' : 'var(--g-text-3)' }}
@@ -411,11 +566,12 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
-            onClick={() => onCopyText(translatedText)}
+            data-testid="youdao-copy-all-btn"
+            onClick={() => onCopyText(formattedCopyText)}
             className="lg-btn lg-btn-primary !px-3 !py-1.5 !rounded-full text-[11px] font-semibold cursor-pointer"
-            title="复制全部译文"
+            title={`复制全部（当前格式：${copyFormatMeta.label}）`}
           >
-            📋 复制译文
+            {copyFormatMeta.buttonLabel}
           </button>
           <button
             type="button"

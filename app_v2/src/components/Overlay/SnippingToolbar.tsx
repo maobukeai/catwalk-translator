@@ -77,6 +77,7 @@ export interface SnippingToolbarProps {
   fontScale?: number;
   onZoomIn?: () => void;
   onZoomOut?: () => void;
+  onZoomReset?: () => void;
   onToolbarSizeChange?: (size: { width: number; height: number }) => void;
   onReAdjust?: () => void;
   className?: string;
@@ -158,6 +159,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
   fontScale = 1.0,
   onZoomIn,
   onZoomOut,
+  onZoomReset,
   onToolbarSizeChange,
   onReAdjust,
   className = '',
@@ -456,9 +458,9 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
           <Volume2 className="w-3.5 h-3.5" />
         </button>
 
-        {/* A⁻ | A⁺ 紧凑微型步进按钮组 */}
+        {/* A⁻ | 100% | A⁺ 紧凑微型步进与一键复位按钮组 */}
         <div
-          className="flex items-center p-0.5 rounded-full border shrink-0"
+          className="flex items-center p-0.5 rounded-full border shrink-0 gap-0.5"
           style={{ background: 'var(--g-surface-2)', borderColor: 'var(--g-border)' }}
         >
           <button
@@ -471,7 +473,26 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
           >
             A⁻
           </button>
-          <div className="w-[1px] h-3 mx-0.5 shrink-0" style={{ background: 'var(--g-border)' }} />
+          <div className="w-[1px] h-3 shrink-0 opacity-70" style={{ background: 'var(--g-border)' }} />
+          <button
+            type="button"
+            data-testid="toolbar-fontscale-reset"
+            onClick={() => onZoomReset?.()}
+            className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold tabular-nums hover:bg-[var(--g-surface-3)] transition cursor-pointer"
+            style={
+              Math.abs(fontScale - 1.0) > 0.005
+                ? {
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent-text)',
+                    boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                  }
+                : { color: 'var(--g-text-2)' }
+            }
+            title="点击一键复位字号至 100%"
+          >
+            {Math.round(fontScale * 100)}%
+          </button>
+          <div className="w-[1px] h-3 shrink-0 opacity-70" style={{ background: 'var(--g-border)' }} />
           <button
             type="button"
             data-testid="btn-zoom-in"
@@ -485,7 +506,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
         </div>
 
         {/* 细竖线分隔 */}
-        <div className="w-[1px] h-3.5 mx-0.5 shrink-0" style={{ background: 'var(--g-border-strong)' }} />
+        <div className="w-[1px] h-4 mx-1 shrink-0 opacity-75" style={{ background: 'var(--g-border-strong)' }} />
 
         {/* 语种选择下拉框 */}
         <GlassSelect
@@ -578,10 +599,14 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
         </div>
 
         {/* 细竖线分隔 */}
-        <div className="w-[1px] h-3.5 mx-0.5 shrink-0" style={{ background: 'var(--g-border-strong)' }} />
+        <div className="w-[1px] h-4 mx-1 shrink-0 opacity-75" style={{ background: 'var(--g-border-strong)' }} />
 
-        {/* 5 大标注工具（纯图标，带弹性滑动高亮） */}
-        <div ref={annotationToolSlider.containerRef} className="relative flex items-center gap-0.5 shrink-0">
+        {/* 5 大标注工具（纯图标，带弹性滑动高亮与 accent 柔光外环） */}
+        <div
+          ref={annotationToolSlider.containerRef}
+          className="relative flex items-center gap-0.5 p-0.5 rounded-full border shrink-0"
+          style={{ background: 'var(--g-surface-2)', borderColor: 'var(--g-border)' }}
+        >
           <SlidingHighlight
             rect={annotationToolSlider.rect}
             isReady={annotationToolSlider.isReady}
@@ -593,15 +618,20 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             ref={annotationToolSlider.registerItem('rect')}
             type="button"
             data-testid="btn-tool-rect"
+            aria-pressed={activeTool === 'rect'}
             onClick={() => onSelectTool(activeTool === 'rect' ? null : 'rect')}
-            className={`relative z-10 p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`relative z-10 p-1.5 rounded-full transition-all cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               activeTool === 'rect'
                 ? annotationToolSlider.isReady
-                  ? 'text-white'
-                  : 'bg-[var(--accent)] text-white shadow-sm'
+                  ? 'text-white ring-1 ring-[var(--accent)]/60'
+                  : 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]/60'
                 : 'hover:bg-[var(--g-surface-3)]'
             }`}
-            style={activeTool === 'rect' ? undefined : { color: 'var(--g-text-2)' }}
+            style={
+              activeTool === 'rect'
+                ? { boxShadow: '0 0 0 2px var(--accent-soft), 0 0 12px var(--accent-border)' }
+                : { color: 'var(--g-text-2)' }
+            }
             title="矩形标注 (Rect)"
           >
             <Square className="w-3.5 h-3.5" />
@@ -611,15 +641,20 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             ref={annotationToolSlider.registerItem('arrow')}
             type="button"
             data-testid="btn-tool-arrow"
+            aria-pressed={activeTool === 'arrow'}
             onClick={() => onSelectTool(activeTool === 'arrow' ? null : 'arrow')}
-            className={`relative z-10 p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`relative z-10 p-1.5 rounded-full transition-all cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               activeTool === 'arrow'
                 ? annotationToolSlider.isReady
-                  ? 'text-white'
-                  : 'bg-[var(--accent)] text-white shadow-sm'
+                  ? 'text-white ring-1 ring-[var(--accent)]/60'
+                  : 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]/60'
                 : 'hover:bg-[var(--g-surface-3)]'
             }`}
-            style={activeTool === 'arrow' ? undefined : { color: 'var(--g-text-2)' }}
+            style={
+              activeTool === 'arrow'
+                ? { boxShadow: '0 0 0 2px var(--accent-soft), 0 0 12px var(--accent-border)' }
+                : { color: 'var(--g-text-2)' }
+            }
             title="箭头标注 (Arrow)"
           >
             <MoveUpRight className="w-3.5 h-3.5" />
@@ -629,15 +664,20 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             ref={annotationToolSlider.registerItem('pen')}
             type="button"
             data-testid="btn-tool-pen"
+            aria-pressed={activeTool === 'pen'}
             onClick={() => onSelectTool(activeTool === 'pen' ? null : 'pen')}
-            className={`relative z-10 p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`relative z-10 p-1.5 rounded-full transition-all cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               activeTool === 'pen'
                 ? annotationToolSlider.isReady
-                  ? 'text-white'
-                  : 'bg-[var(--accent)] text-white shadow-sm'
+                  ? 'text-white ring-1 ring-[var(--accent)]/60'
+                  : 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]/60'
                 : 'hover:bg-[var(--g-surface-3)]'
             }`}
-            style={activeTool === 'pen' ? undefined : { color: 'var(--g-text-2)' }}
+            style={
+              activeTool === 'pen'
+                ? { boxShadow: '0 0 0 2px var(--accent-soft), 0 0 12px var(--accent-border)' }
+                : { color: 'var(--g-text-2)' }
+            }
             title="画笔涂鸦 (Pen)"
           >
             <PenLine className="w-3.5 h-3.5" />
@@ -647,15 +687,20 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             ref={annotationToolSlider.registerItem('mosaic')}
             type="button"
             data-testid="btn-tool-mosaic"
+            aria-pressed={activeTool === 'mosaic'}
             onClick={() => onSelectTool(activeTool === 'mosaic' ? null : 'mosaic')}
-            className={`relative z-10 p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`relative z-10 p-1.5 rounded-full transition-all cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               activeTool === 'mosaic'
                 ? annotationToolSlider.isReady
-                  ? 'text-white'
-                  : 'bg-[var(--accent)] text-white shadow-sm'
+                  ? 'text-white ring-1 ring-[var(--accent)]/60'
+                  : 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]/60'
                 : 'hover:bg-[var(--g-surface-3)]'
             }`}
-            style={activeTool === 'mosaic' ? undefined : { color: 'var(--g-text-2)' }}
+            style={
+              activeTool === 'mosaic'
+                ? { boxShadow: '0 0 0 2px var(--accent-soft), 0 0 12px var(--accent-border)' }
+                : { color: 'var(--g-text-2)' }
+            }
             title="马赛克遮挡 (Mosaic)"
           >
             <Grid3X3 className="w-3.5 h-3.5" />
@@ -665,15 +710,20 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             ref={annotationToolSlider.registerItem('text')}
             type="button"
             data-testid="btn-tool-text"
+            aria-pressed={activeTool === 'text'}
             onClick={() => onSelectTool(activeTool === 'text' ? null : 'text')}
-            className={`relative z-10 p-1.5 rounded-full transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`relative z-10 p-1.5 rounded-full transition-all cursor-pointer flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               activeTool === 'text'
                 ? annotationToolSlider.isReady
-                  ? 'text-white'
-                  : 'bg-[var(--accent)] text-white shadow-sm'
+                  ? 'text-white ring-1 ring-[var(--accent)]/60'
+                  : 'bg-[var(--accent)] text-white shadow-sm ring-1 ring-[var(--accent)]/60'
                 : 'hover:bg-[var(--g-surface-3)]'
             }`}
-            style={activeTool === 'text' ? undefined : { color: 'var(--g-text-2)' }}
+            style={
+              activeTool === 'text'
+                ? { boxShadow: '0 0 0 2px var(--accent-soft), 0 0 12px var(--accent-border)' }
+                : { color: 'var(--g-text-2)' }
+            }
             title="添加文字 (Text)"
           >
             <Type className="w-3.5 h-3.5" />
@@ -681,7 +731,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
         </div>
 
         {/* 细竖线分隔 */}
-        <div className="w-[1px] h-3.5 mx-0.5 shrink-0" style={{ background: 'var(--g-border-strong)' }} />
+        <div className="w-[1px] h-4 mx-1 shrink-0 opacity-75" style={{ background: 'var(--g-border-strong)' }} />
 
         {/* 辅助工具（纯图标） */}
         <div className="flex items-center gap-0.5 shrink-0">
