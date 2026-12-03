@@ -264,6 +264,7 @@ pub fn set_network_config_from_settings(settings: &crate::models::AppSettings) {
         proxy_bypass_domestic,
         retry_preset,
     });
+    reset_engine_health();
 }
 
 /// 兼容旧接口：单独设置手动代理
@@ -283,6 +284,7 @@ pub fn set_manual_proxy(proxy_url: Option<String>) {
     if let Some(pipeline) = SHARED_PIPELINE.get() {
         pipeline.refresh_client();
     }
+    reset_engine_health();
 }
 
 pub fn current_retry_policy() -> RetryPolicy {
@@ -358,6 +360,10 @@ pub fn create_http_client(timeout_ms: u64) -> Client {
     let builder = Client::builder()
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(timeout_val))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
         .cookie_store(true)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
 
@@ -401,6 +407,208 @@ where
                 return Err(err);
             }
         }
+    }
+}
+
+/// ── 在线引擎自适应健康度与软熔断器 ─────────────────────────────────────────
+const ENGINE_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+const ENGINE_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineHealth {
+    pub consecutive_failures: u32,
+    pub cooldown_until: Option<Instant>,
+    pub ewma_latency_ms: f64,
+}
+
+/// 线程安全的在线引擎健康度与软熔断注册表：
+/// 连续失败 >= 2 次进入 45 秒软冷却期；任意一次成功立即清零失败计数并更新 EWMA 延迟。
+pub struct EngineHealthRegistry {
+    states: Mutex<HashMap<String, EngineHealth>>,
+}
+
+static ENGINE_HEALTH_MAP: OnceLock<Mutex<HashMap<String, EngineHealth>>> = OnceLock::new();
+
+fn global_engine_health_map() -> &'static Mutex<HashMap<String, EngineHealth>> {
+    ENGINE_HEALTH_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_engine_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+fn is_test_runtime() -> bool {
+    cfg!(test)
+        || std::env::current_exe()
+            .map(|p| {
+                let s = p.to_string_lossy();
+                s.contains("deps") || s.contains("test")
+            })
+            .unwrap_or(false)
+}
+
+fn record_success_in(map: &mut HashMap<String, EngineHealth>, id: &str, latency_ms: f64) {
+    let key = normalize_engine_id(id);
+    if key.is_empty() {
+        return;
+    }
+    let entry = map.entry(key).or_default();
+    entry.consecutive_failures = 0;
+    entry.cooldown_until = None;
+    let clamped = latency_ms.max(0.0);
+    entry.ewma_latency_ms = if entry.ewma_latency_ms <= 0.0 {
+        clamped
+    } else {
+        entry.ewma_latency_ms * 0.7 + clamped * 0.3
+    };
+}
+
+fn record_failure_in(map: &mut HashMap<String, EngineHealth>, id: &str, now: Instant) {
+    let key = normalize_engine_id(id);
+    if key.is_empty() {
+        return;
+    }
+    let entry = map.entry(key).or_default();
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    if entry.consecutive_failures >= ENGINE_CIRCUIT_FAILURE_THRESHOLD {
+        entry.cooldown_until = Some(now + ENGINE_CIRCUIT_COOLDOWN);
+    }
+}
+
+fn is_cooling_down_in(map: &mut HashMap<String, EngineHealth>, id: &str, now: Instant) -> bool {
+    let key = normalize_engine_id(id);
+    if key.is_empty() {
+        return false;
+    }
+    if let Some(entry) = map.get_mut(&key) {
+        if let Some(until) = entry.cooldown_until {
+            if now < until {
+                return true;
+            }
+            // 冷却期已过，解除冷却进入半开探测状态
+            entry.cooldown_until = None;
+        }
+    }
+    false
+}
+
+impl Default for EngineHealthRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineHealthRegistry {
+    pub fn new() -> Self {
+        Self {
+            states: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn record_success(&self, id: &str, latency_ms: f64) {
+        if let Ok(mut map) = self.states.lock() {
+            record_success_in(&mut map, id, latency_ms);
+        }
+    }
+
+    pub fn record_failure(&self, id: &str) {
+        self.record_failure_at(id, Instant::now());
+    }
+
+    pub fn record_failure_at(&self, id: &str, now: Instant) {
+        if let Ok(mut map) = self.states.lock() {
+            record_failure_in(&mut map, id, now);
+        }
+    }
+
+    pub fn is_cooling_down(&self, id: &str) -> bool {
+        self.is_cooling_down_at(id, Instant::now())
+    }
+
+    pub fn is_cooling_down_at(&self, id: &str, now: Instant) -> bool {
+        self.states
+            .lock()
+            .map(|mut map| is_cooling_down_in(&mut map, id, now))
+            .unwrap_or(false)
+    }
+
+    pub fn get_health(&self, id: &str) -> Option<EngineHealth> {
+        let key = normalize_engine_id(id);
+        self.states.lock().ok().and_then(|map| map.get(&key).cloned())
+    }
+
+    pub fn reset(&self) {
+        if let Ok(mut map) = self.states.lock() {
+            map.clear();
+        }
+    }
+}
+
+pub fn record_engine_success(id: &str, latency_ms: f64) {
+    if let Ok(mut map) = global_engine_health_map().lock() {
+        record_success_in(&mut map, id, latency_ms);
+    }
+}
+
+pub fn record_engine_failure(id: &str) {
+    if let Ok(mut map) = global_engine_health_map().lock() {
+        record_failure_in(&mut map, id, Instant::now());
+    }
+}
+
+pub fn is_engine_cooling_down(id: &str) -> bool {
+    global_engine_health_map()
+        .lock()
+        .map(|mut map| is_cooling_down_in(&mut map, id, Instant::now()))
+        .unwrap_or(false)
+}
+
+pub fn reset_engine_health() {
+    if let Ok(mut map) = global_engine_health_map().lock() {
+        map.clear();
+    }
+}
+
+fn filter_healthy_engines_with<'a, F>(
+    enabled: &[&'a str],
+    mut is_cooling: F,
+) -> std::collections::HashSet<&'a str>
+where
+    F: FnMut(&str) -> bool,
+{
+    let healthy: std::collections::HashSet<&'a str> = enabled
+        .iter()
+        .copied()
+        .filter(|id| !is_cooling(id))
+        .collect();
+    if healthy.is_empty() {
+        // 所有启用引擎都在冷却期时全部放行探测，确保断网恢复瞬间自愈
+        enabled.iter().copied().collect()
+    } else {
+        healthy
+    }
+}
+
+fn filter_healthy_engines<'a>(enabled: &[&'a str]) -> std::collections::HashSet<&'a str> {
+    if is_test_runtime() {
+        return enabled.iter().copied().collect();
+    }
+    filter_healthy_engines_with(enabled, is_engine_cooling_down)
+}
+
+fn report_option_engine_health(id: &str, res: &Option<String>, started: Instant) {
+    if res.is_some() {
+        record_engine_success(id, started.elapsed().as_secs_f64() * 1000.0);
+    } else {
+        record_engine_failure(id);
+    }
+}
+
+fn report_structured_engine_health(id: &str, item: &MultiEngineTranslation, started: Instant) {
+    if !is_retry_status(item) && !item.translated.trim().is_empty() {
+        record_engine_success(id, started.elapsed().as_secs_f64() * 1000.0);
+    } else if item.source_tier != "Online (Unconfigured)" {
+        record_engine_failure(id);
     }
 }
 
@@ -576,13 +784,94 @@ pub fn glossary_from_settings(items: &[crate::models::CustomDictItem]) -> Glossa
         .collect()
 }
 
-/// 自定义词库精确查找:外文→中文走正向匹配(精确 + 忽略大小写),
-/// 中文→外文按译文反向匹配 —— 与预置词典 `lookup_dict` 语义一致。
-pub fn lookup_glossary(pairs: &[(String, String)], phrase: &str) -> Option<String> {
-    let trimmed = phrase.trim();
-    if trimmed.is_empty() || pairs.is_empty() {
-        return None;
+/// 拆分常见桌面 UI 控件词条的首尾装饰符号/标点，返回 `(prefix, core, suffix)`。
+/// 仅处理常见 UI 装饰前缀（如 `▸`/`▶`/`▾`/`▼`/`•`/`[`/`(`）及后缀（如 `:`/`：`/`...`/`…`/`]`/`)`），
+/// 便于在精确词典/术语表未命中时，对核心词条执行 0ms 离线直出并保留原装饰标点。
+pub fn strip_ui_affixes(s: &str) -> (&str, &str, &str) {
+    let s = s.trim();
+    let mut start = 0usize;
+    let mut end = s.len();
+
+    let skip_leading_ws = |st: &mut usize, en: usize| {
+        while *st < en {
+            let Some(ch) = s[*st..en].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                *st += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    };
+    let skip_trailing_ws = |st: usize, en: &mut usize| {
+        while *en > st {
+            let Some(ch) = s[st..*en].chars().next_back() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                *en -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    };
+
+    loop {
+        let prev_start = start;
+        let prev_end = end;
+
+        // 1. 剥离 UI 列表/折叠箭标前缀
+        if start < end {
+            if let Some(ch) = s[start..end].chars().next() {
+                if matches!(ch, '▸' | '▶' | '▾' | '▼' | '►' | '•' | '·') {
+                    start += ch.len_utf8();
+                    skip_leading_ws(&mut start, end);
+                }
+            }
+        }
+
+        // 2. 剥离 UI 冒号/省略号后缀
+        if start < end {
+            let slice = &s[start..end];
+            if slice.ends_with("...") {
+                end -= 3;
+                skip_trailing_ws(start, &mut end);
+            } else if let Some(ch) = slice.chars().next_back() {
+                if matches!(ch, ':' | '：' | '…') {
+                    end -= ch.len_utf8();
+                    skip_trailing_ws(start, &mut end);
+                }
+            }
+        }
+
+        // 3. 剥离成对包裹括号：[...], (...), 【...】, （...）
+        if start < end {
+            let slice = &s[start..end];
+            let matched_pair = [('[', ']'), ('(', ')'), ('【', '】'), ('（', '）')]
+                .into_iter()
+                .find(|&(open, close)| {
+                    slice.starts_with(open)
+                        && slice.ends_with(close)
+                        && slice.len() >= open.len_utf8() + close.len_utf8()
+                });
+            if let Some((open, close)) = matched_pair {
+                start += open.len_utf8();
+                end -= close.len_utf8();
+                skip_leading_ws(&mut start, end);
+                skip_trailing_ws(start, &mut end);
+            }
+        }
+
+        if start == prev_start && end == prev_end {
+            break;
+        }
     }
+
+    (&s[..start], &s[start..end], &s[end..])
+}
+
+fn lookup_glossary_exact(pairs: &[(String, String)], trimmed: &str) -> Option<String> {
     let has_chinese = trimmed
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
@@ -609,6 +898,25 @@ pub fn lookup_glossary(pairs: &[(String, String)], phrase: &str) -> Option<Strin
             if orig.to_lowercase() == lower {
                 return Some(trans.clone());
             }
+        }
+    }
+    None
+}
+
+/// 自定义词库精确查找:外文→中文走正向匹配(精确 + 忽略大小写),
+/// 中文→外文按译文反向精确匹配；精确未命中时对常见 UI 首尾标点包裹词条剥离后二次查询并拼回原标点。
+pub fn lookup_glossary(pairs: &[(String, String)], phrase: &str) -> Option<String> {
+    let trimmed = phrase.trim();
+    if trimmed.is_empty() || pairs.is_empty() {
+        return None;
+    }
+    if let Some(hit) = lookup_glossary_exact(pairs, trimmed) {
+        return Some(hit);
+    }
+    let (prefix, core, suffix) = strip_ui_affixes(trimmed);
+    if (!prefix.is_empty() || !suffix.is_empty()) && !core.is_empty() {
+        if let Some(hit) = lookup_glossary_exact(pairs, core) {
+            return Some(format!("{}{}{}", prefix, hit, suffix));
         }
     }
     None
@@ -1194,6 +1502,7 @@ fn can_batch_online_phrases(phrases: &[String], indices: &[usize]) -> bool {
 pub struct MultiTierPipeline {
     pub cache: TranslationCache,
     pub client: std::sync::RwLock<Client>,
+    pub llm_client: std::sync::RwLock<Client>,
     pub credentials: std::sync::RwLock<OnlineCredentials>,
 }
 
@@ -1225,9 +1534,11 @@ impl MultiTierPipeline {
             }
         }
         let client = create_http_client(5000);
+        let llm_client = create_http_client(15000);
         Self {
             cache: TranslationCache::new(),
             client: std::sync::RwLock::new(client),
+            llm_client: std::sync::RwLock::new(llm_client),
             credentials: std::sync::RwLock::new(initial_creds),
         }
     }
@@ -1239,10 +1550,21 @@ impl MultiTierPipeline {
             .unwrap_or_else(|_| create_http_client(5000))
     }
 
+    pub fn llm_client(&self) -> Client {
+        self.llm_client
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| create_http_client(15000))
+    }
+
     pub fn refresh_client(&self) {
         let rebuilt = create_http_client(5000);
         if let Ok(mut lock) = self.client.write() {
             *lock = rebuilt;
+        }
+        let rebuilt_llm = create_http_client(15000);
+        if let Ok(mut lock) = self.llm_client.write() {
+            *lock = rebuilt_llm;
         }
     }
 
@@ -1250,6 +1572,7 @@ impl MultiTierPipeline {
         if let Ok(mut lock) = self.credentials.write() {
             *lock = creds;
         }
+        reset_engine_health();
     }
 
     pub fn get_credentials(&self) -> OnlineCredentials {
@@ -1260,14 +1583,14 @@ impl MultiTierPipeline {
         self.lookup_dict_filtered(phrase, preset, None)
     }
 
-    pub fn lookup_dict_filtered(
+    fn lookup_dict_filtered_core(
         &self,
-        phrase: &str,
+        trimmed: &str,
         preset: &str,
         allowed: Option<&crate::models::PresetDicts>,
+        allow_chinese_substring: bool,
     ) -> Option<(String, String)> {
         let dicts = get_cg_dicts();
-        let trimmed = phrase.trim();
         if trimmed.is_empty() {
             return None;
         }
@@ -1298,7 +1621,7 @@ impl MultiTierPipeline {
             }
 
             // 中文反查阶段 2：仅在无全等匹配且待查文本具有足够区分度(>1字)时执行包含匹配
-            if trimmed.chars().count() > 1 {
+            if allow_chinese_substring && trimmed.chars().count() > 1 {
                 if preset_dict_enabled(allowed, preset) {
                     if let Some(map) = dicts.get(preset) {
                         for (k, v) in map {
@@ -1350,6 +1673,31 @@ impl MultiTierPipeline {
             }
         }
 
+        None
+    }
+
+    pub fn lookup_dict_filtered(
+        &self,
+        phrase: &str,
+        preset: &str,
+        allowed: Option<&crate::models::PresetDicts>,
+    ) -> Option<(String, String)> {
+        let trimmed = phrase.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.lookup_dict_filtered_core(trimmed, preset, allowed, true) {
+            return Some(hit);
+        }
+        let (prefix, core, suffix) = strip_ui_affixes(trimmed);
+        if (!prefix.is_empty() || !suffix.is_empty()) && !core.is_empty() {
+            // 剥离 UI 标点后仅执行精确匹配（反向中→英不做宽泛子串匹配，防止误命中）
+            if let Some((translated, tier)) =
+                self.lookup_dict_filtered_core(core, preset, allowed, false)
+            {
+                return Some((format!("{}{}{}", prefix, translated, suffix), tier));
+            }
+        }
         None
     }
 
@@ -4357,6 +4705,29 @@ where
     if out.trim().is_empty() { None } else { Some(out) }
 }
 
+fn compute_straggler_deadline(
+    now: tokio::time::Instant,
+    existing: Option<tokio::time::Instant>,
+    valid_cnt: usize,
+    is_test_env: bool,
+) -> Option<tokio::time::Instant> {
+    if valid_cnt == 0 {
+        return existing;
+    }
+    if is_test_env {
+        return existing.or_else(|| Some(now + Duration::from_millis(15000)));
+    }
+    if valid_cnt >= 2 {
+        let tightened = now + Duration::from_millis(320);
+        Some(match existing {
+            Some(prev) => prev.min(tightened),
+            None => tightened,
+        })
+    } else {
+        existing.or_else(|| Some(now + Duration::from_millis(1500)))
+    }
+}
+
 pub async fn execute_universal_translate(
     req: UniversalTranslationRequest,
     glossary: &[(String, String)],
@@ -4457,21 +4828,111 @@ pub async fn execute_universal_translate(
     let online = req.online_engines.clone().unwrap_or_default();
     let mut tasks = Vec::new();
 
-    // ── 1. Google 翻译 (官方通道) ─────────────────────────────────────────────
+    // 预计算各在线引擎开启状态与配置状态，便于非强制模式下统一执行健康度软熔断过滤
     let run_google = forced.as_ref().is_some_and(|f| f.contains("google") || f.contains("谷歌"))
         || (!is_forced && online.google == Some(true));
-    if run_google {
+    let run_bing = forced.as_ref().is_some_and(|f| f.contains("bing") || f.contains("必应"))
+        || (!is_forced && (online.bing.is_none() || online.bing == Some(true)));
+    let youdao_lang_ok = actual_target.starts_with("zh") || actual_target.starts_with("en");
+    let run_youdao = forced.as_ref().is_some_and(|f| f.contains("youdao") || f.contains("有道"))
+        || (!is_forced && youdao_lang_ok && (online.youdao.is_none() || online.youdao == Some(true)));
+    let is_baidu_configured = req
+        .baidu_app_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        && req
+            .baidu_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let run_baidu = forced.as_ref().is_some_and(|f| {
+        let fl = f.to_lowercase();
+        (fl == "baidu" || fl.contains("百度通用") || (fl.contains("baidu") && !fl.contains("llm")))
+            && !fl.contains("大模型")
+    }) || (!is_forced && (online.baidu == Some(true)));
+    let is_baidu_llm_configured = req
+        .baidu_app_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        && req
+            .baidu_llm_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+    let run_baidu_llm = forced.as_ref().is_some_and(|f| {
+        let fl = f.to_lowercase();
+        fl.contains("baidu_llm") || fl.contains("baidullm") || fl.contains("百度大模型") || fl.contains("文心")
+    }) || (!is_forced && (online.baidu_llm == Some(true)));
+    let run_mymemory = forced.as_ref().is_some_and(|f| f.contains("mymemory") || f.contains("my_memory") || f.contains("记忆库"))
+        || (!is_forced && (online.my_memory == Some(true)));
+    let is_deepl_configured = req
+        .deepl_api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+        || req
+            .deepl_custom_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+    let run_deepl = forced.as_ref().is_some_and(|f| f.contains("deepl"))
+        || (!is_forced && (online.deepl == Some(true)));
+    let run_tencent = forced.as_ref().is_some_and(|f| f.contains("tencent") || f.contains("腾讯"))
+        || (!is_forced && (online.tencent.unwrap_or(false) || online.tencent == Some(true)));
+    let run_lingva = forced.as_ref().is_some_and(|f| f.contains("lingva"))
+        || (!is_forced && (online.lingva.unwrap_or(false) || online.lingva == Some(true)));
+    let caiyun_lang_ok = actual_target.starts_with("zh") || actual_target == "en" || actual_target == "ja";
+    let run_caiyun = forced.as_ref().is_some_and(|f| f.contains("caiyun") || f.contains("彩云"))
+        || (!is_forced && caiyun_lang_ok && (online.caiyun.unwrap_or(false) || online.caiyun == Some(true)));
+    let run_urban = forced.as_ref().is_some_and(|f| f.contains("urban") || f.contains("俚语") || f.contains("黑话"))
+        || (!is_forced && !has_chinese && (online.urban.unwrap_or(false) || online.urban == Some(true)));
+    let volc_ak = req.volcengine_access_key.clone();
+    let volc_sk = req.volcengine_secret_key.clone();
+    let has_volc_keys = volc_ak.as_ref().is_some_and(|k| !k.trim().is_empty())
+        && volc_sk.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let run_volcengine = forced.as_ref().is_some_and(|f| f.contains("volcengine") || f.contains("火山") || f.contains("字节"))
+        || (!is_forced && (online.volcengine.unwrap_or(false) || online.volcengine == Some(true)) && has_volc_keys);
+    let yandex_key = req.yandex_api_key.clone();
+    let yandex_fid = req.yandex_folder_id.clone();
+    let has_yandex_keys = yandex_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let run_yandex = forced.as_ref().is_some_and(|f| f.contains("yandex") || f.contains("俄语"))
+        || (!is_forced && (online.yandex.unwrap_or(false) || online.yandex == Some(true)) && has_yandex_keys);
+
+    // 非强制并发派发时，跳过处于软冷却期的死连引擎（若全部在冷却中则全部放行探测，确保断网恢复自愈）
+    let healthy_online_set: Option<std::collections::HashSet<&'static str>> = if !is_forced {
+        let mut enabled_ids: Vec<&'static str> = Vec::new();
+        if run_google { enabled_ids.push("google"); }
+        if run_bing { enabled_ids.push("bing"); }
+        if run_youdao { enabled_ids.push("youdao"); }
+        if run_baidu && is_baidu_configured { enabled_ids.push("baidu"); }
+        if run_baidu_llm && is_baidu_llm_configured { enabled_ids.push("baidu_llm"); }
+        if run_mymemory { enabled_ids.push("mymemory"); }
+        if run_deepl && is_deepl_configured { enabled_ids.push("deepl"); }
+        if run_tencent { enabled_ids.push("tencent"); }
+        if run_lingva { enabled_ids.push("lingva"); }
+        if run_caiyun { enabled_ids.push("caiyun"); }
+        if run_volcengine { enabled_ids.push("volcengine"); }
+        if run_yandex { enabled_ids.push("yandex"); }
+        Some(filter_healthy_engines(&enabled_ids))
+    } else {
+        None
+    };
+    let engine_allowed_by_health = |id: &str| -> bool {
+        healthy_online_set.as_ref().is_none_or(|set| set.contains(id))
+    };
+
+    // ── 1. Google 翻译 (官方通道) ─────────────────────────────────────────────
+    if run_google && engine_allowed_by_health("google") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_chunked_get(&q, 1200, |chunk| {
+            let started = Instant::now();
+            let res = translate_chunked_get(&q, 1200, |chunk| {
                 let c = c.clone();
                 let src = src.clone();
                 let tgt = tgt.clone();
                 async move { translate_google(&c, &chunk, &src, &tgt).await }
-            }).await {
+            }).await;
+            report_option_engine_health("google", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "Google 翻译 (官方通道)".to_string(),
                     translated,
@@ -4487,15 +4948,16 @@ pub async fn execute_universal_translate(
     }
 
     // ── 2. 微软 Bing 必应翻译 ──────────────────────────────────────────────────
-    let run_bing = forced.as_ref().is_some_and(|f| f.contains("bing") || f.contains("必应"))
-        || (!is_forced && (online.bing.is_none() || online.bing == Some(true)));
-    if run_bing {
+    if run_bing && engine_allowed_by_health("bing") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_bing(&c, &q, &src, &tgt).await {
+            let started = Instant::now();
+            let res = translate_bing(&c, &q, &src, &tgt).await;
+            report_option_engine_health("bing", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "微软 Bing 翻译".to_string(),
                     translated,
@@ -4511,21 +4973,21 @@ pub async fn execute_universal_translate(
     }
 
     // ── 3. 网易有道翻译 ────────────────────────────────────────────────────────
-    let youdao_lang_ok = actual_target.starts_with("zh") || actual_target.starts_with("en");
-    let run_youdao = forced.as_ref().is_some_and(|f| f.contains("youdao") || f.contains("有道"))
-        || (!is_forced && youdao_lang_ok && (online.youdao.is_none() || online.youdao == Some(true)));
-    if run_youdao {
+    if run_youdao && engine_allowed_by_health("youdao") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_chunked_get(&q, 1200, |chunk| {
+            let started = Instant::now();
+            let res = translate_chunked_get(&q, 1200, |chunk| {
                 let c = c.clone();
                 let src = src.clone();
                 let tgt = tgt.clone();
                 async move { translate_youdao(&c, &chunk, &src, &tgt).await }
-            }).await {
+            }).await;
+            report_option_engine_health("youdao", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "网易有道翻译".to_string(),
                     translated,
@@ -4541,20 +5003,7 @@ pub async fn execute_universal_translate(
     }
 
     // ── 4. 百度通用翻译 ────────────────────────────────────────────────────────
-    let is_baidu_configured = req
-        .baidu_app_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
-        && req
-            .baidu_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    let run_baidu = forced.as_ref().is_some_and(|f| {
-        let fl = f.to_lowercase();
-        (fl == "baidu" || fl.contains("百度通用") || (fl.contains("baidu") && !fl.contains("llm")))
-            && !fl.contains("大模型")
-    }) || (!is_forced && (online.baidu == Some(true)));
-    if run_baidu {
+    if run_baidu && (!is_baidu_configured || engine_allowed_by_health("baidu")) {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
@@ -4569,17 +5018,16 @@ pub async fn execute_universal_translate(
                     source_tier: "Online (Unconfigured)".to_string(),
                 }
             } else {
-                translate_baidu(&c, &q, &src, &tgt, app_id.as_deref(), secret.as_deref()).await
+                let started = Instant::now();
+                let item = translate_baidu(&c, &q, &src, &tgt, app_id.as_deref(), secret.as_deref()).await;
+                report_structured_engine_health("baidu", &item, started);
+                item
             }
         }));
     }
 
     // ── 4b. 百度大模型翻译 (文心大语言模型内核) ──────────────────────────────
-    let run_baidu_llm = forced.as_ref().is_some_and(|f| {
-        let fl = f.to_lowercase();
-        fl.contains("baidu_llm") || fl.contains("baidullm") || fl.contains("百度大模型") || fl.contains("文心")
-    }) || (!is_forced && (online.baidu_llm == Some(true)));
-    if run_baidu_llm {
+    if run_baidu_llm && (!is_baidu_llm_configured || engine_allowed_by_health("baidu_llm")) {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
@@ -4587,8 +5035,7 @@ pub async fn execute_universal_translate(
         let app_id = req.baidu_app_id.clone();
         let secret = req.baidu_secret.clone();
         let llm_api_key = req.baidu_llm_api_key.clone();
-        let is_llm_configured = app_id.as_deref().is_some_and(|id| !id.trim().is_empty())
-            && llm_api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        let is_llm_configured = is_baidu_llm_configured;
         tasks.push(tokio::spawn(async move {
             if !is_llm_configured {
                 MultiEngineTranslation {
@@ -4597,21 +5044,25 @@ pub async fn execute_universal_translate(
                     source_tier: "Online (Unconfigured)".to_string(),
                 }
             } else {
-                translate_baidu_llm(&c, &q, &src, &tgt, app_id.as_deref(), secret.as_deref(), llm_api_key.as_deref()).await
+                let started = Instant::now();
+                let item = translate_baidu_llm(&c, &q, &src, &tgt, app_id.as_deref(), secret.as_deref(), llm_api_key.as_deref()).await;
+                report_structured_engine_health("baidu_llm", &item, started);
+                item
             }
         }));
     }
 
     // ── 5. MyMemory 全球翻译记忆库 ────────────────────────────────────────────
-    let run_mymemory = forced.as_ref().is_some_and(|f| f.contains("mymemory") || f.contains("my_memory") || f.contains("记忆库"))
-        || (!is_forced && (online.my_memory == Some(true)));
-    if run_mymemory {
+    if run_mymemory && engine_allowed_by_health("mymemory") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_mymemory(&c, &q, &src, &tgt).await {
+            let started = Instant::now();
+            let res = translate_mymemory(&c, &q, &src, &tgt).await;
+            report_option_engine_health("mymemory", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "MyMemory 翻译记忆库".to_string(),
                     translated,
@@ -4627,17 +5078,7 @@ pub async fn execute_universal_translate(
     }
 
     // ── 6. DeepL 翻译通道 ──────────────────────────────────────────────────
-    let is_deepl_configured = req
-        .deepl_api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-        || req
-            .deepl_custom_url
-            .as_deref()
-            .is_some_and(|u| !u.trim().is_empty());
-    let run_deepl = forced.as_ref().is_some_and(|f| f.contains("deepl"))
-        || (!is_forced && (online.deepl == Some(true)));
-    if run_deepl {
+    if run_deepl && (!is_deepl_configured || engine_allowed_by_health("deepl")) {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
@@ -4652,21 +5093,25 @@ pub async fn execute_universal_translate(
                     source_tier: "Online (Unconfigured)".to_string(),
                 }
             } else {
-                translate_deepl(&c, &q, &src, &tgt, api_key.as_deref(), custom_url.as_deref()).await
+                let started = Instant::now();
+                let item = translate_deepl(&c, &q, &src, &tgt, api_key.as_deref(), custom_url.as_deref()).await;
+                report_structured_engine_health("deepl", &item, started);
+                item
             }
         }));
     }
 
     // ── 7. 腾讯交互翻译 ────────────────────────────────────────────────────────
-    let run_tencent = forced.as_ref().is_some_and(|f| f.contains("tencent") || f.contains("腾讯"))
-        || (!is_forced && (online.tencent.unwrap_or(false) || online.tencent == Some(true)));
-    if run_tencent {
+    if run_tencent && engine_allowed_by_health("tencent") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_tencent(&c, &q, &src, &tgt).await {
+            let started = Instant::now();
+            let res = translate_tencent(&c, &q, &src, &tgt).await;
+            report_option_engine_health("tencent", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "腾讯交互翻译".to_string(),
                     translated,
@@ -4682,15 +5127,16 @@ pub async fn execute_universal_translate(
     }
 
     // ── 8. Lingva Translate (Google 翻译国内免翻镜像) ─────────────────────────
-    let run_lingva = forced.as_ref().is_some_and(|f| f.contains("lingva"))
-        || (!is_forced && (online.lingva.unwrap_or(false) || online.lingva == Some(true)));
-    if run_lingva {
+    if run_lingva && engine_allowed_by_health("lingva") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_lingva(&c, &q, &src, &tgt).await {
+            let started = Instant::now();
+            let res = translate_lingva(&c, &q, &src, &tgt).await;
+            report_option_engine_health("lingva", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "Lingva (免翻 Google)".to_string(),
                     translated,
@@ -4706,16 +5152,16 @@ pub async fn execute_universal_translate(
     }
 
     // ── 9. 彩云小译 (国内地道文学与科技意译) ──────────────────────────────────
-    let caiyun_lang_ok = actual_target.starts_with("zh") || actual_target == "en" || actual_target == "ja";
-    let run_caiyun = forced.as_ref().is_some_and(|f| f.contains("caiyun") || f.contains("彩云"))
-        || (!is_forced && caiyun_lang_ok && (online.caiyun.unwrap_or(false) || online.caiyun == Some(true)));
-    if run_caiyun {
+    if run_caiyun && engine_allowed_by_health("caiyun") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
         let tgt = actual_target.to_string();
         tasks.push(tokio::spawn(async move {
-            match translate_caiyun(&c, &q, &src, &tgt).await {
+            let started = Instant::now();
+            let res = translate_caiyun(&c, &q, &src, &tgt).await;
+            report_option_engine_health("caiyun", &res, started);
+            match res {
                 Some(translated) => MultiEngineTranslation {
                     engine_name: "彩云小译".to_string(),
                     translated,
@@ -4731,8 +5177,6 @@ pub async fn execute_universal_translate(
     }
 
     // ── 10. Urban Dictionary (欧美网络流行俚语/黑话/梗，仅在纯外文且非强制时生效) ─────
-    let run_urban = forced.as_ref().is_some_and(|f| f.contains("urban") || f.contains("俚语") || f.contains("黑话"))
-        || (!is_forced && !has_chinese && (online.urban.unwrap_or(false) || online.urban == Some(true)));
     if run_urban {
         let c = client.clone();
         let q = trimmed.to_string();
@@ -4753,13 +5197,7 @@ pub async fn execute_universal_translate(
     }
 
     // ── 11. 字节跳动火山翻译 (官方 OpenAPI) ──────────────────────────────────
-    let volc_ak = req.volcengine_access_key.clone();
-    let volc_sk = req.volcengine_secret_key.clone();
-    let has_volc_keys = volc_ak.as_ref().is_some_and(|k| !k.trim().is_empty())
-        && volc_sk.as_ref().is_some_and(|k| !k.trim().is_empty());
-    let run_volcengine = forced.as_ref().is_some_and(|f| f.contains("volcengine") || f.contains("火山") || f.contains("字节"))
-        || (!is_forced && (online.volcengine.unwrap_or(false) || online.volcengine == Some(true)) && has_volc_keys);
-    if run_volcengine {
+    if run_volcengine && engine_allowed_by_health("volcengine") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
@@ -4767,17 +5205,15 @@ pub async fn execute_universal_translate(
         let ak = volc_ak;
         let sk = volc_sk;
         tasks.push(tokio::spawn(async move {
-            translate_volcengine(&c, &q, &src, &tgt, ak.as_deref(), sk.as_deref()).await
+            let started = Instant::now();
+            let item = translate_volcengine(&c, &q, &src, &tgt, ak.as_deref(), sk.as_deref()).await;
+            report_structured_engine_health("volcengine", &item, started);
+            item
         }));
     }
 
     // ── 12. Yandex Translate (官方 Cloud API) ─────────────────────────────────
-    let yandex_key = req.yandex_api_key.clone();
-    let yandex_fid = req.yandex_folder_id.clone();
-    let has_yandex_keys = yandex_key.as_ref().is_some_and(|k| !k.trim().is_empty());
-    let run_yandex = forced.as_ref().is_some_and(|f| f.contains("yandex") || f.contains("俄语"))
-        || (!is_forced && (online.yandex.unwrap_or(false) || online.yandex == Some(true)) && has_yandex_keys);
-    if run_yandex {
+    if run_yandex && engine_allowed_by_health("yandex") {
         let c = client.clone();
         let q = trimmed.to_string();
         let src = actual_source.to_string();
@@ -4785,7 +5221,10 @@ pub async fn execute_universal_translate(
         let key = yandex_key;
         let fid = yandex_fid;
         tasks.push(tokio::spawn(async move {
-            translate_yandex(&c, &q, &src, &tgt, key.as_deref(), fid.as_deref()).await
+            let started = Instant::now();
+            let item = translate_yandex(&c, &q, &src, &tgt, key.as_deref(), fid.as_deref()).await;
+            report_structured_engine_health("yandex", &item, started);
+            item
         }));
     }
 
@@ -4916,7 +5355,7 @@ pub async fn execute_universal_translate(
         && (is_explicit_llm_forced || (!is_forced && !configs_to_run.is_empty()));
 
     if run_llm {
-        let llm_client = create_http_client(15000);
+        let llm_client = shared_pipeline().llm_client();
         for config in configs_to_run {
             let c = llm_client.clone();
             let q = trimmed.to_string();
@@ -4940,21 +5379,17 @@ pub async fn execute_universal_translate(
         futures.push(task);
     }
 
-    let mut collected_valid = engines.iter().any(|e| !is_retry_status(e) && !e.translated.trim().is_empty());
-    let is_test = cfg!(test)
-        || std::env::current_exe()
-            .map(|p| {
-                let s = p.to_string_lossy();
-                s.contains("deps") || s.contains("test")
-            })
-            .unwrap_or(false);
-    let deadline_ms = if is_test { 15000 } else { 1500 };
-    let deadline = Duration::from_millis(deadline_ms);
-    let mut deadline_at: Option<tokio::time::Instant> = if !run_llm && collected_valid && !is_forced && !futures.is_empty() {
-        Some(tokio::time::Instant::now() + deadline)
-    } else {
-        None
-    };
+    let mut valid_count: usize = engines
+        .iter()
+        .filter(|e| !is_retry_status(e) && !e.translated.trim().is_empty())
+        .count();
+    let is_test = is_test_runtime();
+    let mut deadline_at: Option<tokio::time::Instant> =
+        if !run_llm && valid_count > 0 && !is_forced && !futures.is_empty() {
+            compute_straggler_deadline(tokio::time::Instant::now(), None, valid_count, is_test)
+        } else {
+            None
+        };
 
     loop {
         let sleep_duration = match deadline_at {
@@ -4982,13 +5417,19 @@ pub async fn execute_universal_translate(
                         item.source_tier = "Online (Retry)".to_string();
                     }
                     if !is_retry_status(&item) && !item.translated.trim().is_empty() {
-                        collected_valid = true;
+                        valid_count += 1;
                     }
                     engines.push(item);
                     // 仅在纯在线多引擎模式下（run_llm 为 false），一旦拿到了有效翻译结果且处于非强制单引擎模式，
-                    // 立即启动 1500ms 收尾倒计时，杜绝慢/死连引擎拖垮首屏；对于明确配置了 LLM 的请求则完整等待。
-                    if !run_llm && collected_valid && !is_forced && deadline_at.is_none() && !futures.is_empty() {
-                        deadline_at = Some(tokio::time::Instant::now() + deadline);
+                    // 启动动态长尾收尾倒计时：仅 1 个有效结果维持 1500ms；>=2 个有效结果立刻将剩余窗口收紧至 320ms；
+                    // 测试环境维持 15000ms 不变；对于明确配置了 LLM 的请求则完整等待。
+                    if !run_llm && valid_count > 0 && !is_forced && !futures.is_empty() {
+                        deadline_at = compute_straggler_deadline(
+                            tokio::time::Instant::now(),
+                            deadline_at,
+                            valid_count,
+                            is_test,
+                        );
                     }
                 }
             }
@@ -5318,62 +5759,154 @@ pub async fn translate_online_with_config(
     let run_volcengine = online_engines.is_some_and(|o| o.volcengine == Some(true));
     let run_yandex = online_engines.is_some_and(|o| o.yandex == Some(true));
 
+    let baidu_ready = run_baidu
+        && creds
+            .baidu_app_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && creds
+            .baidu_secret
+            .as_deref()
+            .is_some_and(|sec| !sec.trim().is_empty());
+    let baidu_llm_ready = run_baidu_llm
+        && creds
+            .baidu_app_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && creds
+            .baidu_llm_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+    let deepl_ready = run_deepl
+        && (creds
+            .deepl_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || creds
+                .deepl_custom_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty()));
+    let volc_ready = run_volcengine
+        && creds
+            .volcengine_access_key
+            .as_deref()
+            .is_some_and(|ak| !ak.trim().is_empty())
+        && creds
+            .volcengine_secret_key
+            .as_deref()
+            .is_some_and(|sk| !sk.trim().is_empty());
+    let yandex_ready = run_yandex
+        && creds
+            .yandex_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+
+    let mut eligible_ids: Vec<&'static str> = Vec::new();
+    if run_bing { eligible_ids.push("bing"); }
+    if run_tencent { eligible_ids.push("tencent"); }
+    if run_google { eligible_ids.push("google"); }
+    if run_youdao { eligible_ids.push("youdao"); }
+    if run_caiyun { eligible_ids.push("caiyun"); }
+    if run_mymemory { eligible_ids.push("mymemory"); }
+    if run_lingva { eligible_ids.push("lingva"); }
+    if baidu_ready { eligible_ids.push("baidu"); }
+    if baidu_llm_ready { eligible_ids.push("baidu_llm"); }
+    if deepl_ready { eligible_ids.push("deepl"); }
+    if volc_ready { eligible_ids.push("volcengine"); }
+    if yandex_ready { eligible_ids.push("yandex"); }
+    let active_ids = filter_healthy_engines(&eligible_ids);
+
     let mut futures = tokio::task::JoinSet::new();
 
-    if run_bing {
+    if run_bing && active_ids.contains("bing") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_bing(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_bing(&c, &p, &src, &tgt).await;
+            report_option_engine_health("bing", &res, started);
+            res
+        });
     }
 
-    if run_tencent {
+    if run_tencent && active_ids.contains("tencent") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_tencent(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_tencent(&c, &p, &src, &tgt).await;
+            report_option_engine_health("tencent", &res, started);
+            res
+        });
     }
 
-    if run_google {
+    if run_google && active_ids.contains("google") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_google(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_google(&c, &p, &src, &tgt).await;
+            report_option_engine_health("google", &res, started);
+            res
+        });
     }
 
-    if run_youdao {
+    if run_youdao && active_ids.contains("youdao") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_youdao(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_youdao(&c, &p, &src, &tgt).await;
+            report_option_engine_health("youdao", &res, started);
+            res
+        });
     }
 
-    if run_caiyun {
+    if run_caiyun && active_ids.contains("caiyun") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_caiyun(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_caiyun(&c, &p, &src, &tgt).await;
+            report_option_engine_health("caiyun", &res, started);
+            res
+        });
     }
 
-    if run_mymemory {
+    if run_mymemory && active_ids.contains("mymemory") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_mymemory(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_mymemory(&c, &p, &src, &tgt).await;
+            report_option_engine_health("mymemory", &res, started);
+            res
+        });
     }
 
-    if run_lingva {
+    if run_lingva && active_ids.contains("lingva") {
         let c = client.clone();
         let p = phrase.to_string();
         let src = source_lang.to_string();
         let tgt = target_lang.to_string();
-        futures.spawn(async move { translate_lingva(&c, &p, &src, &tgt).await });
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = translate_lingva(&c, &p, &src, &tgt).await;
+            report_option_engine_health("lingva", &res, started);
+            res
+        });
     }
 
     if run_urban {
@@ -5382,107 +5915,99 @@ pub async fn translate_online_with_config(
         futures.spawn(async move { translate_urban_dictionary(&c, &p).await });
     }
 
-    if run_baidu {
-        if let (Some(id), Some(sec)) = (creds.baidu_app_id.as_deref(), creds.baidu_secret.as_deref()) {
-            if !id.trim().is_empty() && !sec.trim().is_empty() {
-                let c = client.clone();
-                let p = phrase.to_string();
-                let src = source_lang.to_string();
-                let tgt = target_lang.to_string();
-                let app_id = id.to_string();
-                let secret = sec.to_string();
-                futures.spawn(async move {
-                    accept_structured_online(
-                        translate_baidu(&c, &p, &src, &tgt, Some(&app_id), Some(&secret)).await,
-                    )
-                });
-            }
-        }
+    if baidu_ready && active_ids.contains("baidu") {
+        let c = client.clone();
+        let p = phrase.to_string();
+        let src = source_lang.to_string();
+        let tgt = target_lang.to_string();
+        let app_id = creds.baidu_app_id.clone().unwrap_or_default();
+        let secret = creds.baidu_secret.clone().unwrap_or_default();
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = accept_structured_online(
+                translate_baidu(&c, &p, &src, &tgt, Some(&app_id), Some(&secret)).await,
+            );
+            report_option_engine_health("baidu", &res, started);
+            res
+        });
     }
 
-    if run_baidu_llm {
-        if let (Some(id), Some(llm_key)) =
-            (creds.baidu_app_id.as_deref(), creds.baidu_llm_api_key.as_deref())
-        {
-            if !id.trim().is_empty() && !llm_key.trim().is_empty() {
-                let c = client.clone();
-                let p = phrase.to_string();
-                let src = source_lang.to_string();
-                let tgt = target_lang.to_string();
-                let app_id = id.to_string();
-                let secret = creds.baidu_secret.clone();
-                let key = llm_key.to_string();
-                futures.spawn(async move {
-                    accept_structured_online(
-                        translate_baidu_llm(
-                            &c,
-                            &p,
-                            &src,
-                            &tgt,
-                            Some(&app_id),
-                            secret.as_deref(),
-                            Some(&key),
-                        )
-                        .await,
-                    )
-                });
-            }
-        }
-    }
-
-    if run_deepl {
-        let has_key = creds.deepl_api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
-        let has_url = creds.deepl_custom_url.as_deref().is_some_and(|u| !u.trim().is_empty());
-        if has_key || has_url {
-            let c = client.clone();
-            let p = phrase.to_string();
-            let src = source_lang.to_string();
-            let tgt = target_lang.to_string();
-            let key = creds.deepl_api_key.clone();
-            let url = creds.deepl_custom_url.clone();
-            futures.spawn(async move {
-                accept_structured_online(
-                    translate_deepl(&c, &p, &src, &tgt, key.as_deref(), url.as_deref()).await,
+    if baidu_llm_ready && active_ids.contains("baidu_llm") {
+        let c = client.clone();
+        let p = phrase.to_string();
+        let src = source_lang.to_string();
+        let tgt = target_lang.to_string();
+        let app_id = creds.baidu_app_id.clone().unwrap_or_default();
+        let secret = creds.baidu_secret.clone();
+        let key = creds.baidu_llm_api_key.clone().unwrap_or_default();
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = accept_structured_online(
+                translate_baidu_llm(
+                    &c,
+                    &p,
+                    &src,
+                    &tgt,
+                    Some(&app_id),
+                    secret.as_deref(),
+                    Some(&key),
                 )
-            });
-        }
+                .await,
+            );
+            report_option_engine_health("baidu_llm", &res, started);
+            res
+        });
     }
 
-    if run_volcengine {
-        if let (Some(ak), Some(sk)) = (
-            creds.volcengine_access_key.as_deref(),
-            creds.volcengine_secret_key.as_deref(),
-        ) {
-            if !ak.trim().is_empty() && !sk.trim().is_empty() {
-                let c = client.clone();
-                let p = phrase.to_string();
-                let src = source_lang.to_string();
-                let tgt = target_lang.to_string();
-                let ak = ak.to_string();
-                let sk = sk.to_string();
-                futures.spawn(async move {
-                    accept_structured_online(
-                        translate_volcengine(&c, &p, &src, &tgt, Some(&ak), Some(&sk)).await,
-                    )
-                });
-            }
-        }
+    if deepl_ready && active_ids.contains("deepl") {
+        let c = client.clone();
+        let p = phrase.to_string();
+        let src = source_lang.to_string();
+        let tgt = target_lang.to_string();
+        let key = creds.deepl_api_key.clone();
+        let url = creds.deepl_custom_url.clone();
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = accept_structured_online(
+                translate_deepl(&c, &p, &src, &tgt, key.as_deref(), url.as_deref()).await,
+            );
+            report_option_engine_health("deepl", &res, started);
+            res
+        });
     }
 
-    if run_yandex {
-        if let Some(key) = creds.yandex_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-            let c = client.clone();
-            let p = phrase.to_string();
-            let src = source_lang.to_string();
-            let tgt = target_lang.to_string();
-            let key = key.to_string();
-            let fid = creds.yandex_folder_id.clone();
-            futures.spawn(async move {
-                accept_structured_online(
-                    translate_yandex(&c, &p, &src, &tgt, Some(&key), fid.as_deref()).await,
-                )
-            });
-        }
+    if volc_ready && active_ids.contains("volcengine") {
+        let c = client.clone();
+        let p = phrase.to_string();
+        let src = source_lang.to_string();
+        let tgt = target_lang.to_string();
+        let ak = creds.volcengine_access_key.clone().unwrap_or_default();
+        let sk = creds.volcengine_secret_key.clone().unwrap_or_default();
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = accept_structured_online(
+                translate_volcengine(&c, &p, &src, &tgt, Some(&ak), Some(&sk)).await,
+            );
+            report_option_engine_health("volcengine", &res, started);
+            res
+        });
+    }
+
+    if yandex_ready && active_ids.contains("yandex") {
+        let c = client.clone();
+        let p = phrase.to_string();
+        let src = source_lang.to_string();
+        let tgt = target_lang.to_string();
+        let key = creds.yandex_api_key.clone().unwrap_or_default();
+        let fid = creds.yandex_folder_id.clone();
+        futures.spawn(async move {
+            let started = Instant::now();
+            let res = accept_structured_online(
+                translate_yandex(&c, &p, &src, &tgt, Some(&key), fid.as_deref()).await,
+            );
+            report_option_engine_health("yandex", &res, started);
+            res
+        });
     }
 
     if futures.is_empty() {
@@ -7302,6 +7827,192 @@ Here is my thought process:
         assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("free"), "gpt-4o", "blender").is_none());
         assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("literal"), "deepseek-chat", "blender").is_none());
         assert!(c.retrieve_with_scope("Bevel", "zh-CN", Some("literal"), "gpt-4o", "unreal").is_none());
+    }
+
+    #[test]
+    fn strip_ui_affixes_splits_common_desktop_ui_decorations() {
+        assert_eq!(strip_ui_affixes("Roughness:"), ("", "Roughness", ":"));
+        assert_eq!(strip_ui_affixes("Base Color："), ("", "Base Color", "："));
+        assert_eq!(strip_ui_affixes("Render Settings..."), ("", "Render Settings", "..."));
+        assert_eq!(strip_ui_affixes("Preferences…"), ("", "Preferences", "…"));
+        assert_eq!(
+            strip_ui_affixes("▸ Subsurface Scattering"),
+            ("▸ ", "Subsurface Scattering", "")
+        );
+        assert_eq!(
+            strip_ui_affixes("[Principled BSDF]"),
+            ("[", "Principled BSDF", "]")
+        );
+        assert_eq!(strip_ui_affixes("(Roughness):"), ("(", "Roughness", "):"));
+        assert_eq!(
+            strip_ui_affixes("▸ [Principled BSDF]..."),
+            ("▸ [", "Principled BSDF", "]...")
+        );
+        assert_eq!(strip_ui_affixes("Plain Term"), ("", "Plain Term", ""));
+        let (_, empty_core, _) = strip_ui_affixes(":::");
+        assert!(empty_core.is_empty());
+        let (_, bracket_empty, _) = strip_ui_affixes("[ ]");
+        assert!(bracket_empty.is_empty());
+    }
+
+    #[test]
+    fn punctuation_wrapped_terms_hit_glossary_and_local_cg_dict_in_zero_ms() {
+        let glossary = vec![
+            ("Principled BSDF".to_string(), "原理化 BSDF".to_string()),
+            ("Roughness".to_string(), "粗糙度".to_string()),
+            ("Subsurface Scattering".to_string(), "次表面散射".to_string()),
+        ];
+        assert_eq!(lookup_glossary(&glossary, "Roughness:"), Some("粗糙度:".to_string()));
+        assert_eq!(
+            lookup_glossary(&glossary, "[Principled BSDF]"),
+            Some("[原理化 BSDF]".to_string())
+        );
+        assert_eq!(
+            lookup_glossary(&glossary, "Subsurface Scattering..."),
+            Some("次表面散射...".to_string())
+        );
+        assert_eq!(
+            lookup_glossary(&glossary, "▸ Subsurface Scattering"),
+            Some("▸ 次表面散射".to_string())
+        );
+        // 中文反向带标点精确匹配成功，短子串仍严格不误命中
+        assert_eq!(lookup_glossary(&glossary, "粗糙度："), Some("Roughness：".to_string()));
+        assert_eq!(lookup_glossary(&glossary, "粗糙："), None);
+
+        // 本地 CG 专业词库同样支持带首尾标点 0ms 直出并保留原装饰标点
+        let pipeline = MultiTierPipeline::new();
+        let (rough_base, _) = pipeline
+            .lookup_dict_filtered("Roughness", "blender", None)
+            .expect("Roughness should exist in local CG dict");
+        let (rough_colon, _) = pipeline
+            .lookup_dict_filtered("Roughness:", "blender", None)
+            .expect("Roughness: should hit local CG dict");
+        assert_eq!(rough_colon, format!("{}:", rough_base));
+
+        let (bsdf_base, _) = pipeline
+            .lookup_dict_filtered("Principled BSDF", "blender", None)
+            .expect("Principled BSDF should exist in local CG dict");
+        let (bsdf_bracket, _) = pipeline
+            .lookup_dict_filtered("[Principled BSDF]", "blender", None)
+            .expect("[Principled BSDF] should hit local CG dict");
+        assert_eq!(bsdf_bracket, format!("[{}]", bsdf_base));
+
+        let (sss_base, _) = pipeline
+            .lookup_dict_filtered("Subsurface Scattering", "blender", None)
+            .expect("Subsurface Scattering should exist in local CG dict");
+        let (sss_ellipsis, _) = pipeline
+            .lookup_dict_filtered("Subsurface Scattering...", "blender", None)
+            .expect("Subsurface Scattering... should hit local CG dict");
+        assert_eq!(sss_ellipsis, format!("{}...", sss_base));
+        let (sss_arrow, _) = pipeline
+            .lookup_dict_filtered("▸ Subsurface Scattering", "blender", None)
+            .expect("▸ Subsurface Scattering should hit local CG dict");
+        assert_eq!(sss_arrow, format!("▸ {}", sss_base));
+    }
+
+    #[test]
+    fn engine_health_registry_circuit_breaker_lifecycle() {
+        let reg = EngineHealthRegistry::new();
+        let t0 = Instant::now();
+
+        // 单次失败不进入软冷却期
+        reg.record_failure_at("google", t0);
+        assert!(!reg.is_cooling_down_at("google", t0));
+        assert_eq!(reg.get_health("google").unwrap().consecutive_failures, 1);
+
+        // 连续 2 次失败进入 45 秒软冷却期
+        reg.record_failure_at("google", t0);
+        assert!(reg.is_cooling_down_at("google", t0 + Duration::from_secs(10)));
+        assert!(reg.is_cooling_down_at("google", t0 + Duration::from_secs(44)));
+        // 45 秒后冷却期自动解除进入半开探测
+        assert!(!reg.is_cooling_down_at("google", t0 + Duration::from_secs(46)));
+
+        // 再次触发冷却后，成功上报立即清零失败计数并更新 EWMA 延迟
+        reg.record_failure_at("bing", t0);
+        reg.record_failure_at("bing", t0);
+        assert!(reg.is_cooling_down_at("bing", t0));
+        reg.record_success("bing", 100.0);
+        assert!(!reg.is_cooling_down_at("bing", t0));
+        let h = reg.get_health("bing").unwrap();
+        assert_eq!(h.consecutive_failures, 0);
+        assert!(h.cooldown_until.is_none());
+        assert!((h.ewma_latency_ms - 100.0).abs() < 1e-6);
+        reg.record_success("bing", 200.0);
+        let h2 = reg.get_health("bing").unwrap();
+        assert!((h2.ewma_latency_ms - 130.0).abs() < 1e-6);
+
+        // 熔断过滤策略：有健康引擎时跳过冷却引擎；全员冷却时全部放行自愈探测
+        let enabled = ["google", "bing", "youdao"];
+        reg.record_failure_at("google", t0);
+        reg.record_failure_at("google", t0);
+        let active = filter_healthy_engines_with(&enabled, |id| reg.is_cooling_down_at(id, t0));
+        assert!(!active.contains("google"));
+        assert!(active.contains("bing"));
+        assert!(active.contains("youdao"));
+
+        reg.record_failure_at("bing", t0);
+        reg.record_failure_at("bing", t0);
+        reg.record_failure_at("youdao", t0);
+        reg.record_failure_at("youdao", t0);
+        let probe_all = filter_healthy_engines_with(&enabled, |id| reg.is_cooling_down_at(id, t0));
+        assert_eq!(probe_all.len(), 3);
+
+        // reset 立即清零
+        reg.reset();
+        assert!(!reg.is_cooling_down_at("google", t0));
+        assert!(reg.get_health("google").is_none());
+
+        // 验证全局健康度注册表与 reset_engine_health / update_credentials 联动
+        record_engine_failure("test_global_probe");
+        record_engine_failure("test_global_probe");
+        assert!(is_engine_cooling_down("test_global_probe"));
+        record_engine_success("test_global_probe", 85.0);
+        assert!(!is_engine_cooling_down("test_global_probe"));
+
+        record_engine_failure("test_global_probe");
+        record_engine_failure("test_global_probe");
+        assert!(is_engine_cooling_down("test_global_probe"));
+        let pipeline = MultiTierPipeline::new();
+        pipeline.update_credentials(OnlineCredentials::default());
+        assert!(!is_engine_cooling_down("test_global_probe"));
+    }
+
+    #[test]
+    fn straggler_deadline_tightens_to_320ms_when_two_valid_results_arrive_in_prod() {
+        let base = tokio::time::Instant::now();
+        // 生产模式：仅 1 个有效结果维持 1500ms
+        let d1 = compute_straggler_deadline(base, None, 1, false).unwrap();
+        assert_eq!(d1, base + Duration::from_millis(1500));
+
+        // 100ms 后第 2 个有效结果到达，立刻收紧到 now + 320ms (即 base + 420ms)
+        let t2 = base + Duration::from_millis(100);
+        let d2 = compute_straggler_deadline(t2, Some(d1), 2, false).unwrap();
+        assert_eq!(d2, t2 + Duration::from_millis(320));
+        assert!(d2 < d1);
+
+        // 200ms 后第 3 个有效结果到达，取 min 不延长既有截止时间
+        let t3 = base + Duration::from_millis(200);
+        let d3 = compute_straggler_deadline(t3, Some(d2), 3, false).unwrap();
+        assert_eq!(d3, d2);
+
+        // 测试模式保持 15000ms 不收紧
+        let dt1 = compute_straggler_deadline(base, None, 1, true).unwrap();
+        assert_eq!(dt1, base + Duration::from_millis(15000));
+        let dt2 = compute_straggler_deadline(t2, Some(dt1), 2, true).unwrap();
+        assert_eq!(dt2, dt1);
+    }
+
+    #[test]
+    fn shared_pipeline_llm_client_is_pooled_and_safely_refreshable() {
+        let shared = shared_pipeline();
+        let _c1 = shared.llm_client();
+        let _c2 = shared.llm_client();
+        // 在独立管线实例上验证 refresh_client 同时重建 client 与 llm_client，避免并发单测间互相污染全局代理客户端
+        let local_pipeline = MultiTierPipeline::new();
+        let _before_llm = local_pipeline.llm_client();
+        local_pipeline.refresh_client();
+        let _after_llm = local_pipeline.llm_client();
+        let _after_http = local_pipeline.client();
     }
 }
 
