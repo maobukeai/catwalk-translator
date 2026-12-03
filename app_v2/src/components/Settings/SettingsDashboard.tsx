@@ -61,12 +61,16 @@ const SETTINGS_SEARCH_INDEX: SearchSettingItem[] = [
   { id: 'blur', title: '毛玻璃高斯模糊与窗口透明度', sub: '外观与个性化', keywords: '磨砂 高斯模糊 透明度 玻璃 blur opacity', category: 'appearance' },
   { id: 'font', title: '全局字体与字号缩放', sub: '外观与个性化', keywords: '字体 字号 微软雅黑 font size', category: 'appearance' },
   { id: 'hotkey', title: '全局划词 / Spotlight / 剪贴板快捷键', sub: '快捷键与 AI 模型', keywords: '快捷键 热键 F4 录制 划词 spotlight', category: 'hotkey' },
+  { id: 'command-palette', title: '全局命令面板', sub: '快捷键与 AI 模型', keywords: '全局命令面板 命令面板 快捷指令 command palette ctrl+k 跳转', category: 'hotkey' },
   { id: 'llm', title: 'AI 大语言模型供应商与 API Key', sub: '快捷键与 AI 模型', keywords: 'ai 大模型 llm deepseek gemini openai ollama api key 模型', category: 'hotkey' },
   { id: 'online', title: '在线翻译引擎开关与秘钥配置', sub: '在线引擎', keywords: '在线 引擎 通道 google bing youdao deepl 百度 腾讯 彩云 lingva', category: 'online' },
+  { id: 'online-bench', title: '在线引擎并发测速', sub: '在线引擎', keywords: '在线引擎并发测速 测速 并发 译文横评 延迟 排行 最快 前3 benchmark speed online', category: 'online' },
   { id: 'glossary', title: '专属术语库与 Anki 同步', sub: '专属术语库', keywords: '术语 库 导入 导出 anki glossary', category: 'glossary' },
+  { id: 'glossary-sandbox-paste', title: '术语匹配沙盒与粘贴导入', sub: '专属术语库', keywords: '术语匹配沙盒与粘贴导入 沙盒 匹配 粘贴 导入 markdown csv tsv 健康体检 批量 sandbox paste', category: 'glossary' },
   { id: 'ocr', title: '离线 OCR 识别模型下载与管理', sub: '专业词库 / OCR', keywords: 'ocr 模型 离线 识别 下载 pp-ocr', category: 'dicts', scrollOcr: true },
   { id: 'dicts', title: 'CG 行业词库与通用离线词典', sub: '专业词库 / OCR', keywords: '词库 词典 blender substance unity unreal maya houdini', category: 'dicts' },
   { id: 'priority', title: '翻译引擎四级优先级调度', sub: '偏好与优先级', keywords: '优先级 顺序 调度 默认词库 preset', category: 'preference' },
+  { id: 'bilingual-subtitle-export', title: '保轴双语字幕导出', sub: '偏好与优先级', keywords: '保轴双语字幕导出 双语 字幕 时间轴 导出 srt vtt subtitle bilingual export', category: 'preference' },
   { id: 'network', title: '网络代理与连通性诊断', sub: '偏好与优先级', keywords: '代理 proxy 网络 诊断 超时 开机自启 置顶 关闭行为', category: 'preference' },
   { id: 'backup', title: '本地快照导出与 WebDAV 云端同步', sub: '备份与同步', keywords: '备份 同步 webdav 坚果云 恢复 导出', category: 'backup' },
 ];
@@ -120,6 +124,16 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
       document.getElementById('ocr-models-card-anchor')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     });
   };
+
+  const onInitialAppliedRef = useRef(onInitialApplied);
+  onInitialAppliedRef.current = onInitialApplied;
+
+  // 外部深跳转分类同步：即使设置页已挂载，外部传入新的 initialCategory 时立即切换并消费回调
+  useEffect(() => {
+    if (!initialCategory || focusOcrModels) return;
+    setActiveCategory(initialCategory);
+    onInitialAppliedRef.current?.();
+  }, [initialCategory, focusOcrModels]);
 
   // 引导跳转：切到指定分类后滚动到 OCR 模型卡片，用户可直接一键下载
   useEffect(() => {
