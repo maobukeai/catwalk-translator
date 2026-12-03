@@ -4137,7 +4137,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                   top: (block.sourceY ?? block.logicalY) - 2,
                   width: (block.sourceW ?? block.logicalW) + 4,
                   height: (block.sourceH ?? block.logicalH) + 4,
-                  border: `1.5px dashed ${isSpotlighted ? 'rgba(56,189,248,0.98)' : 'rgba(56,189,248,0.55)'}`,
+                  border: `1.5px dashed ${isSpotlighted ? 'rgba(56,189,248,0.95)' : 'rgba(56,189,248,0.55)'}`,
                   background: isSpotlighted ? 'rgba(56,189,248,0.16)' : 'rgba(56,189,248,0.04)',
                   boxShadow: isSpotlighted ? '0 0 16px rgba(56,189,248,0.45)' : 'none',
                   opacity: isDimmed ? 0.45 : 1,
