@@ -13,6 +13,8 @@ import {
   Sparkles,
   FileText,
   Settings,
+  RotateCw,
+  Tag,
 } from 'lucide-react';
 import {
   cmdAnkiCheckConnection,
@@ -33,6 +35,23 @@ interface AnkiSyncModalProps {
 const DEFAULT_ANKI_ENDPOINT = 'http://127.0.0.1:8765';
 const DEFAULT_DECK = 'Catwalk Vocabulary';
 const ANKICONNECT_CODE = '2055492159';
+
+type AnkiCardTemplate = 'classic' | 'cg_pro' | 'cloze';
+
+const ANKI_TEMPLATES: { id: AnkiCardTemplate; label: string; desc: string }[] = [
+  { id: 'classic', label: '经典双语卡', desc: '原词 / 音标 / 核心译文' },
+  { id: 'cg_pro', label: 'CG 专业详卡', desc: '含领域徽章与术语上下文' },
+  { id: 'cloze', label: '拼写填空卡', desc: '首字母填空强化英文拼写' },
+];
+
+const QUICK_TAG_PRESETS = ['CG', 'Blender', '高频', '学术'] as const;
+
+function buildClozeMask(text: string): string {
+  return text.replace(/[A-Za-z]+/g, (word) => {
+    if (word.length <= 1) return word;
+    return `${word[0]}${'_'.repeat(Math.min(word.length - 1, 8))}`;
+  });
+}
 
 export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
   isOpen,
@@ -60,6 +79,8 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
   const [syncResult, setSyncResult] = useState<AnkiSyncResult | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
+  const [cardTemplate, setCardTemplate] = useState<AnkiCardTemplate>('classic');
+  const [isPreviewFlipped, setIsPreviewFlipped] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -75,6 +96,44 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
     }
     return items;
   }, [items, selectedIds]);
+
+  const parsedTags = useMemo(
+    () =>
+      tagsInput
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean),
+    [tagsInput]
+  );
+
+  const previewSample = useMemo(() => {
+    const first = targetItems[0] as (HistoryItem & { phonetic?: string; context?: string; category?: string }) | undefined;
+    if (first) {
+      return {
+        original: first.original,
+        translated: first.translated,
+        phonetic: first.phonetic || '',
+        context: first.context || '',
+        category: first.category || first.sourceTier || '生词本',
+      };
+    }
+    return {
+      original: 'Subsurface Scattering',
+      translated: '次表面散射',
+      phonetic: '/ˈsʌbsɜːrfɪs ˈskætərɪŋ/',
+      context: '用于皮肤、蜡质、玉石等半透明材质的次表面光线穿透模拟',
+      category: 'Blender',
+    };
+  }, [targetItems]);
+
+  const handleToggleQuickTag = (tag: string) => {
+    const normalized = tag.trim().toLowerCase();
+    const exists = parsedTags.some((t) => t.toLowerCase() === normalized);
+    const nextTags = exists
+      ? parsedTags.filter((t) => t.toLowerCase() !== normalized)
+      : [...parsedTags, tag];
+    setTagsInput(nextTags.join(', '));
+  };
 
   // 打开时自动探测 AnkiConnect 状态
   const checkConnection = async (customEndpoint?: string) => {
@@ -143,14 +202,26 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
       .map((t) => t.trim())
       .filter(Boolean);
 
-    return targetItems.map((item) => ({
-      original: item.original,
-      translated: item.translated,
-      phonetic: (item as any).phonetic,
-      context: (item as any).context,
-      category: (item as any).category || item.sourceTier || '生词本',
-      tags,
-    }));
+    return targetItems.map((item) => {
+      const baseContext = (item as any).context as string | undefined;
+      const category = (item as any).category || item.sourceTier || '生词本';
+      const templateContext =
+        baseContext ||
+        (cardTemplate === 'cg_pro'
+          ? `[CG 专业详卡 · ${category}] 适用于管线材质 / 节点与三维工作流对照`
+          : cardTemplate === 'cloze'
+          ? `[拼写填空] ${buildClozeMask(item.original)}`
+          : undefined);
+
+      return {
+        original: item.original,
+        translated: item.translated,
+        phonetic: (item as any).phonetic,
+        context: templateContext,
+        category,
+        tags,
+      };
+    });
   };
 
   // 1. 实时一键同步到 AnkiConnect
@@ -369,6 +440,195 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
             </div>
           )}
 
+          {/* 🎴 Anki 正反面实时翻转预览舞台 + 3 套制卡模板 */}
+          <div className="lg-inset p-3.5 !rounded-2xl space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-xs font-bold flex items-center gap-1.5" style={{ color: 'var(--g-text-2)' }}>
+                <span>🎴 卡片实时预览</span>
+                <span
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded-full border"
+                  style={{
+                    background: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent-text)',
+                  }}
+                >
+                  {isPreviewFlipped ? '背面 · Back' : '正面 · Front'}
+                </span>
+              </span>
+
+              {/* 3 套制卡风格模板切换 */}
+              <div
+                data-testid="anki-template-selector"
+                className="flex items-center gap-1 flex-wrap"
+              >
+                {ANKI_TEMPLATES.map((tpl) => {
+                  const active = cardTemplate === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      data-testid={`anki-template-${tpl.id}`}
+                      aria-pressed={active}
+                      onClick={() => setCardTemplate(tpl.id)}
+                      className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
+                          : 'hover:bg-[var(--g-surface-3)]'
+                      }`}
+                      style={
+                        !active
+                          ? {
+                              background: 'var(--g-surface)',
+                              borderColor: 'var(--g-hairline)',
+                              color: 'var(--g-text-2)',
+                            }
+                          : undefined
+                      }
+                      title={tpl.desc}
+                    >
+                      {tpl.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 可点击翻转的正反面预览卡 */}
+            <div
+              role="button"
+              tabIndex={0}
+              data-testid="anki-card-preview"
+              data-flipped={isPreviewFlipped ? 'true' : 'false'}
+              data-template={cardTemplate}
+              onClick={() => setIsPreviewFlipped((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIsPreviewFlipped((v) => !v);
+                }
+              }}
+              className="rounded-xl border p-4 cursor-pointer select-none transition-all hover:border-[var(--accent-border)] active:scale-[0.99] space-y-2.5"
+              style={{
+                background: 'var(--g-surface)',
+                borderColor: isPreviewFlipped ? 'var(--accent-border)' : 'var(--g-hairline)',
+              }}
+              title="点击翻转预览卡片正反面效果"
+            >
+              {!isPreviewFlipped ? (
+                <div className="space-y-2 text-center animate-fade-in">
+                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                    <span
+                      className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }}
+                    >
+                      {cardTemplate === 'cg_pro'
+                        ? `CG 领域 · ${previewSample.category}`
+                        : cardTemplate === 'cloze'
+                        ? '拼写填空挑战'
+                        : previewSample.category}
+                    </span>
+                    {cardTemplate === 'cg_pro' && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-md border font-mono" style={{ borderColor: 'var(--g-hairline)', color: 'var(--g-text-3)' }}>
+                        专业详卡
+                      </span>
+                    )}
+                  </div>
+
+                  {cardTemplate === 'cloze' ? (
+                    <>
+                      <p className="text-base font-extrabold font-mono tracking-wider break-words" style={{ color: 'var(--accent-text)' }}>
+                        {buildClozeMask(previewSample.original)}
+                      </p>
+                      <p className="text-xs font-semibold" style={{ color: 'var(--g-text-2)' }}>
+                        提示释义：{previewSample.translated}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-lg font-extrabold tracking-tight break-words">
+                        {previewSample.original}
+                      </p>
+                      {previewSample.phonetic && (
+                        <p className="text-[11px] font-mono" style={{ color: 'var(--g-text-3)' }}>
+                          {previewSample.phonetic}
+                        </p>
+                      )}
+                    </>
+                  )}
+
+                  {parsedTags.length > 0 && (
+                    <div className="flex items-center justify-center gap-1 flex-wrap pt-0.5">
+                      {parsedTags.slice(0, 6).map((t) => (
+                        <span
+                          key={t}
+                          className="text-[10px] font-mono px-1.5 py-0.5 rounded-md border"
+                          style={{
+                            background: 'var(--g-surface-2)',
+                            borderColor: 'var(--g-hairline)',
+                            color: 'var(--g-text-3)',
+                          }}
+                        >
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2 text-center animate-fade-in">
+                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] font-mono" style={{ color: 'var(--g-text-3)' }}>
+                      {previewSample.original}
+                    </span>
+                    <span
+                      className="text-[10px] font-mono px-2 py-0.5 rounded-full border"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }}
+                    >
+                      {previewSample.category}
+                    </span>
+                  </div>
+
+                  <p className="text-lg font-extrabold break-words text-emerald-600 dark:text-emerald-400">
+                    {previewSample.translated}
+                  </p>
+
+                  {cardTemplate === 'cg_pro' && (
+                    <p
+                      className="text-[11px] leading-relaxed px-2.5 py-1.5 rounded-lg border text-left"
+                      style={{
+                        background: 'var(--g-surface-2)',
+                        borderColor: 'var(--g-hairline)',
+                        color: 'var(--g-text-2)',
+                      }}
+                    >
+                      {previewSample.context || `术语分类：${previewSample.category} · 适用于材质节点、渲染器与三维专业工作流双语对照记忆。`}
+                    </p>
+                  )}
+
+                  {cardTemplate === 'cloze' && (
+                    <p className="text-[11px] font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
+                      完整拼写核对：{previewSample.original}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-center gap-1 text-[10px] pt-1 border-t" style={{ borderColor: 'var(--g-hairline)', color: 'var(--g-text-3)' }}>
+                <RotateCw className="h-3 w-3" />
+                <span>{isPreviewFlipped ? '点击翻回正面' : '点击翻转查看背面释义'}</span>
+              </div>
+            </div>
+          </div>
+
           {/* 同步选项卡片 */}
           <div className="lg-inset p-4 !rounded-2xl space-y-3">
             <div className="flex items-center justify-between text-xs">
@@ -399,7 +659,7 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
             </div>
 
             {/* 标签配置 */}
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label className="text-[11px] font-semibold" style={{ color: 'var(--g-text-2)' }}>
                 卡片标签 (逗号分隔)
               </label>
@@ -410,6 +670,43 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
                 placeholder="Catwalk, Vocabulary, CG"
                 className="lg-input w-full !px-3 !py-1.5 text-xs"
               />
+              {/* 快捷标签胶囊 */}
+              <div data-testid="anki-quick-tags" className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                <span className="inline-flex items-center gap-1 text-[10.5px]" style={{ color: 'var(--g-text-3)' }}>
+                  <Tag className="h-3 w-3" />
+                  <span>快捷标签:</span>
+                </span>
+                {QUICK_TAG_PRESETS.map((tag) => {
+                  const active = parsedTags.some((t) => t.toLowerCase() === tag.toLowerCase());
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      data-testid={`anki-quick-tag-${tag}`}
+                      aria-pressed={active}
+                      onClick={() => handleToggleQuickTag(tag)}
+                      className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition cursor-pointer active:scale-95 ${
+                        active ? 'shadow-xs' : 'hover:bg-[var(--g-surface-3)]'
+                      }`}
+                      style={
+                        active
+                          ? {
+                              background: 'var(--accent-soft)',
+                              borderColor: 'var(--accent-border)',
+                              color: 'var(--accent-text)',
+                            }
+                          : {
+                              background: 'var(--g-surface)',
+                              borderColor: 'var(--g-hairline)',
+                              color: 'var(--g-text-2)',
+                            }
+                      }
+                    >
+                      #{tag}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* 待同步统计 */}

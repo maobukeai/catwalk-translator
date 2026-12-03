@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useMemo, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle, ArrowUpRight, Download, PenLine, BarChart3, Sparkles } from "lucide-react";
+import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle, ArrowUpRight, Download, PenLine, BarChart3, Sparkles, Target, Flame, StickyNote, ChevronRight, Layers } from "lucide-react";
 import { cmdGetHistory, cmdAddHistory, cmdToggleFavorite, cmdDeleteHistoryEntry, cmdDeleteHistoryEntries, cmdBatchSetFavorite, cmdClearHistory, cmdClearUnfavoritedHistory, cmdGetCaptureSessions, cmdClearCaptureSessions, cmdGetClipboardHistory, cmdClearClipboardHistory, type ClipboardHistoryEntry } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import { useSettingsStore } from "../../stores/useSettingsStore";
@@ -21,7 +21,124 @@ interface ReviewProgress {
 /** 各盒子的复习间隔（天）；盒 0 立即到期 */
 const REVIEW_INTERVAL_DAYS = [0, 1, 2, 4, 7, 15];
 const REVIEW_KEY = "maobu_review_progress_v1";
+const VOCAB_NOTES_KEY = "catwalk_vocab_notes_v1";
 const MAX_REVIEW_QUEUE = 30;
+
+/** 内置 CG / 技术术语中文干扰项池（确保四选一闯关始终有 4 个去重选项） */
+const BUILTIN_QUIZ_DISTRACTORS: string[] = [
+  "次表面散射",
+  "环境光遮蔽",
+  "法线贴图",
+  "粗糙度",
+  "各向异性",
+  "置换贴图",
+  "全局光照",
+  "体积雾",
+  "菲涅尔效应",
+  "光线追踪",
+  "顶点权重",
+  "布尔运算",
+  "细分曲面",
+  "烘焙贴图",
+  "镜面反射",
+  "抗锯齿",
+  "视锥剔除",
+  "骨骼蒙皮",
+  "物理着色",
+  "色调映射",
+  "景深模糊",
+  "焦散效果",
+  "拓扑重构",
+  "原理化着色器",
+];
+
+type ReviewMode = "flip" | "dictation" | "quiz";
+
+interface QuizOption {
+  text: string;
+  isCorrect: boolean;
+}
+
+function stableHash(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function buildQuizOptions(item: HistoryItem, pool: HistoryItem[]): QuizOption[] {
+  const correct = item.translated.trim();
+  const seen = new Set<string>([correct.toLowerCase()]);
+  const distractorPool: string[] = [];
+
+  for (const candidate of pool) {
+    if (candidate.id === item.id) continue;
+    const text = candidate.translated.trim();
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
+    distractorPool.push(text);
+  }
+  for (const fallback of BUILTIN_QUIZ_DISTRACTORS) {
+    const text = fallback.trim();
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
+    distractorPool.push(text);
+  }
+
+  // 基于词条 ID 确定性排序，避免无关重渲染导致选项跳动
+  const seed = stableHash(`${item.id}|${item.original}`);
+  const rankedDistractors = distractorPool
+    .map((text, idx) => ({ text, score: stableHash(`${seed}|${idx}|${text}`) }))
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 3)
+    .map((d) => ({ text: d.text, isCorrect: false }));
+
+  const options: QuizOption[] = [
+    { text: correct, isCorrect: true },
+    ...rankedDistractors,
+  ];
+
+  // 确定性洗牌（Fisher-Yates）
+  let state = seed || 1;
+  for (let i = options.length - 1; i > 0; i--) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = options[i];
+    options[i] = options[j];
+    options[j] = tmp;
+  }
+  return options;
+}
+
+function loadVocabNotes(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(VOCAB_NOTES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && v.trim()) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistVocabNotes(notes: Record<string, string>) {
+  try {
+    localStorage.setItem(VOCAB_NOTES_KEY, JSON.stringify(notes));
+  } catch {
+    /* 存储不可用时静默降级 */
+  }
+}
 
 function loadReviewProgress(): Record<string, ReviewProgress> {
   try {
@@ -148,6 +265,7 @@ export const HistoryPanel: React.FC = () => {
     return () => {
       if (replayCopyTimerRef.current) clearTimeout(replayCopyTimerRef.current);
       if (clipCopyTimerRef.current) clearTimeout(clipCopyTimerRef.current);
+      if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
     };
   }, []);
 
@@ -158,13 +276,27 @@ export const HistoryPanel: React.FC = () => {
   const [reviewRevealed, setReviewRevealed] = useState(false);
   const [reviewStats, setReviewStats] = useState({ known: 0, fuzzy: 0, forgot: 0 });
   const [reviewFinished, setReviewFinished] = useState(false);
-  const [dictationMode, setDictationMode] = useState(false);
+  const [reviewMode, setReviewMode] = useState<ReviewMode>("flip");
+  const dictationMode = reviewMode === "dictation";
+  const quizMode = reviewMode === "quiz";
   const [dictationInput, setDictationInput] = useState("");
   const [dictationSubmitted, setDictationSubmitted] = useState(false);
   const dictationInputRef = useRef<HTMLInputElement | null>(null);
 
+  // ── 四选一极速闯关状态 ─────────────────────────────────────────────────────
+  const [quizSelectedIdx, setQuizSelectedIdx] = useState<number | null>(null);
+  const [quizStreak, setQuizStreak] = useState(0);
+  const [quizBestStreak, setQuizBestStreak] = useState(0);
+  const quizAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── 生词个人记忆笔记（localStorage 轻量持久化） ────────────────────────────
+  const [vocabNotes, setVocabNotes] = useState<Record<string, string>>(() => loadVocabNotes());
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+
   useEffect(() => {
     setReviewProgress(loadReviewProgress());
+    setVocabNotes(loadVocabNotes());
   }, []);
 
   const loadSessions = async () => {
@@ -540,24 +672,34 @@ export const HistoryPanel: React.FC = () => {
   const favoriteCount = reviewPool.length;
   const dueCount = reviewPool.filter((i) => isReviewDue(reviewProgress, i.id)).length;
 
+  const clearQuizTimer = () => {
+    if (quizAdvanceTimerRef.current) {
+      clearTimeout(quizAdvanceTimerRef.current);
+      quizAdvanceTimerRef.current = null;
+    }
+  };
+
   const startReview = () => {
     const queue = reviewPool
       .filter((i) => isReviewDue(reviewProgress, i.id))
       .sort((a, b) => (reviewProgress[a.id]?.box ?? -1) - (reviewProgress[b.id]?.box ?? -1))
       .slice(0, MAX_REVIEW_QUEUE);
     if (queue.length === 0) return;
+    clearQuizTimer();
     setReviewQueue(queue);
     setReviewIndex(0);
     setReviewRevealed(false);
     setReviewStats({ known: 0, fuzzy: 0, forgot: 0 });
     setReviewFinished(false);
+    setReviewMode("flip");
     setDictationInput("");
     setDictationSubmitted(false);
+    setQuizSelectedIdx(null);
+    setQuizStreak(0);
+    setQuizBestStreak(0);
   };
 
-  const gradeCurrent = (grade: "known" | "fuzzy" | "forgot") => {
-    const item = reviewQueue[reviewIndex];
-    if (!item) return;
+  const applyLeitnerGrade = (item: HistoryItem, grade: "known" | "fuzzy" | "forgot") => {
     const prev = reviewProgress[item.id];
     const box = grade === "known"
       ? Math.min((prev?.box ?? 0) + 1, REVIEW_INTERVAL_DAYS.length - 1)
@@ -572,9 +714,28 @@ export const HistoryPanel: React.FC = () => {
       fuzzy: s.fuzzy + (grade === "fuzzy" ? 1 : 0),
       forgot: s.forgot + (grade === "forgot" ? 1 : 0),
     }));
+  };
+
+  const gradeCurrent = (grade: "known" | "fuzzy" | "forgot") => {
+    const item = reviewQueue[reviewIndex];
+    if (!item) return;
+    clearQuizTimer();
+    applyLeitnerGrade(item, grade);
 
     setDictationInput("");
     setDictationSubmitted(false);
+    setQuizSelectedIdx(null);
+    if (reviewIndex + 1 >= reviewQueue.length) {
+      setReviewFinished(true);
+    } else {
+      setReviewIndex((i) => i + 1);
+      setReviewRevealed(false);
+    }
+  };
+
+  const advanceQuizCard = () => {
+    clearQuizTimer();
+    setQuizSelectedIdx(null);
     if (reviewIndex + 1 >= reviewQueue.length) {
       setReviewFinished(true);
     } else {
@@ -584,12 +745,43 @@ export const HistoryPanel: React.FC = () => {
   };
 
   const exitReview = () => {
+    clearQuizTimer();
     setReviewQueue([]);
     setReviewIndex(0);
     setReviewRevealed(false);
     setReviewFinished(false);
+    setReviewMode("flip");
     setDictationInput("");
     setDictationSubmitted(false);
+    setQuizSelectedIdx(null);
+    setQuizStreak(0);
+    setQuizBestStreak(0);
+  };
+
+  const handleOpenNoteEditor = (itemId: string) => {
+    if (editingNoteId === itemId) {
+      setEditingNoteId(null);
+      setNoteDraft("");
+      return;
+    }
+    setEditingNoteId(itemId);
+    setNoteDraft(vocabNotes[itemId] || "");
+  };
+
+  const handleSaveNote = (itemId: string) => {
+    const trimmed = noteDraft.trim();
+    setVocabNotes((prev) => {
+      const next = { ...prev };
+      if (trimmed) {
+        next[itemId] = trimmed;
+      } else {
+        delete next[itemId];
+      }
+      persistVocabNotes(next);
+      return next;
+    });
+    setEditingNoteId(null);
+    setNoteDraft("");
   };
 
   const handleExportMarkdown = () => {
@@ -600,15 +792,16 @@ export const HistoryPanel: React.FC = () => {
       const dueLabel = nextDueText(reviewProgress, item.id);
       const box = reviewProgress[item.id]?.box;
       const status = box !== undefined ? `${dueLabel} (盒 ${box})` : dueLabel;
-      return `| ${escapeMdCell(item.original)} | ${escapeMdCell(item.translated)} | ${escapeMdCell(item.sourceTier)} | ${escapeMdCell(status)} | ${escapeMdCell(item.timestamp)} |`;
+      const note = vocabNotes[item.id]?.trim() || "-";
+      return `| ${escapeMdCell(item.original)} | ${escapeMdCell(item.translated)} | ${escapeMdCell(item.sourceTier)} | ${escapeMdCell(status)} | ${escapeMdCell(item.timestamp)} | ${escapeMdCell(note)} |`;
     });
     const content = [
       "# 猫步翻译 · 生词学习笔记",
       "",
       `> 导出时间：${now.toLocaleString()} · 共 ${reviewPool.length} 条收藏生词`,
       "",
-      "| 原词 / 术语 | 译文 / 释义 | 来源 | 复习状态 | 收藏时间 |",
-      "| :--- | :--- | :--- | :--- | :--- |",
+      "| 原词 / 术语 | 译文 / 释义 | 来源 | 复习状态 | 收藏时间 | 记忆笔记 |",
+      "| :--- | :--- | :--- | :--- | :--- | :--- |",
       ...rows,
       "",
     ].join("\n");
@@ -635,6 +828,37 @@ export const HistoryPanel: React.FC = () => {
 
   const currentReviewItem = reviewQueue[reviewIndex];
 
+  const quizOptions = useMemo<QuizOption[]>(() => {
+    if (!currentReviewItem) return [];
+    const orderedPool = [...reviewPool, ...history.filter((h) => !h.isFavorite)];
+    return buildQuizOptions(currentReviewItem, orderedPool);
+  }, [currentReviewItem, reviewPool, history]);
+
+  const handleQuizAnswer = (optIdx: number) => {
+    if (!currentReviewItem || quizSelectedIdx !== null) return;
+    const picked = quizOptions[optIdx];
+    if (!picked) return;
+    clearQuizTimer();
+    setQuizSelectedIdx(optIdx);
+    if (picked.isCorrect) {
+      setQuizStreak((prev) => {
+        const nextStreak = prev + 1;
+        setQuizBestStreak((best) => Math.max(best, nextStreak));
+        return nextStreak;
+      });
+      applyLeitnerGrade(currentReviewItem, "known");
+      quizAdvanceTimerRef.current = setTimeout(() => {
+        advanceQuizCard();
+      }, 650);
+    } else {
+      setQuizStreak(0);
+      applyLeitnerGrade(currentReviewItem, "forgot");
+      quizAdvanceTimerRef.current = setTimeout(() => {
+        advanceQuizCard();
+      }, 1150);
+    }
+  };
+
   useEffect(() => {
     if (dictationMode && reviewQueue.length > 0 && !reviewFinished && !dictationSubmitted) {
       const timer = setTimeout(() => dictationInputRef.current?.focus(), 30);
@@ -642,7 +866,7 @@ export const HistoryPanel: React.FC = () => {
     }
   }, [dictationMode, reviewIndex, reviewQueue.length, reviewFinished, dictationSubmitted]);
 
-  // ── 复习键盘流：空格翻面 · 1/2/3 评分 · Esc 退出（输入默写时屏蔽单键热键） ─
+  // ── 复习键盘流：经典翻面(空格/1-3) · 四选一闯关(1-4) · Esc 退出（输入时屏蔽单键） ─
   useEffect(() => {
     if (reviewQueue.length === 0 || reviewFinished || confirmModal || showAnkiModal ||
         (activeSubTab !== "vocabulary" && activeSubTab !== "history")) return;
@@ -656,13 +880,25 @@ export const HistoryPanel: React.FC = () => {
         activeEl?.closest?.("input, textarea, select")
       );
       if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || isEditingInput) return;
+      if (e.key === "Escape") {
+        exitReview();
+        return;
+      }
+      if (quizMode) {
+        if (quizSelectedIdx === null && (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")) {
+          e.preventDefault();
+          handleQuizAnswer(Number(e.key) - 1);
+          return;
+        }
+        if (quizSelectedIdx !== null && (e.key === "Enter" || e.code === "Space")) {
+          e.preventDefault();
+          advanceQuizCard();
+        }
+        return;
+      }
       if (e.code === "Space") {
         e.preventDefault();
         setReviewRevealed((v) => !v);
-        return;
-      }
-      if (e.key === "Escape") {
-        exitReview();
         return;
       }
       if (reviewRevealed && (e.key === "1" || e.key === "2" || e.key === "3")) {
@@ -1121,28 +1357,65 @@ export const HistoryPanel: React.FC = () => {
             </button>
           </div>
 
-          {/* 3D 翻面 Leitner 复习卡片模式 */}
+          {/* 3D 翻面 / 默写 / 四选一闯关 Leitner 复习卡片模式 */}
           {reviewQueue.length > 0 && (
             <div className="translator-pane rounded-[22px] p-5 sm:p-6 relative overflow-hidden">
-              <div className="flex items-center justify-between mb-3.5">
-                <div className="flex items-center gap-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap mb-3.5">
+                <div className="flex items-center gap-2.5 flex-wrap">
                   <GraduationCap className="h-5 w-5" style={{ color: "var(--accent-text)" }} />
                   <h3 className="text-sm font-bold">生词复习</h3>
                   <span className="lg-pill">
                     {reviewFinished ? reviewQueue.length : reviewIndex + 1} / {reviewQueue.length}
                   </span>
+                  {quizMode && !reviewFinished && (
+                    <span
+                      data-testid="review-quiz-streak"
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border tabular-nums transition-all ${
+                        quizStreak > 0
+                          ? "bg-amber-500/15 border-amber-500/40 text-amber-600 dark:text-amber-300 shadow-xs"
+                          : "border-[var(--g-hairline)] bg-[var(--g-surface-2)] text-[var(--g-text-3)]"
+                      }`}
+                    >
+                      <Flame className={`h-3 w-3 ${quizStreak > 0 ? "text-orange-500" : ""}`} />
+                      <span>🔥 连对 {quizStreak}</span>
+                    </span>
+                  )}
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   {!reviewFinished && (
                     <>
+                      <button
+                        type="button"
+                        data-testid="review-flip-toggle"
+                        aria-pressed={reviewMode === "flip"}
+                        onClick={() => {
+                          clearQuizTimer();
+                          setReviewMode("flip");
+                          setDictationInput("");
+                          setDictationSubmitted(false);
+                          setQuizSelectedIdx(null);
+                          setReviewRevealed(false);
+                        }}
+                        className={`lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer transition ${
+                          reviewMode === "flip"
+                            ? "bg-[var(--accent)] text-white shadow-sm"
+                            : ""
+                        }`}
+                        title="经典 3D 翻面闪卡模式"
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        <span>经典翻转</span>
+                      </button>
                       <button
                         type="button"
                         data-testid="review-dictation-toggle"
                         aria-pressed={dictationMode}
                         onClick={() => {
-                          setDictationMode((prev) => !prev);
+                          clearQuizTimer();
+                          setReviewMode((prev) => (prev === "dictation" ? "flip" : "dictation"));
                           setDictationInput("");
                           setDictationSubmitted(false);
+                          setQuizSelectedIdx(null);
                           setReviewRevealed(false);
                         }}
                         className={`lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer transition ${
@@ -1157,12 +1430,36 @@ export const HistoryPanel: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setReviewRevealed((v) => !v)}
-                        className="lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer"
+                        data-testid="review-quiz-toggle"
+                        aria-pressed={quizMode}
+                        onClick={() => {
+                          clearQuizTimer();
+                          setReviewMode((prev) => (prev === "quiz" ? "flip" : "quiz"));
+                          setDictationInput("");
+                          setDictationSubmitted(false);
+                          setQuizSelectedIdx(null);
+                          setReviewRevealed(false);
+                        }}
+                        className={`lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer transition ${
+                          quizMode
+                            ? "bg-[var(--accent)] text-white shadow-sm"
+                            : ""
+                        }`}
+                        title="四选一极速词义闯关（支持 1–4 键作答并自动推进 Leitner 盒）"
                       >
-                        {reviewRevealed ? <RotateCcw className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                        <span>{reviewRevealed ? "重新遮挡" : "显示答案"}</span>
+                        <Target className="h-3.5 w-3.5" />
+                        <span>🎯 四选一闯关</span>
                       </button>
+                      {!quizMode && (
+                        <button
+                          type="button"
+                          onClick={() => setReviewRevealed((v) => !v)}
+                          className="lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer"
+                        >
+                          {reviewRevealed ? <RotateCcw className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          <span>{reviewRevealed ? "重新遮挡" : "显示答案"}</span>
+                        </button>
+                      )}
                     </>
                   )}
                   <button
@@ -1189,7 +1486,9 @@ export const HistoryPanel: React.FC = () => {
 
               {!reviewFinished && (
                 <p className="text-[10.5px] text-center mb-4" style={{ color: "var(--g-text-3)" }} data-testid="review-kbd-hint">
-                  空格 翻面 · 1 不认识 · 2 模糊 · 3 认识 · Esc 退出
+                  {quizMode
+                    ? "按数字键 1–4 极速作答 · 即时反馈并自动推进 Leitner 盒 · Esc 退出"
+                    : "空格 翻面 · 1 不认识 · 2 模糊 · 3 认识 · Esc 退出"}
                 </p>
               )}
 
@@ -1204,6 +1503,11 @@ export const HistoryPanel: React.FC = () => {
                       认识 <strong style={{ color: "var(--ok)" }}>{reviewStats.known}</strong> ·
                       模糊 <strong style={{ color: "var(--warn)" }}>{reviewStats.fuzzy}</strong> ·
                       不认识 <strong style={{ color: "var(--danger)" }}>{reviewStats.forgot}</strong>
+                      {quizBestStreak > 0 && (
+                        <>
+                          {" · "}最高连对 <strong style={{ color: "var(--accent-text)" }}>🔥 {quizBestStreak}</strong>
+                        </>
+                      )}
                       　已按艾宾浩斯间隔安排下一轮
                     </p>
                   </div>
@@ -1213,7 +1517,136 @@ export const HistoryPanel: React.FC = () => {
                 </div>
               ) : currentReviewItem && (
                 <div className="py-2 space-y-5 flex flex-col items-center">
-                  {dictationMode ? (
+                  {quizMode ? (
+                    <div
+                      data-testid="review-quiz-card"
+                      className="w-full max-w-lg rounded-2xl border p-5 space-y-4 text-center"
+                      style={{
+                        background: "var(--g-surface-2)",
+                        borderColor: "var(--g-hairline)",
+                      }}
+                    >
+                      <div className="flex items-center justify-center gap-2 flex-wrap">
+                        <span className="lg-pill font-mono">{currentReviewItem.sourceTier}</span>
+                        <span className="text-[11px] font-medium" style={{ color: "var(--g-text-3)" }}>
+                          选出最匹配的中文释义（快捷键 1–4）
+                        </span>
+                      </div>
+
+                      <p className="text-2xl font-extrabold tracking-tight break-words">
+                        {currentReviewItem.original}
+                      </p>
+
+                      {vocabNotes[currentReviewItem.id]?.trim() && (
+                        <p
+                          className="text-[11px] px-3 py-1 rounded-lg inline-block"
+                          style={{
+                            background: "var(--accent-soft)",
+                            color: "var(--accent-text)",
+                          }}
+                        >
+                          📝 {vocabNotes[currentReviewItem.id]}
+                        </p>
+                      )}
+
+                      <div className="flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() => handleSpeech(currentReviewItem.original)}
+                          className="lg-btn lg-btn-ghost !px-3 !py-1.5 !rounded-full !text-xs cursor-pointer"
+                          title="朗读原词"
+                        >
+                          <Volume2 className="h-3.5 w-3.5" />
+                          <span>朗读发音</span>
+                        </button>
+                      </div>
+
+                      <div
+                        data-testid="review-quiz-options"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left"
+                      >
+                        {quizOptions.map((opt, optIdx) => {
+                          const answered = quizSelectedIdx !== null;
+                          const isPicked = quizSelectedIdx === optIdx;
+                          let stateAttr: "idle" | "correct" | "wrong" = "idle";
+                          let optionCls = "hover:bg-[var(--g-surface-3)] hover:border-[var(--accent-border)]";
+                          if (answered) {
+                            if (opt.isCorrect) {
+                              stateAttr = "correct";
+                              optionCls = "bg-emerald-500/15 border-emerald-500 text-emerald-600 dark:text-emerald-300 shadow-xs";
+                            } else if (isPicked) {
+                              stateAttr = "wrong";
+                              optionCls = "bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300 shadow-xs";
+                            } else {
+                              optionCls = "opacity-55";
+                            }
+                          }
+                          return (
+                            <button
+                              key={`${currentReviewItem.id}_opt_${optIdx}`}
+                              type="button"
+                              data-testid={`review-quiz-option-${optIdx}`}
+                              data-correct={opt.isCorrect ? "true" : "false"}
+                              data-quiz-state={stateAttr}
+                              disabled={answered}
+                              onClick={() => handleQuizAnswer(optIdx)}
+                              className={`flex items-center gap-2.5 px-3.5 py-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer disabled:cursor-default ${optionCls}`}
+                              style={
+                                stateAttr === "idle"
+                                  ? {
+                                      background: "var(--g-surface)",
+                                      borderColor: "var(--g-hairline)",
+                                      color: "var(--g-text-1)",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              <span
+                                className="inline-flex items-center justify-center w-5 h-5 rounded-md font-mono text-[11px] font-bold shrink-0 border"
+                                style={{
+                                  background: stateAttr === "idle" ? "var(--g-surface-2)" : "transparent",
+                                  borderColor: stateAttr === "idle" ? "var(--g-hairline)" : "currentColor",
+                                }}
+                              >
+                                {optIdx + 1}
+                              </span>
+                              <span className="flex-1 min-w-0 break-words leading-snug">{opt.text}</span>
+                              {answered && opt.isCorrect && <Check className="h-4 w-4 shrink-0" />}
+                              {answered && isPicked && !opt.isCorrect && <X className="h-4 w-4 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {quizSelectedIdx !== null && (
+                        <div
+                          data-testid="review-quiz-feedback"
+                          className="flex items-center justify-between gap-2 pt-1 text-xs animate-fade-in"
+                        >
+                          <span
+                            className={`font-bold ${
+                              quizOptions[quizSelectedIdx]?.isCorrect
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-rose-600 dark:text-rose-400"
+                            }`}
+                          >
+                            {quizOptions[quizSelectedIdx]?.isCorrect
+                              ? `回答正确 ✅ 已晋级 Leitner 盒 ${reviewProgress[currentReviewItem.id]?.box ?? 1}`
+                              : `答错了 ❌ 正确释义：${currentReviewItem.translated}（已重置回盒 0）`}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="review-quiz-next-btn"
+                            onClick={advanceQuizCard}
+                            className="lg-btn lg-btn-primary !px-3 !py-1 !text-[11px] !rounded-full cursor-pointer shrink-0"
+                          >
+                            <span>{reviewIndex + 1 >= reviewQueue.length ? "查看结算" : "下一题"}</span>
+                            <ChevronRight className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : dictationMode ? (
                     <div
                       data-testid="review-dictation-card"
                       className="w-full max-w-lg rounded-2xl border p-5 space-y-4 text-center"
@@ -1367,8 +1800,8 @@ export const HistoryPanel: React.FC = () => {
                     </div>
                   )}
 
-                  {/* 未翻面显示「显示答案」，翻面后显示三枚评分按钮 */}
-                  {!reviewRevealed ? (
+                  {/* 非四选一模式：未翻面显示「显示答案」，翻面后显示三枚评分按钮 */}
+                  {!quizMode && (!reviewRevealed ? (
                     <button
                       type="button"
                       onClick={() => setReviewRevealed(true)}
@@ -1404,7 +1837,7 @@ export const HistoryPanel: React.FC = () => {
                         <span>认识</span>
                       </button>
                     </div>
-                  )}
+                  ))}
                 </div>
               )}
             </div>
@@ -1549,12 +1982,14 @@ export const HistoryPanel: React.FC = () => {
                     const box = reviewProgress[item.id]?.box;
                     const isSelected = selectedIds.has(item.id);
                     const due = isReviewDue(reviewProgress, item.id);
+                    const savedNote = vocabNotes[item.id] || "";
+                    const isEditingNote = editingNoteId === item.id;
                     return (
                       <div
                         key={item.id}
                         onClick={isBatchMode ? () => handleToggleSelect(item.id) : undefined}
                         style={{ animationDelay: `${Math.min(idx, 12) * 16}ms` }}
-                        className={`vocab-card-glass animate-card-in rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 ${
+                        className={`vocab-card-glass animate-card-in rounded-xl px-3.5 py-2.5 flex flex-col gap-2 ${
                           isBatchMode ? "cursor-pointer select-none" : ""
                         } ${
                           isSelected
@@ -1562,118 +1997,210 @@ export const HistoryPanel: React.FC = () => {
                             : ""
                         }`}
                       >
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          {isBatchMode && (
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            {isBatchMode && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleSelect(item.id);
+                                }}
+                                data-testid={`batch-checkbox-${item.id}`}
+                                className={`w-4.5 h-4.5 rounded-md flex items-center justify-center transition-all shrink-0 cursor-pointer ${
+                                  isSelected
+                                    ? "bg-[var(--accent)] text-white shadow-xs border border-[var(--accent)]"
+                                    : "border-2 border-[var(--g-border-strong)] hover:border-[var(--accent)] bg-[var(--g-surface)]"
+                                }`}
+                                title={isSelected ? "取消选择" : "选择此项"}
+                              >
+                                {isSelected && <Check className="h-3 w-3 stroke-[3]" />}
+                              </button>
+                            )}
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-[14px] leading-snug truncate max-w-[260px]" title={item.original}>
+                                  {item.original}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    if (isBatchMode) e.stopPropagation();
+                                    handleSpeech(item.original);
+                                  }}
+                                  className="p-0.5 rounded-full transition hover:bg-[var(--g-surface-3)] hover:opacity-90 shrink-0 cursor-pointer"
+                                  style={{ color: "var(--g-text-3)" }}
+                                  title="朗读原词"
+                                >
+                                  <Volume2 className="h-3.5 w-3.5" />
+                                </button>
+                                <span className="text-[13px] font-bold truncate" style={{ color: isLight ? "#059669" : "#34d399" }}>
+                                  {item.translated}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                            <span className="lg-pill font-mono">{item.sourceTier}</span>
+                            {(item.isFavorite || box !== undefined) && (
+                              <span
+                                className="lg-pill"
+                                data-testid={`due-badge-${item.id}`}
+                                title={`Leitner 盒 ${box ?? 0}/5 · 间隔 ${REVIEW_INTERVAL_DAYS[Math.min(box ?? 0, 5)]} 天 · 下次复习：${nextDueText(reviewProgress, item.id)}`}
+                                style={
+                                  due
+                                    ? {
+                                        color: isLight ? "#dc2626" : "#ff8a80",
+                                        background: isLight ? "rgba(239, 68, 68, 0.08)" : "rgba(255, 69, 58, 0.16)",
+                                        borderColor: isLight ? "rgba(239, 68, 68, 0.28)" : "rgba(255, 138, 128, 0.35)",
+                                      }
+                                    : undefined
+                                }
+                              >
+                                <GraduationCap className="h-3 w-3" />
+                                {nextDueText(reviewProgress, item.id)}
+                                {box !== undefined ? ` · 盒 ${box}` : ""}
+                              </span>
+                            )}
+                            <span className="hidden lg:inline-flex items-center gap-1 text-[10.5px] pl-0.5" style={{ color: "var(--g-text-3)" }}>
+                              <Clock className="h-3 w-3" />
+                              <span>{item.timestamp}</span>
+                            </span>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleToggleSelect(item.id);
+                                handleOpenNoteEditor(item.id);
                               }}
-                              data-testid={`batch-checkbox-${item.id}`}
-                              className={`w-4.5 h-4.5 rounded-md flex items-center justify-center transition-all shrink-0 cursor-pointer ${
-                                isSelected
-                                  ? "bg-[var(--accent)] text-white shadow-xs border border-[var(--accent)]"
-                                  : "border-2 border-[var(--g-border-strong)] hover:border-[var(--accent)] bg-[var(--g-surface)]"
-                              }`}
-                              title={isSelected ? "取消选择" : "选择此项"}
+                              data-testid={`vocab-note-btn-${item.id}`}
+                              aria-expanded={isEditingNote}
+                              className="lg-btn lg-btn-ghost !px-2 !py-1 !rounded-full !text-[11px] cursor-pointer transition"
+                              style={
+                                savedNote || isEditingNote
+                                  ? {
+                                      color: "var(--accent-text)",
+                                      background: "var(--accent-soft)",
+                                    }
+                                  : { color: "var(--g-text-2)" }
+                              }
+                              title={savedNote ? "编辑个人记忆笔记" : "添加个人记忆笔记"}
                             >
-                              {isSelected && <Check className="h-3 w-3 stroke-[3]" />}
+                              <StickyNote className="h-3 w-3" />
+                              <span>📝 记忆笔记</span>
                             </button>
-                          )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                if (isBatchMode) e.stopPropagation();
+                                handleOpenInTranslator(item.original);
+                              }}
+                              data-testid={`open-in-translator-${item.id}`}
+                              className="lg-btn lg-btn-ghost !px-2 !py-1 !rounded-full !text-[11px] cursor-pointer"
+                              style={{ color: "var(--accent-text)" }}
+                              title="送回翻译台深度翻译"
+                            >
+                              <ArrowUpRight className="h-3 w-3" />
+                              <span>送回翻译台</span>
+                            </button>
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-semibold text-[14px] leading-snug truncate max-w-[260px]" title={item.original}>
-                                {item.original}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  if (isBatchMode) e.stopPropagation();
-                                  handleSpeech(item.original);
-                                }}
-                                className="p-0.5 rounded-full transition hover:bg-[var(--g-surface-3)] hover:opacity-90 shrink-0 cursor-pointer"
-                                style={{ color: "var(--g-text-3)" }}
-                                title="朗读原词"
-                              >
-                                <Volume2 className="h-3.5 w-3.5" />
-                              </button>
-                              <span className="text-[13px] font-bold truncate" style={{ color: isLight ? "#059669" : "#34d399" }}>
-                                {item.translated}
-                              </span>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                if (isBatchMode) e.stopPropagation();
+                                handleToggleFav(item.id);
+                              }}
+                              data-testid={`fav-toggle-${item.id}`}
+                              className={`lg-btn lg-btn-ghost !p-1.5 !rounded-full cursor-pointer ${item.isFavorite ? "animate-star-bounce" : ""}`}
+                              style={item.isFavorite ? { color: "var(--warn)", background: "color-mix(in srgb, var(--warn) 14%, transparent)" } : undefined}
+                              title={item.isFavorite ? "从生词本移除" : "加入生词本"}
+                            >
+                              <Star className={`h-3.5 w-3.5 ${item.isFavorite ? "fill-current" : ""}`} />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                if (isBatchMode) e.stopPropagation();
+                                handleDelete(item.id);
+                              }}
+                              className="lg-btn lg-btn-ghost !p-1.5 !rounded-full cursor-pointer"
+                              style={{ color: "var(--danger)" }}
+                              title="删除该条记录"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-                          <span className="lg-pill font-mono">{item.sourceTier}</span>
-                          {(item.isFavorite || box !== undefined) && (
-                            <span
-                              className="lg-pill"
-                              data-testid={`due-badge-${item.id}`}
-                              title={`Leitner 盒 ${box ?? 0}/5 · 间隔 ${REVIEW_INTERVAL_DAYS[Math.min(box ?? 0, 5)]} 天 · 下次复习：${nextDueText(reviewProgress, item.id)}`}
-                              style={
-                                due
-                                  ? {
-                                      color: isLight ? "#dc2626" : "#ff8a80",
-                                      background: isLight ? "rgba(239, 68, 68, 0.08)" : "rgba(255, 69, 58, 0.16)",
-                                      borderColor: isLight ? "rgba(239, 68, 68, 0.28)" : "rgba(255, 138, 128, 0.35)",
-                                    }
-                                  : undefined
-                              }
-                            >
-                              <GraduationCap className="h-3 w-3" />
-                              {nextDueText(reviewProgress, item.id)}
-                              {box !== undefined ? ` · 盒 ${box}` : ""}
-                            </span>
-                          )}
-                          <span className="hidden lg:inline-flex items-center gap-1 text-[10.5px] pl-0.5" style={{ color: "var(--g-text-3)" }}>
-                            <Clock className="h-3 w-3" />
-                            <span>{item.timestamp}</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              if (isBatchMode) e.stopPropagation();
-                              handleOpenInTranslator(item.original);
-                            }}
-                            data-testid={`open-in-translator-${item.id}`}
-                            className="lg-btn lg-btn-ghost !px-2 !py-1 !rounded-full !text-[11px] cursor-pointer"
-                            style={{ color: "var(--accent-text)" }}
-                            title="送回翻译台深度翻译"
+                        {/* 按需展开的行内记忆笔记编辑器 */}
+                        {isEditingNote ? (
+                          <div
+                            data-testid={`vocab-note-editor-${item.id}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t animate-fade-in"
+                            style={{ borderColor: "var(--g-hairline)" }}
                           >
-                            <ArrowUpRight className="h-3 w-3" />
-                            <span>送回翻译台</span>
-                          </button>
-
-                          <button
-                            type="button"
+                            <input
+                              type="text"
+                              data-testid={`vocab-note-input-${item.id}`}
+                              value={noteDraft}
+                              onChange={(e) => setNoteDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleSaveNote(item.id);
+                                } else if (e.key === "Escape") {
+                                  setEditingNoteId(null);
+                                  setNoteDraft("");
+                                }
+                              }}
+                              placeholder="记下助记口诀、软件菜单路径或语境例句（留空保存即清除）..."
+                              className="lg-input flex-1 !px-3 !py-1.5 text-xs"
+                              autoFocus
+                            />
+                            <div className="flex items-center gap-1.5 shrink-0 justify-end">
+                              <button
+                                type="button"
+                                data-testid={`vocab-note-save-${item.id}`}
+                                onClick={() => handleSaveNote(item.id)}
+                                className="lg-btn lg-btn-primary !px-3 !py-1 !text-[11px] !rounded-full cursor-pointer"
+                              >
+                                <Check className="h-3 w-3" />
+                                <span>保存</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingNoteId(null);
+                                  setNoteDraft("");
+                                }}
+                                className="lg-btn lg-btn-ghost !px-2.5 !py-1 !text-[11px] !rounded-full cursor-pointer"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </div>
+                        ) : savedNote ? (
+                          <div
+                            data-testid={`vocab-note-display-${item.id}`}
                             onClick={(e) => {
-                              if (isBatchMode) e.stopPropagation();
-                              handleToggleFav(item.id);
+                              e.stopPropagation();
+                              handleOpenNoteEditor(item.id);
                             }}
-                            data-testid={`fav-toggle-${item.id}`}
-                            className={`lg-btn lg-btn-ghost !p-1.5 !rounded-full cursor-pointer ${item.isFavorite ? "animate-star-bounce" : ""}`}
-                            style={item.isFavorite ? { color: "var(--warn)", background: "color-mix(in srgb, var(--warn) 14%, transparent)" } : undefined}
-                            title={item.isFavorite ? "从生词本移除" : "加入生词本"}
-                          >
-                            <Star className={`h-3.5 w-3.5 ${item.isFavorite ? "fill-current" : ""}`} />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              if (isBatchMode) e.stopPropagation();
-                              handleDelete(item.id);
+                            className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] leading-snug border-l-2 cursor-pointer transition hover:opacity-90"
+                            style={{
+                              background: "var(--accent-soft)",
+                              borderColor: "var(--accent)",
+                              color: "var(--g-text-2)",
                             }}
-                            className="lg-btn lg-btn-ghost !p-1.5 !rounded-full cursor-pointer"
-                            style={{ color: "var(--danger)" }}
-                            title="删除该条记录"
+                            title="点击修改个人记忆笔记"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
+                            <span className="shrink-0">📝</span>
+                            <span className="flex-1 min-w-0 break-words">{savedNote}</span>
+                          </div>
+                        ) : null}
                       </div>
                     );
                   })}
