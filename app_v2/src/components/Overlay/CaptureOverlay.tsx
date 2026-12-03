@@ -155,6 +155,88 @@ function computeWatchHudPosition(
   return { left: clampLeft(vw - width - 16), top: clampTop(16), width };
 }
 
+export type StructuredTableFormat = 'markdown' | 'tsv';
+
+/**
+ * 将截图识别块按空间位置自动聚类为行列结构，导出为 Markdown 表格或 Excel 可直接粘贴的 TSV。
+ *
+ * 聚类规则：
+ * 1. 计算每个块的纵向中心 `cy = logicalY + max(logicalH, 12) / 2`，按 `cy` 从上到下排序；
+ * 2. 若当前块 `cy` 与上一行平均 `cy` 之差不超过动态行高容差 `max(8, avgH * 0.55)`，归入同行；
+ * 3. 同行内按 `logicalX` 从左到右排序，自动补齐较短行的空单元格。
+ */
+export function formatBlocksAsStructuredTable(
+  blocks: readonly OverlayBlock[],
+  format: StructuredTableFormat = 'markdown',
+  options?: { textMode?: 'translated' | 'original' | 'bilingual' }
+): string {
+  const mode = options?.textMode ?? 'translated';
+  const normalized = blocks
+    .map((b) => {
+      const orig = (b.original || '').replace(/[\r\n\t]+/g, ' ').trim();
+      const trans = (b.translated || '').replace(/[\r\n\t]+/g, ' ').trim();
+      let cell = trans || orig;
+      if (mode === 'original') {
+        cell = orig || trans;
+      } else if (mode === 'bilingual' && orig && trans && orig !== trans) {
+        cell = `${orig} (${trans})`;
+      }
+      const h = Math.max(b.logicalH || 0, 12);
+      const cy = (b.logicalY || 0) + h / 2;
+      return {
+        x: b.logicalX || 0,
+        y: b.logicalY || 0,
+        h,
+        cy,
+        cell,
+      };
+    })
+    .filter((item) => item.cell.length > 0);
+
+  if (normalized.length === 0) return '';
+
+  normalized.sort((a, b) => (a.cy !== b.cy ? a.cy - b.cy : a.x - b.x));
+
+  const rows: { avgCy: number; avgH: number; items: typeof normalized }[] = [];
+  for (const item of normalized) {
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) {
+      const tolerance = Math.max(8, ((lastRow.avgH + item.h) / 2) * 0.55);
+      if (Math.abs(item.cy - lastRow.avgCy) <= tolerance) {
+        const count = lastRow.items.length;
+        lastRow.avgCy = (lastRow.avgCy * count + item.cy) / (count + 1);
+        lastRow.avgH = (lastRow.avgH * count + item.h) / (count + 1);
+        lastRow.items.push(item);
+        continue;
+      }
+    }
+    rows.push({ avgCy: item.cy, avgH: item.h, items: [item] });
+  }
+
+  let maxCols = 1;
+  const grid = rows.map((row) => {
+    row.items.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+    const cells = row.items.map((it) => it.cell);
+    if (cells.length > maxCols) maxCols = cells.length;
+    return cells;
+  });
+
+  const paddedGrid = grid.map((cells) => {
+    if (cells.length >= maxCols) return cells;
+    return [...cells, ...Array.from({ length: maxCols - cells.length }, () => '')];
+  });
+
+  if (format === 'tsv') {
+    return paddedGrid.map((cells) => cells.join('\t')).join('\n');
+  }
+
+  const escapeMd = (cell: string) => cell.replace(/\|/g, '\\|');
+  const formatRow = (cells: string[]) => `| ${cells.map(escapeMd).join(' | ')} |`;
+  const separator = `| ${Array.from({ length: maxCols }, () => '---').join(' | ')} |`;
+  const lines = [formatRow(paddedGrid[0]), separator, ...paddedGrid.slice(1).map(formatRow)];
+  return lines.join('\n');
+}
+
 type Phase =
   | 'idle'          // not open
   | 'selecting'     // invisible mask open, user drawing selection
@@ -588,6 +670,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   );
   const displayModeRef = useRef<'cover' | 'panel'>(displayMode);
   const [hoverBlockIndex, setHoverBlockIndex] = useState<number | null>(null);
+  const [structuredTableFormat, setStructuredTableFormat] = useState<StructuredTableFormat>('markdown');
 
   const containerRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
@@ -683,6 +766,26 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       showFeedback('⚠️ 复制失败：剪贴板暂不可用');
     }
   }, []);
+
+  const handleCopyStructuredTable = useCallback(
+    async (overrideFormat?: StructuredTableFormat) => {
+      if (!overlayResult || overlayResult.blocks.length < 2) return;
+      const activeBlocks = overlayResult.blocks.filter((_, idx) => !dismissedBlockIndexes.includes(idx));
+      const sourceBlocks = activeBlocks.length >= 2 ? activeBlocks : overlayResult.blocks;
+      const fmt = overrideFormat ?? structuredTableFormat;
+      const tableText = formatBlocksAsStructuredTable(sourceBlocks, fmt, { textMode: cardViewMode });
+      if (!tableText) {
+        showFeedback('暂无可导出为表格的识别内容');
+        return;
+      }
+      const okMsg =
+        fmt === 'tsv'
+          ? '📊 已复制 Excel TSV 表格到剪贴板！'
+          : '📊 已复制 Markdown 表格到剪贴板！';
+      await copyTextSafely(tableText, okMsg);
+    },
+    [overlayResult, dismissedBlockIndexes, structuredTableFormat, cardViewMode, copyTextSafely]
+  );
 
   /** Toast with an inline action button (e.g. stage-1 retry). Auto-expires in 5s. */
   const showActionToast = useCallback((t: { message: string; actionLabel: string; onAction: () => void }) => {
@@ -1214,6 +1317,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const saveRegionImageRef = useRef<(rect: SelRect, options?: { forceComposed?: boolean }) => void | Promise<void>>(() => {});
   const handleOcrExtractRef = useRef<() => void | Promise<void>>(() => {});
   const handleUndoAnnotationRef = useRef<() => void>(() => {});
+  const copyStructuredTableRef = useRef<(overrideFormat?: StructuredTableFormat) => void | Promise<void>>(() => {});
+  copyStructuredTableRef.current = handleCopyStructuredTable;
 
   // ── Keyboard shortcuts handler (Overlay & Selection phase) ─────────────────
   // CaptureOverlay owns F4 / Esc / capture-hotkey while it is open, so the
@@ -1495,6 +1600,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         if (e.key.toLowerCase() === 'o' && !e.ctrlKey && !e.altKey) {
           e.preventDefault();
           setCardViewMode((m) => (m === 'translated' ? 'original' : m === 'original' ? 'bilingual' : 'translated'));
+          return;
+        }
+
+        // T: 一键按空间行列聚类复制表格（识别块 >= 2 且非编辑态）
+        if (
+          e.key.toLowerCase() === 't' &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey &&
+          overlayResult.blocks.length >= 2
+        ) {
+          e.preventDefault();
+          void copyStructuredTableRef.current();
           return;
         }
 
@@ -3668,6 +3786,20 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           onZoomOut={handleZoomOut}
           onZoomReset={handleZoomReset}
           onToolbarSizeChange={setToolbarSize}
+          canCopyStructuredTable={
+            phase === 'overlay' &&
+            !!overlayResult &&
+            overlayResult.blocks.filter((_, idx) => !dismissedBlockIndexes.includes(idx)).length >= 2
+          }
+          structuredTableFormat={structuredTableFormat}
+          onCopyStructuredTable={(fmt) => void handleCopyStructuredTable(fmt)}
+          onToggleStructuredTableFormat={() => {
+            setStructuredTableFormat((prev) => {
+              const next: StructuredTableFormat = prev === 'markdown' ? 'tsv' : 'markdown';
+              showFeedback(next === 'tsv' ? '📊 表格复制格式：Excel TSV' : '📊 表格复制格式：Markdown');
+              return next;
+            });
+          }}
           onReAdjust={
             phase === 'overlay' && overlayResult
               ? () => {
