@@ -5,7 +5,7 @@ import {
   Camera, Zap, Bot, BookOpen, Sliders, Sparkles, ShieldCheck, Globe, Palette,
   Sun, Moon, Monitor, Plus, Trash2, Edit3, Search, Download, Upload, X,
   FileSpreadsheet, Copy, Check, Type, Languages, Tag, FileText, WifiOff,
-  HardDriveDownload, CloudUpload, Power,
+  HardDriveDownload, CloudUpload, Power, Trophy, Gauge, RefreshCw,
 } from 'lucide-react';
 import { useSettingsStore } from '../../../stores/useSettingsStore';
 import { useAppTheme } from '../../../hooks/useAppTheme';
@@ -14,12 +14,48 @@ import { NetworkSettingsCard } from './NetworkSettingsCard';
 import {
   cmdGetOcrEngineStatus, cmdFetchLlmModels, cmdOfflineStatus, cmdOfflineInstall,
   cmdOfflineUninstall, cmdGetAutoStart, cmdSetAutoStart, cmdUniversalTranslate,
+  isValidTranslation,
 } from '../../../services/tauri';
 import { normalizeHotkeyForCompare } from '../../../services/hotkeys';
 import { LlmProviderConfigCard } from './LlmProviderConfigCard';
 import type {
   LlmConfig, OcrEngineStatus, ThemeMode, FontFamilyOption, FontSizeOption, CustomDictItem,
+  UniversalTranslationRequest,
 } from '../../../services/types';
+
+export const DEFAULT_ONLINE_BENCH_TEXT =
+  'Subsurface scattering simulates light transport inside translucent materials.';
+
+export interface OnlineBenchRow {
+  id: string;
+  name: string;
+  icon: string;
+  ms: number;
+  ok: boolean;
+  translated: string;
+  error?: string;
+}
+
+function isErrorLikeTranslation(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (
+    t.startsWith('[') &&
+    (t.endsWith(']') || t.includes('失败') || t.includes('超时') || t.includes('错误') || t.includes('未配置'))
+  ) {
+    return true;
+  }
+  const lowered = t.toLowerCase();
+  return (
+    t.startsWith('错误') ||
+    t.startsWith('连接失败') ||
+    t.startsWith('请求失败') ||
+    t.includes('网络连接超时') ||
+    t.includes('未配置') ||
+    t.includes('点击重试') ||
+    lowered.startsWith('error:')
+  );
+}
 
 const isTestEnv = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
 export const ONLINE_ENGINE_DEFS = [
@@ -182,6 +218,127 @@ export const OnlinePanel: React.FC = () => {
   const [baiduTesting, setBaiduTesting] = useState<'general' | 'llm' | null>(null);
   const [baiduTestResult, setBaiduTestResult] = useState<{ success: boolean; msg: string } | null>(null);
 
+  // ⚡ 在线引擎一键并发测速与译文横评竞技场状态
+  const [benchText, setBenchText] = useState(DEFAULT_ONLINE_BENCH_TEXT);
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchResults, setBenchResults] = useState<OnlineBenchRow[]>([]);
+  const [benchError, setBenchError] = useState<string | null>(null);
+  const [benchOptimizeMsg, setBenchOptimizeMsg] = useState<string | null>(null);
+
+  const enabledBenchEngines = ONLINE_ENGINE_DEFS.filter(
+    (eng) => (online as Record<string, boolean | undefined>)[eng.id] === true
+  );
+
+  const handleRunSpeedBench = async () => {
+    const query = benchText.trim();
+    if (!query) {
+      setBenchError('请输入测速例句后再运行并发测速');
+      return;
+    }
+    if (enabledBenchEngines.length === 0) {
+      setBenchError('当前未开启任何在线引擎，请先在下方开启至少 1 个引擎');
+      return;
+    }
+
+    setBenchRunning(true);
+    setBenchError(null);
+    setBenchOptimizeMsg(null);
+    setBenchResults([]);
+
+    try {
+      const results = await Promise.all(
+        enabledBenchEngines.map(async (eng): Promise<OnlineBenchRow> => {
+          const t0 = performance.now();
+          try {
+            const req: UniversalTranslationRequest = {
+              text: query,
+              sourceLang: 'en',
+              targetLang: 'zh-CN',
+              preset: 'auto',
+              forcedEngine: eng.id,
+              skipLlm: true,
+              ...(settings.baiduAppId ? { baiduAppId: settings.baiduAppId } : {}),
+              ...(settings.baiduSecret ? { baiduSecret: settings.baiduSecret } : {}),
+              ...(settings.baiduLlmApiKey ? { baiduLlmApiKey: settings.baiduLlmApiKey } : {}),
+              ...(settings.deeplApiKey ? { deeplApiKey: settings.deeplApiKey } : {}),
+              ...(settings.deeplCustomUrl ? { deeplCustomUrl: settings.deeplCustomUrl } : {}),
+              ...(settings.volcengineAccessKey ? { volcengineAccessKey: settings.volcengineAccessKey } : {}),
+              ...(settings.volcengineSecretKey ? { volcengineSecretKey: settings.volcengineSecretKey } : {}),
+              ...(settings.yandexApiKey ? { yandexApiKey: settings.yandexApiKey } : {}),
+              ...(settings.yandexFolderId ? { yandexFolderId: settings.yandexFolderId } : {}),
+            };
+            const res = await cmdUniversalTranslate(req);
+            const ms = Math.max(0, Math.round(performance.now() - t0));
+            const candidateEngine =
+              res.engines?.find(
+                (item) =>
+                  item.sourceTier !== 'Preset Dictionary' &&
+                  item.sourceTier !== 'Offline Dict'
+              ) || res.engines?.[0];
+            const candidateText = (candidateEngine?.translated || res.mainTranslation || '').trim();
+            const ok =
+              candidateText.length > 0 &&
+              !isErrorLikeTranslation(candidateText) &&
+              isValidTranslation(query, candidateText);
+
+            return {
+              id: eng.id,
+              name: eng.name,
+              icon: eng.icon,
+              ms,
+              ok,
+              translated: ok ? candidateText : '',
+              error: ok ? undefined : (candidateText || '未返回有效译文'),
+            };
+          } catch (err: any) {
+            const ms = Math.max(0, Math.round(performance.now() - t0));
+            return {
+              id: eng.id,
+              name: eng.name,
+              icon: eng.icon,
+              ms,
+              ok: false,
+              translated: '',
+              error: err?.message || String(err) || '请求异常',
+            };
+          }
+        })
+      );
+
+      results.sort((a, b) => {
+        if (a.ok !== b.ok) return a.ok ? -1 : 1;
+        return a.ms - b.ms;
+      });
+      setBenchResults(results);
+    } finally {
+      setBenchRunning(false);
+    }
+  };
+
+  const successfulBenchResults = benchResults.filter((r) => r.ok);
+  const maxBenchMs = Math.max(1, ...benchResults.map((r) => r.ms));
+
+  const handleKeepFastestThree = () => {
+    const topThree = successfulBenchResults.slice(0, 3);
+    if (topThree.length === 0) return;
+    const keepIds = new Set(topThree.map((r) => r.id));
+
+    for (const eng of ONLINE_ENGINE_DEFS) {
+      const desired = keepIds.has(eng.id);
+      const current = (online as Record<string, boolean | undefined>)[eng.id] ?? false;
+      if (current !== desired) {
+        setOnlineEngineToggle(eng.id as keyof typeof online, desired);
+      }
+    }
+
+    const keptLabels = topThree
+      .map((r) => r.name.replace(/（.*?）|\(.*?\)/g, '').trim())
+      .join('、');
+    setBenchOptimizeMsg(
+      `已一键优化：仅开启最快前 ${topThree.length} 引擎（${keptLabels}），其余慢速或失败引擎已自动关闭。`
+    );
+  };
+
   const handleTestBaidu = async (engine: 'baidu' | 'baidu_llm') => {
     const appId = settings.baiduAppId?.trim();
     const secret = settings.baiduSecret?.trim();
@@ -249,6 +406,230 @@ export const OnlinePanel: React.FC = () => {
   return (
     <>
         <div className="space-y-4 animate-in fade-in duration-150">
+          {/* ⚡ 在线引擎一键并发测速与译文横评竞技场 */}
+          <div
+            data-testid="online-speed-bench-card"
+            className={`settings-glass-card p-4 sm:p-5 space-y-3 ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className={`flex items-center space-x-1.5 text-xs sm:text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
+                  <Gauge className="h-4 w-4 text-amber-500 shrink-0" />
+                  <span className="truncate">⚡ 在线引擎一键并发测速与译文横评</span>
+                  <span
+                    className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                      isLight
+                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                        : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    }`}
+                  >
+                    已开启 {enabledBenchEngines.length} 引擎
+                  </span>
+                </div>
+                <p className={`mt-0.5 text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  对当前全部已开启在线引擎发起真实并发请求，按往返延迟与译文质量实时排名，支持一键优选最快前 3 通道
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+                {benchResults.length > 0 && !benchRunning && (
+                  <button
+                    type="button"
+                    data-testid="online-keep-fastest-btn"
+                    onClick={handleKeepFastestThree}
+                    disabled={successfulBenchResults.length === 0}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      isLight
+                        ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-300'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35'
+                    }`}
+                    title="保留测速最快的前 3 个可用在线引擎，自动关闭其余慢速或失败通道"
+                  >
+                    <Trophy className="h-3.5 w-3.5" />
+                    <span>仅开启最快前 3 引擎</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="online-bench-run-btn"
+                  onClick={handleRunSpeedBench}
+                  disabled={benchRunning || enabledBenchEngines.length === 0 || !benchText.trim()}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-sm transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {benchRunning ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5" />
+                  )}
+                  <span>{benchRunning ? '并发测速中...' : '开始并发测速'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="online-bench-sample-input"
+                className={`block text-[10.5px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}
+              >
+                测速例句（可自由编辑，默认英文 CG 专业句 → 中文）
+              </label>
+              <input
+                id="online-bench-sample-input"
+                type="text"
+                data-testid="online-bench-input"
+                value={benchText}
+                onChange={(e) => setBenchText(e.target.value)}
+                placeholder="输入用于并发测速与译文对比的英文例句..."
+                className={`w-full rounded-xl border px-3 py-2 text-xs font-mono outline-none transition focus:ring-2 focus:ring-blue-500/35 ${
+                  isLight
+                    ? 'bg-slate-50 border-slate-300 text-slate-800 placeholder-slate-400'
+                    : 'bg-zinc-900/60 border-white/10 text-zinc-100 placeholder-zinc-500'
+                }`}
+              />
+            </div>
+
+            {benchError && (
+              <div
+                role="alert"
+                className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  isLight
+                    ? 'bg-rose-50 border-rose-200 text-rose-700'
+                    : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                }`}
+              >
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{benchError}</span>
+              </div>
+            )}
+
+            {benchOptimizeMsg && (
+              <div
+                data-testid="online-bench-optimize-notice"
+                className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  isLight
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                }`}
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{benchOptimizeMsg}</span>
+              </div>
+            )}
+
+            {benchResults.length > 0 && (
+              <div
+                data-testid="online-bench-leaderboard"
+                className={`rounded-xl border divide-y overflow-hidden ${
+                  isLight
+                    ? 'border-slate-200 divide-slate-200/80 bg-white/75'
+                    : 'border-white/10 divide-white/10 bg-zinc-950/45'
+                }`}
+              >
+                {benchResults.map((row, idx) => {
+                  const isChampion = idx === 0 && row.ok;
+                  const barPct = Math.max(8, Math.min(100, Math.round((row.ms / maxBenchMs) * 100)));
+                  const barColor = !row.ok
+                    ? 'bg-rose-500'
+                    : row.ms <= 600
+                    ? 'bg-emerald-500'
+                    : row.ms <= 1500
+                    ? 'bg-amber-500'
+                    : 'bg-orange-500';
+
+                  return (
+                    <div
+                      key={row.id}
+                      data-testid={`online-bench-row-${row.id}`}
+                      className={`p-3 space-y-1.5 text-xs ${
+                        isChampion
+                          ? isLight
+                            ? 'bg-amber-50/70'
+                            : 'bg-amber-500/10'
+                          : ''
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isChampion ? (
+                            <span
+                              data-testid="online-bench-champion-badge"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                                isLight
+                                  ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                  : 'bg-amber-500/25 text-amber-300 border-amber-400/40'
+                              }`}
+                            >
+                              <Trophy className="h-3 w-3" />
+                              <span>冠军 #1</span>
+                            </span>
+                          ) : (
+                            <span
+                              className={`inline-flex items-center justify-center w-6 h-5 rounded-full text-[10px] font-mono font-bold shrink-0 ${
+                                isLight ? 'bg-slate-200/80 text-slate-700' : 'bg-zinc-800 text-zinc-300'
+                              }`}
+                            >
+                              #{idx + 1}
+                            </span>
+                          )}
+
+                          <span className="text-sm shrink-0">{row.icon}</span>
+                          <span className="font-bold truncate">
+                            {row.name.replace(/（.*?）|\(.*?\)/g, '').trim()}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                              row.ok
+                                ? isLight
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+                                : isLight
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-rose-500/20 text-rose-300 border-rose-500/35'
+                            }`}
+                          >
+                            {row.ok ? '连通可用' : '异常/不可用'}
+                          </span>
+                          <span className="font-mono font-bold text-[11px] min-w-[54px] text-right">
+                            {row.ms} ms
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 延迟进度条 */}
+                      <div className={`h-1.5 w-full rounded-full overflow-hidden ${isLight ? 'bg-slate-200' : 'bg-zinc-800'}`}>
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+
+                      {/* 译文横评预览 */}
+                      <div
+                        className={`text-[11.5px] leading-relaxed break-words ${
+                          row.ok
+                            ? isLight
+                              ? 'text-slate-700'
+                              : 'text-zinc-200'
+                            : isLight
+                            ? 'text-rose-700'
+                            : 'text-rose-300'
+                        }`}
+                      >
+                        {row.ok ? row.translated : `失败原因：${row.error || '未返回有效译文'}`}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* 在线公共翻译服务通道网格矩阵 (紧凑高密度布局) */}
           <div className={`settings-glass-card p-4 sm:p-5 space-y-3 ${
             isLight ? 'text-slate-800' : 'text-zinc-100'
