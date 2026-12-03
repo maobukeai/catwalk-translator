@@ -33,6 +33,9 @@ export interface LookupPayload {
 export const LookupPopupApp: React.FC = () => {
   const [payload, setPayload] = useState<LookupPayload | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedEngineIdx, setCopiedEngineIdx] = useState<number | null>(null);
+  const [isHovering, setIsHovering] = useState(false);
+  const [lifeCycleKey, setLifeCycleKey] = useState(0);
   const [isFavorite, setIsFavorite] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
@@ -41,6 +44,7 @@ export const LookupPopupApp: React.FC = () => {
   const { isLight } = useAppTheme();
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const engineCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isHoveringRef = useRef(false);
   const payloadSeqRef = useRef(0);
 
@@ -53,6 +57,7 @@ export const LookupPopupApp: React.FC = () => {
     return () => {
       if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      if (engineCopyTimerRef.current) clearTimeout(engineCopyTimerRef.current);
     };
   }, []);
 
@@ -97,13 +102,16 @@ export const LookupPopupApp: React.FC = () => {
     payloadSeqRef.current += 1;
     if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    if (engineCopyTimerRef.current) clearTimeout(engineCopyTimerRef.current);
     setCopied(false);
+    setCopiedEngineIdx(null);
     setIsFavorite(false);
     setFavoriteBusy(false);
     setPinBusy(false);
     setGlossarySaved(false);
     setGlossaryBusy(false);
-    if (payload) {
+    setLifeCycleKey((k) => k + 1);
+    if (payload && !isHoveringRef.current) {
       hideTimerRef.current = setTimeout(hide, 12_000);
     }
     return () => {
@@ -138,6 +146,23 @@ export const LookupPopupApp: React.FC = () => {
       await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
+    } catch {
+      /* clipboard unavailable */
+    }
+  };
+
+  const handleCopyEngine = async (translated: string, idx: number) => {
+    const cleaned = translated.trim();
+    if (!cleaned) return;
+    const seq = payloadSeqRef.current;
+    try {
+      await navigator.clipboard.writeText(cleaned);
+      if (seq !== payloadSeqRef.current) return;
+      setCopiedEngineIdx(idx);
+      if (engineCopyTimerRef.current) clearTimeout(engineCopyTimerRef.current);
+      engineCopyTimerRef.current = setTimeout(() => {
+        if (seq === payloadSeqRef.current) setCopiedEngineIdx(null);
+      }, 1400);
     } catch {
       /* clipboard unavailable */
     }
@@ -300,6 +325,7 @@ export const LookupPopupApp: React.FC = () => {
       className="h-screen w-screen overflow-hidden p-2"
       onMouseEnter={() => {
         isHoveringRef.current = true;
+        setIsHovering(true);
         if (leaveTimerRef.current) {
           clearTimeout(leaveTimerRef.current);
           leaveTimerRef.current = null;
@@ -311,6 +337,7 @@ export const LookupPopupApp: React.FC = () => {
       }}
       onMouseLeave={() => {
         isHoveringRef.current = false;
+        setIsHovering(false);
         // 移出浮窗 400ms 后收起(避免擦过边缘立即消失)
         if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = setTimeout(() => hide(), 400);
@@ -318,6 +345,7 @@ export const LookupPopupApp: React.FC = () => {
         hideTimerRef.current = setTimeout(hide, 12_000);
       }}
     >
+      <style>{`@keyframes lookupLifeCountdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }`}</style>
       <div
         className={`lookup-vision-shell lookup-vision-enter h-full w-full rounded-[20px] overflow-hidden flex flex-col ${
           isLight ? 'text-slate-800' : 'text-zinc-100'
@@ -524,15 +552,15 @@ export const LookupPopupApp: React.FC = () => {
         </div>
 
         {/* 主体 */}
-        <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-sm select-text">
+        <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5 text-sm select-text">
           {isHover ? (
             <>
               {detail && (detail.pos || detail.definition || detail.cgDomainNote) && (
                 <div className="space-y-1.5">
                   {detail.definition && (
                     <div
-                      className={`text-[13.5px] font-semibold leading-snug ${
-                        isLight ? 'text-slate-800' : 'text-zinc-100'
+                      className={`text-[14px] font-bold leading-[1.55] tracking-[-0.01em] ${
+                        isLight ? 'text-slate-900' : 'text-zinc-50'
                       }`}
                     >
                       {detail.definition}
@@ -540,40 +568,16 @@ export const LookupPopupApp: React.FC = () => {
                   )}
                   {detail.cgDomainNote && (
                     <div
-                      className={`rounded-xl px-2.5 py-1.5 text-[11px] leading-relaxed border ${
+                      className={`rounded-xl px-2.5 py-1.5 text-[11px] leading-[1.55] border ${
                         isLight
-                          ? 'bg-amber-50/85 border-amber-200/80 text-amber-900'
-                          : 'bg-amber-500/12 border-amber-400/25 text-amber-200'
+                          ? 'bg-amber-50/95 border-amber-300/75 text-amber-950'
+                          : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
                       }`}
                     >
-                      <span className="font-semibold">CG 领域词库：</span>
+                      <span className="font-bold">CG 领域词库：</span>
                       <span>{detail.cgDomainNote}</span>
                     </div>
                   )}
-                </div>
-              )}
-              {engines.length > 0 && (
-                <div className="pt-1.5 border-t border-dashed border-[var(--g-hairline)] space-y-1">
-                  {engines.map((e, i) => (
-                    <div key={i} className="flex items-baseline gap-2 text-xs">
-                      <span
-                        className={`shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded-md border ${
-                          isLight
-                            ? 'bg-white/80 border-slate-200/80 text-slate-500'
-                            : 'bg-white/[0.06] border-white/[0.08] text-zinc-400'
-                        }`}
-                      >
-                        {e.engineName}
-                      </span>
-                      <span
-                        className={`min-w-0 break-words ${
-                          isLight ? 'text-slate-700' : 'text-zinc-200'
-                        }`}
-                      >
-                        {e.translated}
-                      </span>
-                    </div>
-                  ))}
                 </div>
               )}
               {!detail && engines.length === 0 && (
@@ -589,9 +593,9 @@ export const LookupPopupApp: React.FC = () => {
           ) : (
             <div className="space-y-1.5">
               <div
-                className={`font-semibold leading-relaxed break-words text-[14.5px] ${
+                className={`font-bold leading-[1.6] tracking-[-0.01em] break-words text-[14.5px] ${
                   selectionFailed
-                    ? 'text-rose-500 text-xs'
+                    ? 'text-rose-500 text-xs font-semibold'
                     : isLight
                     ? 'text-slate-900'
                     : 'text-white'
@@ -600,10 +604,75 @@ export const LookupPopupApp: React.FC = () => {
                 {payload.translation || '翻译中…'}
               </div>
               {selectionFailed && (
-                <div className={`text-[11px] ${isLight ? 'text-amber-700' : 'text-amber-300/90'}`}>
+                <div className={`text-[11px] leading-relaxed ${isLight ? 'text-amber-800' : 'text-amber-300/95'}`}>
                   建议切换主窗口引擎或检查网络连接后重新划词
                 </div>
               )}
+            </div>
+          )}
+
+          {/* 多源引擎对照区：点按即复制该引擎译文 */}
+          {engines.length > 0 && (
+            <div className="pt-2 border-t border-dashed border-[var(--g-hairline)] space-y-1">
+              {engines.map((e, i) => {
+                const isEngineCopied = copiedEngineIdx === i;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    data-testid={`lookup-engine-copy-${i}`}
+                    data-copied={isEngineCopied ? 'true' : 'false'}
+                    onClick={() => void handleCopyEngine(e.translated, i)}
+                    title={`点击复制 ${e.engineName} 译文`}
+                    className={`w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg border transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                      isEngineCopied
+                        ? isLight
+                          ? 'bg-emerald-50/90 border-emerald-300/80'
+                          : 'bg-emerald-500/15 border-emerald-400/40'
+                        : isLight
+                        ? 'bg-transparent border-transparent hover:bg-[var(--accent-soft)] hover:border-[var(--accent-border)]'
+                        : 'bg-transparent border-transparent hover:bg-white/[0.06] hover:border-white/10'
+                    }`}
+                  >
+                    <div className="flex items-baseline gap-2 min-w-0 flex-1 text-xs">
+                      <span
+                        className={`shrink-0 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md border ${
+                          isLight
+                            ? 'bg-slate-100/95 border-slate-300/75 text-slate-700'
+                            : 'bg-white/[0.09] border-white/[0.14] text-zinc-200'
+                        }`}
+                      >
+                        {e.engineName}
+                      </span>
+                      <span
+                        className={`min-w-0 break-words leading-[1.5] font-medium ${
+                          isLight ? 'text-slate-800' : 'text-zinc-100'
+                        }`}
+                      >
+                        {e.translated}
+                      </span>
+                    </div>
+                    <span
+                      className={`shrink-0 inline-flex items-center gap-0.5 text-[10px] transition ${
+                        isEngineCopied
+                          ? 'text-emerald-500 font-semibold'
+                          : isLight
+                          ? 'text-slate-400 opacity-60 group-hover:opacity-100 group-hover:text-[var(--accent-text)]'
+                          : 'text-zinc-400 opacity-60 group-hover:opacity-100 group-hover:text-sky-300'
+                      }`}
+                    >
+                      {isEngineCopied ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-500" />
+                          <span>已复制</span>
+                        </>
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -611,11 +680,38 @@ export const LookupPopupApp: React.FC = () => {
         {/* 底部提示 */}
         <div
           className={`px-3.5 py-1.5 border-t border-[var(--g-hairline)] text-[10px] flex items-center justify-between select-none ${
-            isLight ? 'text-slate-400' : 'text-zinc-500'
+            isLight ? 'text-slate-500' : 'text-zinc-400'
           }`}
         >
-          <span>{isHover ? '悬停取词 · 移开鼠标或点 ✕ 收起' : '划词翻译 · 移开鼠标或点 ✕ 收起'}</span>
-          <span className="font-mono opacity-65">猫步翻译</span>
+          <span>
+            {isHovering
+              ? '悬停已暂停倒计时 · 点击引擎行可即拷'
+              : isHover
+              ? '悬停取词 · 移开鼠标或点 ✕ 收起'
+              : '划词翻译 · 移开鼠标或点 ✕ 收起'}
+          </span>
+          <span className="font-mono font-medium opacity-75">猫步翻译</span>
+        </div>
+
+        {/* 12s 流光倒计时细线（鼠标悬停平滑暂停） */}
+        <div
+          data-testid="lookup-life-bar"
+          data-paused={isHovering ? 'true' : 'false'}
+          className={`shrink-0 h-[2px] w-full overflow-hidden ${
+            isLight ? 'bg-slate-200/60' : 'bg-white/[0.06]'
+          }`}
+        >
+          <div
+            key={lifeCycleKey}
+            className="h-full w-full origin-left"
+            style={{
+              background:
+                'linear-gradient(90deg, var(--accent) 0%, #6366f1 55%, #38bdf8 100%)',
+              boxShadow: '0 0 8px var(--accent)',
+              animation: 'lookupLifeCountdown 12s linear forwards',
+              animationPlayState: isHovering ? 'paused' : 'running',
+            }}
+          />
         </div>
       </div>
     </div>
