@@ -16,17 +16,33 @@ pub struct DiagItem {
     pub detail: String,
 }
 
+/// 将 HTTP 探测状态码分级为 `(是否连通可用, 人类可读诊断文案)`，
+/// 区分主机可达但需鉴权/根路径无页面与真正的限流/服务端异常。
+pub fn classify_probe_status(status: u16) -> (bool, String) {
+    match status {
+        200..=299 => (true, format!("HTTP {} · 连通正常", status)),
+        401 | 403 | 405 => (true, format!("HTTP {} · 网络可达 (接口需鉴权/POST)", status)),
+        404 => (true, "HTTP 404 · 主机可达 (根路径无页面)".to_string()),
+        429 => (false, "HTTP 429 · 请求限流".to_string()),
+        500..=599 => (false, format!("HTTP {} · 服务端异常", status)),
+        _ => (true, format!("HTTP {}", status)),
+    }
+}
+
 async fn probe(client: reqwest::Client, name: String, kind: String, url: String) -> DiagItem {
     let start = Instant::now();
     match client.get(&url).send().await {
-        Ok(resp) => DiagItem {
-            name,
-            kind,
-            ok: true,
-            skipped: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            detail: format!("HTTP {}", resp.status().as_u16()),
-        },
+        Ok(resp) => {
+            let (ok, detail) = classify_probe_status(resp.status().as_u16());
+            DiagItem {
+                name,
+                kind,
+                ok,
+                skipped: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                detail,
+            }
+        }
         Err(e) => DiagItem {
             name,
             kind,
@@ -73,6 +89,18 @@ pub async fn cmd_network_diagnose(
         "百度翻译".into(),
         "engine".into(),
         "https://fanyi.baidu.com/".into(),
+    )));
+    probes.push(Box::pin(probe(
+        client.clone(),
+        "网易有道词典".into(),
+        "engine".into(),
+        "https://dict.youdao.com/".into(),
+    )));
+    probes.push(Box::pin(probe(
+        client.clone(),
+        "微软必应翻译/语音通道".into(),
+        "engine".into(),
+        "https://cn.bing.com/translator".into(),
     )));
     if settings.deepl_api_key.as_deref().is_some_and(|k| !k.is_empty()) {
         probes.push(Box::pin(probe(
@@ -201,4 +229,50 @@ pub async fn cmd_network_diagnose(
     });
 
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_probe_status_branches() {
+        assert_eq!(
+            classify_probe_status(200),
+            (true, "HTTP 200 · 连通正常".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(204),
+            (true, "HTTP 204 · 连通正常".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(401),
+            (true, "HTTP 401 · 网络可达 (接口需鉴权/POST)".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(403),
+            (true, "HTTP 403 · 网络可达 (接口需鉴权/POST)".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(405),
+            (true, "HTTP 405 · 网络可达 (接口需鉴权/POST)".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(404),
+            (true, "HTTP 404 · 主机可达 (根路径无页面)".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(429),
+            (false, "HTTP 429 · 请求限流".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(502),
+            (false, "HTTP 502 · 服务端异常".to_string())
+        );
+        assert_eq!(
+            classify_probe_status(503),
+            (false, "HTTP 503 · 服务端异常".to_string())
+        );
+        assert_eq!(classify_probe_status(302), (true, "HTTP 302".to_string()));
+    }
 }
