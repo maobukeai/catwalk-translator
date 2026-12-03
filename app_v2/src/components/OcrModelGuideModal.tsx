@@ -1,7 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { Cpu, Download, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Cpu, Download, Loader2, X, Zap } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
 import { useAppTheme } from '../hooks/useAppTheme';
-import { cmdOfflineModelsStatus } from '../services/tauri';
+import {
+  cmdDownloadOfflineModel,
+  cmdOfflineModelsStatus,
+  cmdSwitchOcrVersion,
+  isTauri,
+} from '../services/tauri';
 import type { OfflineModelStatus } from '../services/types';
 
 /**
@@ -12,9 +18,15 @@ import type { OfflineModelStatus } from '../services/types';
  *    未装模型时 ONNX 不可用，OCR 会降到 WinRT；
  * 2. 本地存储中没有「不再提示」标记（勾选"不再提示"后永不再现）。
  *
- * 「去下载」跳到 设置 → 专业词库（该页内嵌 OCR 模型管理卡片）并滚动定位。
+ * 支持在弹窗内一键直装 PP-OCRv6 Small 三件套并热切换，或点击「去下载模型」跳到设置页管理全部档位。
  */
 const DISMISS_KEY = 'catwalk.ocrGuideDismissed';
+
+const V6_MODEL_STEPS: { id: string; label: string }[] = [
+  { id: 'ppocrv6-det', label: '文字检测模型 (det)' },
+  { id: 'ppocrv6-rec', label: '文字识别模型 (rec)' },
+  { id: 'ppocrv6-cls', label: '方向分类模型 (cls)' },
+];
 
 /** 是否存在至少一个完整安装的模型版本（det + rec + cls 齐备）。 */
 export function hasAnyCompleteModelSet(status: OfflineModelStatus[]): boolean {
@@ -43,6 +55,23 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
   const [checkedOnce, setCheckedOnce] = useState(false);
   const [dismissForever, setDismissForever] = useState(false);
 
+  // 弹窗内一键直装 PP-OCRv6 状态
+  const [downloading, setDownloading] = useState(false);
+  const [downloadDone, setDownloadDone] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [stepPercent, setStepPercent] = useState(0);
+  const [statusLabel, setStatusLabel] = useState('');
+  const activeStepIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (suppressed) return;
     let cancelled = false;
@@ -68,13 +97,90 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
   }, [checkedOnce, suppressed]);
 
   const close = () => {
+    if (downloading) return;
     setOpen(false);
     if (dismissForever) {
       try { window.localStorage.setItem(DISMISS_KEY, '1'); } catch { /* 本次会话仍可关闭 */ }
     }
   };
 
+  const handleInlineDownload = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    setDownloadDone(false);
+    setDownloadError(null);
+    setStepIndex(0);
+    setStepPercent(0);
+
+    let unlisten: (() => void) | null = null;
+    if (isTauri()) {
+      try {
+        unlisten = await listen<{ modelId: string; received: number; total: number; done?: boolean }>(
+          'model-download-progress',
+          (event) => {
+            const p = event.payload;
+            if (!mountedRef.current || !p?.modelId || p.modelId !== activeStepIdRef.current) return;
+            if (p.total > 0) {
+              const frac = Math.min(1, Math.max(0, p.received / p.total));
+              setStepPercent(Math.round(frac * 100));
+            }
+          }
+        );
+      } catch {
+        // 非 Tauri 或事件监听不可用时优雅降级为按步骤进度
+      }
+    }
+
+    try {
+      for (let i = 0; i < V6_MODEL_STEPS.length; i += 1) {
+        const step = V6_MODEL_STEPS[i];
+        activeStepIdRef.current = step.id;
+        if (mountedRef.current) {
+          setStepIndex(i);
+          setStepPercent(0);
+          setStatusLabel(`正在下载 ${step.label} (${i + 1}/${V6_MODEL_STEPS.length})…`);
+        }
+        const ok = await cmdDownloadOfflineModel(step.id);
+        if (!ok) {
+          throw new Error(`下载 ${step.id} 未完成，请检查网络或代理设置后重试`);
+        }
+        if (mountedRef.current) {
+          setStepPercent(100);
+        }
+      }
+
+      activeStepIdRef.current = null;
+      if (mountedRef.current) {
+        setStatusLabel('正在切换并启用 PP-OCRv6 Small 引擎…');
+      }
+      await cmdSwitchOcrVersion('v6');
+      if (mountedRef.current) {
+        setDownloadDone(true);
+        setStatusLabel('PP-OCRv6 Small 已安装并设为默认识别引擎');
+      }
+    } catch (err) {
+      activeStepIdRef.current = null;
+      if (mountedRef.current) {
+        setDownloadError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (unlisten) {
+        try { unlisten(); } catch { /* ignore */ }
+      }
+      if (mountedRef.current) {
+        setDownloading(false);
+      }
+    }
+  };
+
   if (!open || suppressed) return null;
+
+  const overallPercent = downloadDone
+    ? 100
+    : Math.min(
+        99,
+        Math.round(((stepIndex + stepPercent / 100) / V6_MODEL_STEPS.length) * 100)
+      );
 
   return (
     <div className="fixed inset-0 z-[500] flex items-center justify-center p-4" data-testid="ocr-model-guide">
@@ -90,7 +196,8 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
         <button
           type="button"
           onClick={close}
-          className={`absolute top-4 right-4 p-1.5 rounded-full transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+          disabled={downloading}
+          className={`absolute top-4 right-4 p-1.5 rounded-full transition cursor-pointer disabled:opacity-40 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
             isLight ? 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700' : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
           }`}
           title="关闭"
@@ -121,11 +228,89 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
           </p>
           <p>
             推荐先下载 <b className="text-[var(--g-text-1)]">PP-OCRv6 Small</b>（约 31MB，默认均衡档）；
-            Tiny 更快但复杂文字可能漏读，Medium 可按需试用。可在设置页下载并明确设置默认模型。
+            Tiny 更快但复杂文字可能漏读，Medium 可按需试用。可在下方直接一键安装，或前往设置页切换其他档位。
           </p>
         </div>
 
-        <div className="mt-4 flex justify-center">
+        {/* 实时内联下载进度条 */}
+        {downloading && (
+          <div
+            data-testid="ocr-guide-inline-progress"
+            className="mt-3.5 rounded-2xl border p-3 space-y-2 bg-[var(--accent-soft)] border-[var(--accent-border)]"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-[var(--accent-text)]">
+              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                <span className="truncate">{statusLabel || '准备下载 PP-OCRv6 Small…'}</span>
+              </span>
+              <span className="font-mono tabular-nums shrink-0">{overallPercent}%</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full overflow-hidden bg-black/15 dark:bg-white/10">
+              <div
+                className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                style={{ width: `${Math.max(6, overallPercent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* 下载完成反馈 */}
+        {downloadDone && !downloading && (
+          <div
+            data-testid="ocr-guide-inline-done"
+            className={`mt-3.5 flex items-center gap-2 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold ${
+              isLight
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+            }`}
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{statusLabel || 'PP-OCRv6 Small 已安装并设为默认识别引擎！'}</span>
+          </div>
+        )}
+
+        {/* 下载失败提示 */}
+        {downloadError && !downloading && (
+          <div
+            role="alert"
+            data-testid="ocr-guide-inline-error"
+            className={`mt-3.5 rounded-2xl border px-3.5 py-2 text-[11.5px] ${
+              isLight
+                ? 'bg-rose-50 border-rose-200 text-rose-700'
+                : 'bg-rose-500/15 border-rose-400/30 text-rose-300'
+            }`}
+          >
+            安装失败：{downloadError}
+          </div>
+        )}
+
+        {/* 弹窗内一键直装按钮 */}
+        <div className="mt-4">
+          {downloadDone ? (
+            <button
+              type="button"
+              onClick={close}
+              className="w-full flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition cursor-pointer shadow-sm active:scale-97"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              开始使用离线识别
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="ocr-guide-inline-download"
+              disabled={downloading}
+              onClick={() => void handleInlineDownload()}
+              className="w-full flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-xs font-bold bg-[var(--accent)] hover:brightness-110 text-white transition cursor-pointer disabled:opacity-60 shadow-sm active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
+              style={{ boxShadow: '0 8px 20px -8px var(--accent)' }}
+            >
+              {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+              {downloading ? '正在直装 PP-OCRv6 Small…' : '⚡ 在此直接下载 PP-OCRv6'}
+            </button>
+          )}
+        </div>
+
+        <div className="mt-3 flex justify-center">
           <label
             className={`inline-flex items-center gap-2 text-[11.5px] cursor-pointer select-none rounded-full px-3 py-1 border transition ${
               isLight
@@ -143,11 +328,12 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
           </label>
         </div>
 
-        <div className="mt-4 flex items-center gap-2.5">
+        <div className="mt-3 flex items-center gap-2.5">
           <button
             type="button"
             onClick={close}
-            className={`flex-1 px-4 py-2 rounded-full text-xs font-semibold border transition cursor-pointer active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            disabled={downloading}
+            className={`flex-1 px-4 py-2 rounded-full text-xs font-semibold border transition cursor-pointer disabled:opacity-50 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
                 ? 'bg-white/85 border-slate-200/90 text-slate-600 hover:bg-white'
                 : 'bg-white/[0.06] border-white/12 text-zinc-300 hover:bg-white/[0.12]'
@@ -159,11 +345,16 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
           <button
             type="button"
             data-testid="ocr-guide-download"
+            disabled={downloading}
             onClick={() => {
               close();
               onGoDownload();
             }}
-            className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-[var(--accent)] to-indigo-600 text-white hover:brightness-110 transition cursor-pointer shadow-sm shadow-sky-500/20 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
+            className={`flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold border transition cursor-pointer disabled:opacity-50 active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              isLight
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] hover:brightness-95'
+                : 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] hover:brightness-110'
+            }`}
           >
             <Download className="h-3.5 w-3.5" />
             去下载模型

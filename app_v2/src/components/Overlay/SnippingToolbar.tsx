@@ -17,6 +17,7 @@ import {
   Volume2,
   GripVertical,
   Crop,
+  Table2,
 } from 'lucide-react';
 import type { LanguageCode, AppSettings } from '../../services/types';
 import { useSettingsStore } from '../../stores/useSettingsStore';
@@ -80,6 +81,10 @@ export interface SnippingToolbarProps {
   onZoomReset?: () => void;
   onToolbarSizeChange?: (size: { width: number; height: number }) => void;
   onReAdjust?: () => void;
+  canCopyStructuredTable?: boolean;
+  structuredTableFormat?: 'markdown' | 'tsv';
+  onCopyStructuredTable?: (format?: 'markdown' | 'tsv') => void;
+  onToggleStructuredTableFormat?: () => void;
   className?: string;
   style?: React.CSSProperties;
 }
@@ -162,6 +167,10 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
   onZoomReset,
   onToolbarSizeChange,
   onReAdjust,
+  canCopyStructuredTable = false,
+  structuredTableFormat = 'markdown',
+  onCopyStructuredTable,
+  onToggleStructuredTableFormat,
   className = '',
   style,
 }) => {
@@ -213,6 +222,8 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
     viewMode,
     backdropMode,
     fontScale,
+    canCopyStructuredTable,
+    structuredTableFormat,
   ]);
 
   useEffect(() => {
@@ -356,6 +367,39 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
           <FileText className="w-3.5 h-3.5 text-sky-50" />
           <span className="tracking-wide font-semibold">提取</span>
         </button>
+
+        {/* 📊 复制表格 (识别块 >= 2 时展示，支持 Markdown / Excel TSV + 快捷键 T) */}
+        {canCopyStructuredTable && onCopyStructuredTable && (
+          <div
+            className="flex items-center rounded-full border p-0.5 shrink-0"
+            style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent-border)' }}
+          >
+            <button
+              type="button"
+              data-testid="overlay-structured-copy-btn"
+              onClick={() => onCopyStructuredTable(structuredTableFormat)}
+              disabled={isProcessing}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold transition-all cursor-pointer hover:brightness-110 active:scale-95 disabled:opacity-50 whitespace-nowrap"
+              style={{ color: 'var(--accent-text)' }}
+              title={`按空间行列聚类复制为 ${structuredTableFormat === 'tsv' ? 'Excel TSV' : 'Markdown 表格'} (快捷键 T)`}
+            >
+              <Table2 className="w-3 h-3 shrink-0" />
+              <span>📊 复制表格</span>
+            </button>
+            {onToggleStructuredTableFormat && (
+              <button
+                type="button"
+                data-testid="overlay-structured-format-toggle"
+                onClick={onToggleStructuredTableFormat}
+                className="px-1.5 py-0.5 rounded-full text-[9.5px] font-mono font-bold uppercase transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                style={{ color: 'var(--accent-text)' }}
+                title="切换表格复制格式：Markdown / Excel TSV"
+              >
+                {structuredTableFormat === 'tsv' ? 'TSV' : 'MD'}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* 细竖线分隔 */}
         <div className="w-[1px] h-3.5 mx-0.5 shrink-0" style={{ background: 'var(--g-border-strong)' }} />
