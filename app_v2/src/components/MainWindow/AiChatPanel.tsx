@@ -123,6 +123,31 @@ const MAX_SESSIONS = 30;
 const CHAT_FONT_SIZE_KEY = 'maobu_chat_fontsize_v1';
 const CHAT_DENSITY_KEY = 'maobu_chat_density_v1';
 const CHAT_SHOW_PRESETS_KEY = 'maobu_chat_show_presets_v1';
+const PENDING_AI_CONTEXT_KEY = 'catwalk_pending_ai_context';
+
+interface PendingTranslatorContext {
+  source: string;
+  translation?: string;
+}
+
+function parsePendingTranslatorContext(raw: unknown): PendingTranslatorContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const source = typeof obj.source === 'string' ? obj.source.trim() : '';
+  const translation = typeof obj.translation === 'string' ? obj.translation.trim() : '';
+  if (!source && !translation) return null;
+  return {
+    source,
+    translation: translation || undefined,
+  };
+}
+
+function buildTranslatorFollowUpPrompt(ctx: PendingTranslatorContext): string {
+  if (ctx.source && ctx.translation) {
+    return `请深入解析以下翻译的用词细节、语境差异，并给出更地道的替代译法：\n原文：${ctx.source}\n译文：${ctx.translation}`;
+  }
+  return `请深入解析以下文本的语义、重点词汇与地道表达：\n${ctx.source || ctx.translation || ''}`;
+}
 
 function loadSessions(): ChatSession[] {
   try {
@@ -497,6 +522,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const [enableContext, setEnableContext] = useState(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [exportedToast, setExportedToast] = useState(false);
+  const [translatorContext, setTranslatorContext] = useState<PendingTranslatorContext | null>(null);
 
   // 聊天文字字号（小 12px / 中 14.5px / 大 17.5px）与紧凑排版状态
   const [chatFontSize, setChatFontSize] = useState<'small' | 'medium' | 'large'>(() => {
@@ -552,6 +578,64 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const initializedRef = useRef(false);
+  const inputRef = useRef(input);
+  inputRef.current = input;
+
+  // 承接来自翻译工作台的「AI 追问」上下文（挂载时消费 sessionStorage，并监听后续事件）
+  useEffect(() => {
+    const applyContext = (ctx: PendingTranslatorContext) => {
+      setTranslatorContext(ctx);
+      if (!inputRef.current.trim()) {
+        setInput(buildTranslatorFollowUpPrompt(ctx));
+      }
+      textareaRef.current?.focus();
+    };
+
+    const consumePendingContext = (fallbackDetail?: unknown) => {
+      let parsed: PendingTranslatorContext | null = null;
+      try {
+        const raw = sessionStorage.getItem(PENDING_AI_CONTEXT_KEY);
+        if (raw) {
+          sessionStorage.removeItem(PENDING_AI_CONTEXT_KEY);
+          parsed = parsePendingTranslatorContext(JSON.parse(raw));
+        }
+      } catch {
+        try {
+          sessionStorage.removeItem(PENDING_AI_CONTEXT_KEY);
+        } catch {}
+      }
+      if (!parsed && fallbackDetail) {
+        parsed = parsePendingTranslatorContext(fallbackDetail);
+      }
+      if (parsed) {
+        applyContext(parsed);
+      }
+    };
+
+    consumePendingContext();
+
+    const handleContextReady = (event: Event) => {
+      consumePendingContext((event as CustomEvent<unknown>).detail);
+    };
+    window.addEventListener('catwalk:ai-context-ready', handleContextReady);
+    return () => {
+      window.removeEventListener('catwalk:ai-context-ready', handleContextReady);
+    };
+  }, []);
+
+  // 快捷键 Ctrl+L / Meta+L 快速聚焦对话输入框
+  useEffect(() => {
+    const handleChatShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        textareaRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', handleChatShortcut);
+    return () => {
+      window.removeEventListener('keydown', handleChatShortcut);
+    };
+  }, []);
 
   // 输入框高度随输入内容轻量自适应（36px ~ 120px）
   useEffect(() => {
@@ -835,6 +919,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
     const { activeId, sessions: nextSessions } = putAnswer(aiMsg);
     if (!textToSend) setInput('');
+    setTranslatorContext(null);
     setLoading(true);
 
     const targetSession = nextSessions.find((s) => s.id === activeId);
@@ -1034,6 +1119,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     setActiveSessionId(null);
     setErrorMsg(null);
     setActivePresetLabel(null);
+    setTranslatorContext(null);
     setInput('');
   };
 
@@ -1838,6 +1924,57 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         data-testid="chat-composer-shell"
         className="chat-composer-shell relative z-10 rounded-[20px] p-2.5 sm:p-3 space-y-2 shrink-0"
       >
+        {translatorContext && (
+          <div
+            data-testid="ai-chat-context-banner"
+            className={`rounded-2xl border px-3 py-2 text-xs backdrop-blur-xl transition-all ${
+              isLight
+                ? 'bg-sky-500/10 border-sky-400/30 text-slate-800 shadow-xs'
+                : 'bg-sky-500/12 border-sky-400/25 text-zinc-100 shadow-inner'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <div className="flex items-center gap-1.5 font-semibold text-[11px]" style={{ color: 'var(--accent-text)' }}>
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>来自翻译器的追问上下文</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭追问上下文"
+                onClick={() => setTranslatorContext(null)}
+                className={`p-0.5 rounded-md transition cursor-pointer ${
+                  isLight ? 'hover:bg-black/10 text-slate-600' : 'hover:bg-white/15 text-zinc-300'
+                }`}
+                title="关闭上下文卡片"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-1 text-[11px] leading-relaxed">
+              {translatorContext.source && (
+                <div className="flex items-start gap-1.5 min-w-0">
+                  <span className={`px-1.5 py-0.2 rounded text-[10px] font-medium shrink-0 ${
+                    isLight ? 'bg-black/8 text-slate-700' : 'bg-white/10 text-zinc-300'
+                  }`}>
+                    原文
+                  </span>
+                  <p className="line-clamp-2 break-words opacity-90">{translatorContext.source}</p>
+                </div>
+              )}
+              {translatorContext.translation && (
+                <div className="flex items-start gap-1.5 min-w-0">
+                  <span className={`px-1.5 py-0.2 rounded text-[10px] font-medium shrink-0 ${
+                    isLight ? 'bg-sky-500/15 text-sky-800' : 'bg-sky-400/20 text-sky-200'
+                  }`}>
+                    译文
+                  </span>
+                  <p className="line-clamp-2 break-words opacity-90">{translatorContext.translation}</p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {activePresetLabel && (
           <div
             className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium rounded-xl border border-[var(--g-hairline)]"
