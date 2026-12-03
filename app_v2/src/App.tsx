@@ -17,6 +17,7 @@ import type { UpdateInfo } from "./services/types";
 import { matchesHotkey } from "./services/hotkeys";
 import { useSettingsStore } from "./stores/useSettingsStore";
 import { useAppTheme } from "./hooks/useAppTheme";
+import { useAppAccent } from "./hooks/useAppAccent";
 import { Camera } from "lucide-react";
 
 const SettingsDashboard = lazy(() => import("./components/Settings/SettingsDashboard").then(m => ({ default: m.SettingsDashboard })));
@@ -98,6 +99,7 @@ function App() {
   const [openInHoverMode, setOpenInHoverMode] = useState(false);
   const { settings, fetchSettings, setClipboardWatchEnabled } = useSettingsStore();
   const { isLight } = useAppTheme();
+  const { auroraIntensity, auroraMultiplier } = useAppAccent();
 
   // CaptureOverlay owns F4 / Esc / capture-hotkey while it is open (pin-aware);
   // this ref keeps the App-level fallback listener out of its way.
@@ -622,6 +624,14 @@ function App() {
   } as React.CSSProperties;
   const glassRootStyle = { ...dynamicBgStyle, ...glassVars };
 
+  const baseAuroraOpacity = isClearGlass
+    ? 0.06
+    : (isLight ? 0.14 : 0.12) + frostRatio * 0.22;
+  const scaledAuroraOpacity = Math.min(
+    0.85,
+    Number((baseAuroraOpacity * auroraMultiplier).toFixed(3))
+  );
+
   const pageAnimClass =
     navDirection === "right"
       ? "page-in-right"
@@ -641,12 +651,19 @@ function App() {
       }`}
     >
       {/* Aurora Backdrop — clean Vision prism glow strictly clipped within window shell */}
-      {!isOverlayOpen && !isSolid && (
-        <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden" style={{ willChange: 'transform' }}>
+      {!isOverlayOpen && !isSolid && auroraIntensity !== 'off' && (
+        <div
+          aria-hidden
+          data-testid="app-aurora-backdrop"
+          data-aurora-intensity={auroraIntensity}
+          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+          style={{ willChange: 'transform' }}
+        >
           <div
+            data-testid="app-aurora-field"
             className="absolute inset-0 transition-opacity duration-300 aurora-field"
             style={{
-              opacity: isClearGlass ? 0.06 : Number(((isLight ? 0.14 : 0.12) + frostRatio * 0.22).toFixed(3)),
+              opacity: scaledAuroraOpacity,
               filter: `blur(${Math.max(12, blurPx * 1.4).toFixed(1)}px) saturate(1.15)`,
               transform: 'scale(1.04)',
               transitionProperty: 'opacity, filter',
@@ -654,22 +671,20 @@ function App() {
               transitionTimingFunction: 'ease',
             }}
           >
-            {/* 方案 A · 克制青蓝 + 靛蓝液态棱镜极光，强度随磨砂滑杆平滑响应 */}
+            {/* 极光双球消费全局 --aurora-blob-1 / --aurora-blob-2 令牌，强度随磨砂滑杆与极光档位联动 */}
             <div
+              data-testid="app-aurora-blob-1"
               className="absolute -top-24 -left-20 h-[32rem] w-[32rem] rounded-full aurora-blob pointer-events-none"
               style={{
-                background: isLight
-                  ? 'radial-gradient(circle, rgba(56,189,248,0.34) 0%, rgba(186,230,253,0.14) 48%, transparent 72%)'
-                  : 'radial-gradient(circle, rgba(56,189,248,0.32) 0%, rgba(14,165,233,0.10) 48%, transparent 72%)',
+                backgroundImage: 'var(--aurora-blob-1)',
                 animation: 'aurora-drift 22s ease-in-out infinite alternate',
               }}
             />
             <div
+              data-testid="app-aurora-blob-2"
               className="absolute -bottom-24 -right-16 h-[30rem] w-[30rem] rounded-full aurora-blob pointer-events-none"
               style={{
-                background: isLight
-                  ? 'radial-gradient(circle, rgba(129,140,248,0.28) 0%, rgba(224,231,255,0.12) 48%, transparent 72%)'
-                  : 'radial-gradient(circle, rgba(129,140,248,0.28) 0%, rgba(99,102,241,0.09) 48%, transparent 72%)',
+                backgroundImage: 'var(--aurora-blob-2)',
                 animation: 'aurora-drift 26s ease-in-out infinite alternate-reverse',
               }}
             />
