@@ -37,10 +37,14 @@ import {
   Maximize2,
   FileText,
   Download,
+  Pencil,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
+import { composeTranslatedImageDataUrl, dataUrlToBlob } from "../../services/composeTranslatedImage";
 import { hasUsableTranslation } from "../../services/pipelineDiagnostics";
 import { speakText } from "../../services/tts";
 import { detectSpeechLang } from "../../services/langDetect";
@@ -181,6 +185,139 @@ export function buildBilingualMarkdown(params: {
     params.translationText.trim(),
     '',
   ].join('\n');
+}
+
+const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+const LIST_ITEM_PREFIX_RE = /^(?:[-*•·▪▸‣◦]|\d+[.)、]|[a-zA-Z][.)])\s+/;
+
+/**
+ * 纯函数 PDF / 论文断行净化器：
+ * - 保留空行分段（\n\n）与列表项行首（- / • / 1. 等）
+ * - 自动缝合英文行尾断词连字符（word-\nwrap → wordwrap）
+ * - 智能合并段落内硬换行（中文接中文不加空格，英文接英文加单空格）
+ */
+export function cleanPdfLineBreaks(text: string): string {
+  if (!text) return '';
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const rawParagraphs = normalized.split(/\n[ \t]*\n+/);
+  const cleanedParagraphs: string[] = [];
+
+  for (const para of rawParagraphs) {
+    const rawLines = para.split('\n');
+    const mergedLines: string[] = [];
+
+    for (const rawLine of rawLines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      if (mergedLines.length === 0) {
+        mergedLines.push(line);
+        continue;
+      }
+
+      if (LIST_ITEM_PREFIX_RE.test(line)) {
+        mergedLines.push(line);
+        continue;
+      }
+
+      const prev = mergedLines[mergedLines.length - 1];
+      if (/[A-Za-z]-$/.test(prev) && /^[A-Za-z]/.test(line)) {
+        mergedLines[mergedLines.length - 1] = prev.slice(0, -1) + line;
+        continue;
+      }
+
+      const lastChar = prev[prev.length - 1] || '';
+      const firstChar = line[0] || '';
+      const joinWithSpace = !CJK_CHAR_RE.test(lastChar) && !CJK_CHAR_RE.test(firstChar);
+      mergedLines[mergedLines.length - 1] = joinWithSpace ? `${prev} ${line}` : `${prev}${line}`;
+    }
+
+    if (mergedLines.length > 0) {
+      cleanedParagraphs.push(mergedLines.join('\n'));
+    }
+  }
+
+  return cleanedParagraphs.join('\n\n');
+}
+
+export interface BilingualPair {
+  source: string;
+  translated: string;
+}
+
+function splitSentencesSmart(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const matches = trimmed.match(/[^.!?。！？；;\n]+(?:[.!?。！？；;]+|$)/g);
+  if (!matches) return [trimmed];
+  return matches.map((s) => s.trim()).filter(Boolean);
+}
+
+/** 将原文与译文按段落或句子优雅配对，供译文栏双语对照模式展示 */
+export function buildBilingualPairs(source: string, translated: string): BilingualPair[] {
+  const srcTrim = (source || '').trim();
+  const transTrim = (translated || '').trim();
+  if (!srcTrim && !transTrim) return [];
+
+  const srcParas = srcTrim.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const transParas = transTrim.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+
+  let srcSegments = srcParas;
+  let transSegments = transParas;
+
+  if (srcParas.length <= 1 && transParas.length <= 1) {
+    const srcSents = splitSentencesSmart(srcTrim);
+    const transSents = splitSentencesSmart(transTrim);
+    if (srcSents.length > 1 || transSents.length > 1) {
+      srcSegments = srcSents;
+      transSegments = transSents;
+    }
+  }
+
+  const count = Math.max(srcSegments.length, transSegments.length);
+  const pairs: BilingualPair[] = [];
+  for (let i = 0; i < count; i++) {
+    pairs.push({
+      source: srcSegments[i] || '',
+      translated: transSegments[i] || '',
+    });
+  }
+  return pairs;
+}
+
+const MAX_TRANSLATION_LRU_ENTRIES = 80;
+
+function buildTranslationCacheKey(
+  trimmed: string,
+  src: LanguageCode,
+  tgt: LanguageCode,
+  style: string | undefined,
+  preset: string | undefined,
+  prefEngine: string
+): string {
+  return [
+    trimmed,
+    src,
+    tgt,
+    style || 'free',
+    preset || 'auto',
+    prefEngine || 'auto',
+  ].join('\u0000');
+}
+
+function isCacheableTranslationResponse(res: UniversalTranslationResponse | null | undefined): res is UniversalTranslationResponse {
+  if (!res || !hasTranslatedMain(res)) return false;
+  if (!Array.isArray(res.engines) || res.engines.length === 0) return false;
+  return res.engines.every(
+    (e) =>
+      e.sourceTier !== 'Online (Retry)' &&
+      e.sourceTier !== 'LLM (Generating)' &&
+      !e.engineName.includes('⚡')
+  );
+}
+
+function clampZoomScale(scale: number): number {
+  return Math.round(Math.min(3.0, Math.max(0.5, scale)) * 100) / 100;
 }
 
 async function readFileAsText(file: File): Promise<string> {
@@ -759,11 +896,38 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const [zoomModalItem, setZoomModalItem] = useState<ImageQueueItem | null>(null);
   const [zoomModalMode, setZoomModalMode] = useState<'overlay' | 'original' | 'bilingual' | 'text'>('overlay');
   const [zoomModalCopied, setZoomModalCopied] = useState(false);
+  const [zoomScale, setZoomScale] = useState<number>(1.0);
+  const [zoomHoldOriginal, setZoomHoldOriginal] = useState<boolean>(false);
+  const [editingBlock, setEditingBlock] = useState<{ itemId: string; blockIndex: number } | null>(null);
+  const [editingBlockDraft, setEditingBlockDraft] = useState<string>('');
+  const [composedFeedback, setComposedFeedback] = useState<
+    Record<string, { action: 'download' | 'copy'; status: 'busy' | 'success' | 'error'; message: string }>
+  >({});
+  const composedFeedbackTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const [outputViewMode, setOutputViewMode] = useState<'translation' | 'bilingual'>('translation');
+  const [copiedBilingualPairIdx, setCopiedBilingualPairIdx] = useState<number | null>(null);
+
+  const openZoomModal = useCallback(
+    (item: ImageQueueItem, mode: 'overlay' | 'original' | 'bilingual' | 'text') => {
+      setZoomModalItem(item);
+      setZoomModalMode(mode);
+      setZoomScale(1.0);
+      setZoomHoldOriginal(false);
+    },
+    []
+  );
+
+  const closeZoomModal = useCallback(() => {
+    setZoomModalItem(null);
+    setZoomScale(1.0);
+    setZoomHoldOriginal(false);
+  }, []);
+
   // 保留兼容别名，确保任何历史调用或闭包平滑运行
   const zoomModalImage = zoomModalItem ? { url: zoomModalItem.dataUrl, name: zoomModalItem.name } : null;
   const setZoomModalImage = (img: { url: string; name: string } | null) => {
     if (!img) {
-      setZoomModalItem(null);
+      closeZoomModal();
     } else {
       const match = imageItems.find((it) => it.dataUrl === img.url) || {
         id: 'legacy-zoom',
@@ -772,8 +936,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         result: null,
         error: null,
       };
-      setZoomModalItem(match);
-      setZoomModalMode(imageViewMode === 'bilingual' ? 'bilingual' : imageViewMode === 'text' ? 'text' : 'overlay');
+      openZoomModal(match, imageViewMode === 'bilingual' ? 'bilingual' : imageViewMode === 'text' ? 'text' : 'overlay');
     }
   };
   const [imageDragOver, setImageDragOver] = useState(false);
@@ -818,6 +981,26 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const translationSeqRef = useRef(0);
   const stage1DoneSeqRef = useRef(0);
   const imageRequestSeqRef = useRef(new Map<string, number>());
+  // 组件内 0ms 瞬时结果 LRU 缓存（最多 80 条，仅缓存含有效译文且非重试态的完整响应）
+  const translationLruCacheRef = useRef<Map<string, UniversalTranslationResponse>>(new Map());
+  const immediateTranslateTextRef = useRef<string | null>(null);
+
+  const writeTranslationLruCache = useCallback(
+    (key: string, value: UniversalTranslationResponse) => {
+      if (!isCacheableTranslationResponse(value)) return;
+      const cache = translationLruCacheRef.current;
+      if (cache.has(key)) {
+        cache.delete(key);
+      } else if (cache.size >= MAX_TRANSLATION_LRU_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+          cache.delete(oldestKey);
+        }
+      }
+      cache.set(key, value);
+    },
+    []
+  );
 
   // Tab row scroll refs & helpers
   const tabsRef = useRef<HTMLDivElement | null>(null);
@@ -879,6 +1062,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
       if (exportTextTimerRef.current) clearTimeout(exportTextTimerRef.current);
+      Object.values(composedFeedbackTimersRef.current).forEach((t) => clearTimeout(t));
+      composedFeedbackTimersRef.current = {};
     };
   }, []);
 
@@ -1192,7 +1377,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   // Execute translation
   const performTranslation = useCallback(
-    async (text: string, src: LanguageCode, tgt: LanguageCode) => {
+    async (
+      text: string,
+      src: LanguageCode,
+      tgt: LanguageCode,
+      options?: { bypassCache?: boolean }
+    ) => {
       const seq = ++translationSeqRef.current;
       setRetryingEngines({});
       const trimmed = text.trim();
@@ -1202,6 +1392,94 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         setIsAiRefining(false);
         setDetectedLangName("");
         return;
+      }
+
+      const currentPref =
+        preferredEngineRef.current ||
+        (() => {
+          try {
+            return localStorage.getItem('maobu_preferred_engine') || 'auto';
+          } catch {
+            return 'auto';
+          }
+        })();
+
+      const cacheKey = buildTranslationCacheKey(
+        trimmed,
+        src,
+        tgt,
+        settings.translationStyle,
+        settings.defaultPreset,
+        currentPref
+      );
+
+      const findTargetIdx = (enginesList: MultiEngineTranslation[], pref: string, mainText: string) => {
+        let idx = -1;
+        const prefLower = pref.toLowerCase();
+        const prefIsLlm = pref !== 'auto' && isLlmChannelName(pref, settings.llmConfigs, settings.llmConfig);
+
+        if (pref && pref !== 'auto') {
+          if (prefIsLlm) {
+            idx = enginesList.findIndex(
+              (e) =>
+                getShortEngineName(e.engineName).toLowerCase() === prefLower &&
+                (e.sourceTier === 'LLM (Generating)' || hasUsableTranslation(e))
+            );
+            if (idx === -1) {
+              idx = enginesList.findIndex(
+                (e) => e.sourceTier === 'LLM (Generating)' || e.sourceTier === 'LLM API'
+              );
+            }
+          } else {
+            idx = enginesList.findIndex((e) => {
+              const short = getShortEngineName(e.engineName).toLowerCase();
+              return short === prefLower && hasUsableTranslation(e);
+            });
+          }
+        }
+
+        if (idx === -1) {
+          idx = enginesList.findIndex(
+            (e) =>
+              e.translated === mainText &&
+              e.sourceTier !== 'LLM (Generating)' &&
+              hasUsableTranslation(e)
+          );
+        }
+
+        if (idx === -1) {
+          idx = enginesList.findIndex(
+            (e) => e.sourceTier !== 'LLM (Generating)' && hasUsableTranslation(e)
+          );
+        }
+
+        return idx >= 0 ? idx : 0;
+      };
+
+      // 0ms 瞬时结果 LRU 缓存命中（Ctrl+Enter 强制重译或单引擎重试时跳过）
+      if (!options?.bypassCache) {
+        const cache = translationLruCacheRef.current;
+        const cached = cache.get(cacheKey);
+        if (cached) {
+          // 刷新 LRU 活跃序
+          cache.delete(cacheKey);
+          cache.set(cacheKey, cached);
+          if (seq !== translationSeqRef.current) return;
+          stage1DoneSeqRef.current = seq;
+          setTranslationError(null);
+          setIsAiRefining(false);
+          setCustomAppliedText(null);
+          setResponse(cached);
+          setSelectedEngineIndex(findTargetIdx(cached.engines, currentPref, cached.mainTranslation));
+          if (src === 'auto') {
+            const match = SUPPORTED_LANGUAGES.find((l) => l.code === cached.detectedLang);
+            setDetectedLangName(match ? match.name.split(' ')[0] : cached.detectedLang);
+          } else {
+            setDetectedLangName('');
+          }
+          setLoading(false);
+          return;
+        }
       }
 
       setLoading(true);
@@ -1231,15 +1509,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         yandexFolderId: settings.yandexFolderId,
       };
 
-      const currentPref =
-        preferredEngineRef.current ||
-        (() => {
-          try {
-            return localStorage.getItem('maobu_preferred_engine') || 'auto';
-          } catch {
-            return 'auto';
-          }
-        })();
       const isAutoMode = currentPref === 'auto';
       const hasActiveLlm = !!(
         isConfiguredLlm(settings.llmConfig) ||
@@ -1397,55 +1666,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           return incomingEngines;
         };
 
-        const findTargetIdx = (enginesList: MultiEngineTranslation[], pref: string, mainText: string) => {
-          let idx = -1;
-          const prefLower = pref.toLowerCase();
-          const prefIsLlm = pref !== 'auto' && isLlmChannelName(pref, settings.llmConfigs, settings.llmConfig);
-
-          if (pref && pref !== 'auto') {
-            if (prefIsLlm) {
-              idx = enginesList.findIndex(
-                (e) =>
-                  getShortEngineName(e.engineName).toLowerCase() === prefLower &&
-                  (e.sourceTier === 'LLM (Generating)' ||
-                    hasUsableTranslation(e))
-              );
-              if (idx === -1) {
-                idx = enginesList.findIndex(
-                  (e) => e.sourceTier === 'LLM (Generating)' || e.sourceTier === 'LLM API'
-                );
-              }
-            } else {
-              idx = enginesList.findIndex((e) => {
-                const short = getShortEngineName(e.engineName).toLowerCase();
-                return (
-                  short === prefLower &&
-                  hasUsableTranslation(e)
-                );
-              });
-            }
-          }
-
-          if (idx === -1) {
-            idx = enginesList.findIndex(
-              (e) =>
-                e.translated === mainText &&
-                e.sourceTier !== 'LLM (Generating)' &&
-                hasUsableTranslation(e)
-            );
-          }
-
-          if (idx === -1) {
-            idx = enginesList.findIndex(
-              (e) =>
-                e.sourceTier !== 'LLM (Generating)' &&
-                hasUsableTranslation(e)
-            );
-          }
-
-          return idx >= 0 ? idx : 0;
-        };
-
         const hasMain = hasTranslatedMain(res);
         setResponse((prev) => {
           const mergedEngines = mergePinnedFromPrev(prev, resEngines, latestPref);
@@ -1480,6 +1700,14 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             : mergedSnapshot;
 
         setSelectedEngineIndex(findTargetIdx(finalSnapshotEngines, latestPref, mainForIdx));
+
+        if (!isProgressive && seq === translationSeqRef.current) {
+          writeTranslationLruCache(cacheKey, {
+            ...res,
+            mainTranslation: mainForIdx,
+            engines: finalSnapshotEngines,
+          });
+        }
 
         if (hasMain) {
           const tier = res.engines.find((e) => e.translated === res.mainTranslation && hasUsableTranslation(e))?.sourceTier || 'Online Fallback';
@@ -1579,6 +1807,25 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 if (!isAiFaulty) {
                   saveTranslationHistory(trimmed, formattedAiEngine.translated, `${formattedAiEngine.engineName} (AI 精翻 ✨)`, true).catch(console.warn);
                 }
+                if (seq === translationSeqRef.current) {
+                  const baseForCache = prevAiSnapshot || res;
+                  const filteredForCache = baseForCache.engines.filter(
+                    (e) =>
+                      !e.engineName.includes('深度翻译') &&
+                      !e.engineName.includes('AI 深度') &&
+                      e.sourceTier !== 'LLM API' &&
+                      e.sourceTier !== 'LLM (Generating)'
+                  );
+                  const cachedMain =
+                    !isAiFaulty && (curPref === 'auto' || curPrefIsLlm || curPref.includes('深度翻译'))
+                      ? formattedAiEngine.translated
+                      : baseForCache.mainTranslation;
+                  writeTranslationLruCache(cacheKey, {
+                    ...baseForCache,
+                    mainTranslation: cachedMain,
+                    engines: [formattedAiEngine, ...filteredForCache],
+                  });
+                }
               } else {
                 console.info('[DualPaneTranslator] AI refine returned no engine in response, cleaning up placeholder');
                 const curPref = preferredEngineRef.current || 'auto';
@@ -1596,6 +1843,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     engines: filtered,
                   };
                 });
+                if (prevSnap && seq === translationSeqRef.current) {
+                  writeTranslationLruCache(cacheKey, {
+                    ...prevSnap,
+                    engines: filteredSnap,
+                  });
+                }
                 if (curPref !== 'auto' && filteredSnap.length > 0) {
                   const matchedIdx = filteredSnap.findIndex(
                     (e) => getShortEngineName(e.engineName).toLowerCase() === curPref.toLowerCase()
@@ -1656,7 +1909,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         if (seq === translationSeqRef.current) setLoading(false);
       }
     },
-    [settings.defaultPreset, settings.llmConfig, settings.llmConfigs, settings.presetDicts, settings.onlineEngines, settings.translationTiers, settings.translationStyle, settings.enableLlmProgressiveRefine, settings.baiduAppId, settings.baiduSecret, settings.baiduLlmApiKey, settings.deeplApiKey, settings.deeplCustomUrl, settings.volcengineAccessKey, settings.volcengineSecretKey, settings.yandexApiKey, settings.yandexFolderId]
+    [settings.defaultPreset, settings.llmConfig, settings.llmConfigs, settings.presetDicts, settings.onlineEngines, settings.translationTiers, settings.translationStyle, settings.enableLlmProgressiveRefine, settings.baiduAppId, settings.baiduSecret, settings.baiduLlmApiKey, settings.deeplApiKey, settings.deeplCustomUrl, settings.volcengineAccessKey, settings.volcengineSecretKey, settings.yandexApiKey, settings.yandexFolderId, writeTranslationLruCache]
   );
 
   // 用户修改输入文本时的智能语种配对（仅当源语言为 auto 时在输入不同语种时自动配对目标语言，绝不干扰用户手动切换下拉框）
@@ -1705,22 +1958,53 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       clearTimeout(debounceTimerRef.current);
     }
 
-    if (!sourceText.trim()) {
+    const trimmed = sourceText.trim();
+    if (!trimmed) {
+      immediateTranslateTextRef.current = null;
       setResponse(null);
       setLoading(false);
       return;
     }
 
+    const currentPref = preferredEngineRef.current || 'auto';
+    const cacheKey = buildTranslationCacheKey(
+      trimmed,
+      sourceLang,
+      targetLang,
+      settings.translationStyle,
+      settings.defaultPreset,
+      currentPref
+    );
+    if (translationLruCacheRef.current.has(cacheKey)) {
+      immediateTranslateTextRef.current = null;
+      void performTranslation(sourceText, sourceLang, targetLang);
+      return () => {
+        ++translationSeqRef.current;
+        if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      };
+    }
+
+    if (immediateTranslateTextRef.current === sourceText) {
+      immediateTranslateTextRef.current = null;
+      setLoading(true);
+      void performTranslation(sourceText, sourceLang, targetLang);
+      return () => {
+        ++translationSeqRef.current;
+        if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      };
+    }
+
     setLoading(true);
+    const adaptiveDebounceMs = trimmed.length <= 30 ? 180 : 280;
     debounceTimerRef.current = setTimeout(() => {
       performTranslation(sourceText, sourceLang, targetLang);
-    }, 350);
+    }, adaptiveDebounceMs);
 
     return () => {
       ++translationSeqRef.current;
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [sourceText, sourceLang, targetLang, performTranslation]);
+  }, [sourceText, sourceLang, targetLang, performTranslation, settings.translationStyle, settings.defaultPreset]);
 
   const handleSwapLanguages = () => {
     setIsSwappingLang(true);
@@ -1892,7 +2176,163 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     setTimeout(() => setImageCopied(false), 2000);
   };
 
-  const closeImagePanel = () => setImageItems([]);
+  const closeImagePanel = () => {
+    setImageItems([]);
+    setEditingBlock(null);
+  };
+
+  const setItemComposedFeedback = useCallback(
+    (
+      itemId: string,
+      feedback: { action: 'download' | 'copy'; status: 'busy' | 'success' | 'error'; message: string } | null
+    ) => {
+      if (composedFeedbackTimersRef.current[itemId]) {
+        clearTimeout(composedFeedbackTimersRef.current[itemId]);
+        delete composedFeedbackTimersRef.current[itemId];
+      }
+      if (!feedback) {
+        setComposedFeedback((prev) => {
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
+        return;
+      }
+      setComposedFeedback((prev) => ({ ...prev, [itemId]: feedback }));
+      if (feedback.status !== 'busy') {
+        composedFeedbackTimersRef.current[itemId] = setTimeout(() => {
+          setComposedFeedback((prev) => {
+            const next = { ...prev };
+            delete next[itemId];
+            return next;
+          });
+          delete composedFeedbackTimersRef.current[itemId];
+        }, 3200);
+      }
+    },
+    []
+  );
+
+  const saveBlockTranslation = useCallback(
+    (itemId: string, blockIndex: number, nextTranslated: string) => {
+      setImageItems((prev) =>
+        prev.map((it) => {
+          if (it.id !== itemId || !it.result) return it;
+          const nextBlocks = it.result.blocks.map((blk, idx) =>
+            idx === blockIndex ? { ...blk, translated: nextTranslated } : blk
+          );
+          return { ...it, result: { ...it.result, blocks: nextBlocks } };
+        })
+      );
+      setZoomModalItem((prev) => {
+        if (!prev || prev.id !== itemId || !prev.result) return prev;
+        const nextBlocks = prev.result.blocks.map((blk, idx) =>
+          idx === blockIndex ? { ...blk, translated: nextTranslated } : blk
+        );
+        return { ...prev, result: { ...prev.result, blocks: nextBlocks } };
+      });
+      setEditingBlock(null);
+    },
+    []
+  );
+
+  const handleDownloadComposedImage = useCallback(
+    async (item: ImageQueueItem, mode: 'overlay' | 'original' | 'bilingual' | 'text') => {
+      if (!item.result) return;
+      const composeMode: 'overlay' | 'bilingual' = mode === 'bilingual' ? 'bilingual' : 'overlay';
+      setItemComposedFeedback(item.id, {
+        action: 'download',
+        status: 'busy',
+        message: '正在合成高清译文图…',
+      });
+      try {
+        const dataUrl = await composeTranslatedImageDataUrl(
+          { dataUrl: item.dataUrl, result: item.result },
+          composeMode
+        );
+        if (tauriService.isTauri()) {
+          const savedPath = await tauriService.cmdSaveComposedImage(dataUrl);
+          setItemComposedFeedback(item.id, {
+            action: 'download',
+            status: 'success',
+            message: savedPath ? `已保存：${savedPath}` : '已保存高清译文图',
+          });
+        } else {
+          const baseName = (item.name || 'translated').replace(/\.[^.]+$/, '');
+          const link = document.createElement('a');
+          link.href = dataUrl;
+          link.download = `${baseName}_translated_${composeMode}.png`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          setItemComposedFeedback(item.id, {
+            action: 'download',
+            status: 'success',
+            message: '已下载高清译文图 PNG',
+          });
+        }
+      } catch (err) {
+        console.error('Download composed translated image failed:', err);
+        setItemComposedFeedback(item.id, {
+          action: 'download',
+          status: 'error',
+          message: `导出失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    },
+    [setItemComposedFeedback]
+  );
+
+  const handleCopyComposedImage = useCallback(
+    async (item: ImageQueueItem, mode: 'overlay' | 'original' | 'bilingual' | 'text') => {
+      if (!item.result) return;
+      const composeMode: 'overlay' | 'bilingual' = mode === 'bilingual' ? 'bilingual' : 'overlay';
+      setItemComposedFeedback(item.id, {
+        action: 'copy',
+        status: 'busy',
+        message: '正在复制高清译文图…',
+      });
+      try {
+        const dataUrl = await composeTranslatedImageDataUrl(
+          { dataUrl: item.dataUrl, result: item.result },
+          composeMode
+        );
+        if (tauriService.isTauri()) {
+          const ok = await tauriService.cmdCopyComposedImage(dataUrl);
+          if (!ok) {
+            throw new Error('系统剪贴板写入返回失败');
+          }
+          setItemComposedFeedback(item.id, {
+            action: 'copy',
+            status: 'success',
+            message: '已复制译文图到剪贴板',
+          });
+        } else {
+          const clip = navigator.clipboard as Clipboard & {
+            write?: (data: ClipboardItem[]) => Promise<void>;
+          };
+          if (typeof ClipboardItem === 'undefined' || !clip || typeof clip.write !== 'function') {
+            throw new Error('当前浏览器环境不支持直接复制图片，请点击下载保存');
+          }
+          const blob = dataUrlToBlob(dataUrl);
+          await clip.write([new ClipboardItem({ 'image/png': blob })]);
+          setItemComposedFeedback(item.id, {
+            action: 'copy',
+            status: 'success',
+            message: '已复制译文图到剪贴板',
+          });
+        }
+      } catch (err) {
+        console.error('Copy composed translated image failed:', err);
+        setItemComposedFeedback(item.id, {
+          action: 'copy',
+          status: 'error',
+          message: `复制失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    },
+    [setItemComposedFeedback]
+  );
 
   /** 把当前译文贴图到桌面（统一置顶小窗，与快捷贴图完全同源） */
   const handlePinTranslation = () => {
@@ -2172,7 +2612,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       const mod = e.ctrlKey || e.metaKey;
       if (!mod || e.altKey) return;
 
-      // Ctrl+Enter / Meta+Enter：跳过防抖立即强制重译
+      // Ctrl+Enter / Meta+Enter：跳过防抖与缓存立即强制重译
       if (!e.shiftKey && e.key === 'Enter') {
         if (sourceText.trim()) {
           e.preventDefault();
@@ -2180,7 +2620,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             clearTimeout(debounceTimerRef.current);
             debounceTimerRef.current = null;
           }
-          void performTranslation(sourceText, sourceLang, targetLang);
+          void performTranslation(sourceText, sourceLang, targetLang, { bypassCache: true });
         }
         return;
       }
@@ -2582,7 +3022,57 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                      {item.result && item.result.blocks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="download-translated-image-btn"
+                            disabled={composedFeedback[item.id]?.status === 'busy'}
+                            onClick={() => void handleDownloadComposedImage(item, imageViewMode)}
+                            className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium border transition cursor-pointer disabled:opacity-60 ${
+                              composedFeedback[item.id]?.action === 'download' && composedFeedback[item.id]?.status === 'success'
+                                ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                                : isLight
+                                ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                                : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-200'
+                            }`}
+                            title="合成并下载原分辨率译文图 PNG"
+                          >
+                            <Download className="h-3 w-3 text-sky-500" />
+                            <span>
+                              {composedFeedback[item.id]?.action === 'download' && composedFeedback[item.id]?.status === 'busy'
+                                ? '合成中…'
+                                : composedFeedback[item.id]?.action === 'download' && composedFeedback[item.id]?.status === 'success'
+                                ? '已保存'
+                                : '💾 下载译文图'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="copy-translated-image-btn"
+                            disabled={composedFeedback[item.id]?.status === 'busy'}
+                            onClick={() => void handleCopyComposedImage(item, imageViewMode)}
+                            className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium border transition cursor-pointer disabled:opacity-60 ${
+                              composedFeedback[item.id]?.action === 'copy' && composedFeedback[item.id]?.status === 'success'
+                                ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                                : isLight
+                                ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                                : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-200'
+                            }`}
+                            title="合成并一键复制译文图到剪贴板"
+                          >
+                            <Copy className="h-3 w-3 text-violet-500" />
+                            <span>
+                              {composedFeedback[item.id]?.action === 'copy' && composedFeedback[item.id]?.status === 'busy'
+                                ? '复制中…'
+                                : composedFeedback[item.id]?.action === 'copy' && composedFeedback[item.id]?.status === 'success'
+                                ? '已复制图'
+                                : '📋 复制译文图'}
+                            </span>
+                          </button>
+                        </>
+                      )}
                       {item.error && (
                         <button
                           type="button"
@@ -2606,6 +3096,20 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {composedFeedback[item.id] && composedFeedback[item.id].status !== 'busy' && (
+                    <div
+                      data-testid="composed-image-feedback"
+                      role="status"
+                      className={`mb-2 flex items-center gap-2 text-[11px] px-3 py-1.5 rounded-lg border ${
+                        composedFeedback[item.id].status === 'success'
+                          ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-rose-500/10 border-rose-400/30 text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">{composedFeedback[item.id].message}</span>
+                    </div>
+                  )}
 
                   {item.error && (
                     <div className="mb-2 flex items-center gap-2 text-[11px] px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/30 text-amber-500">
@@ -2664,8 +3168,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                           hoveredBlockKey={hoveredBlockKey}
                           onHoverBlock={setHoveredBlockKey}
                           onOpenZoom={(targetItem) => {
-                            setZoomModalItem(targetItem);
-                            setZoomModalMode(imageViewMode);
+                            openZoomModal(targetItem, imageViewMode);
                           }}
                           isModal={false}
                         />
@@ -2727,37 +3230,63 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                                   {tierInfo.label}
                                 </span>
                               </div>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (b.translated) {
-                                    navigator.clipboard.writeText(b.translated);
-                                    setCopiedBlockIndex(blockKey);
-                                    setTimeout(() => setCopiedBlockIndex((k) => (k === blockKey ? null : k)), 1500);
-                                  }
-                                }}
-                                className={`flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-md border transition cursor-pointer shrink-0 ${
-                                  isRowCopied
-                                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400 font-bold'
-                                    : isLight
-                                    ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-600 shadow-xs'
-                                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
-                                }`}
-                                title="复制单行译文"
-                              >
-                                {isRowCopied ? (
-                                  <>
-                                    <Check className="h-3 w-3 text-emerald-500" />
-                                    <span>已复制</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3 w-3" />
-                                    <span>复制</span>
-                                  </>
-                                )}
-                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid={`edit-image-block-${bi}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (editingBlock?.itemId === item.id && editingBlock.blockIndex === bi) {
+                                      setEditingBlock(null);
+                                    } else {
+                                      setEditingBlock({ itemId: item.id, blockIndex: bi });
+                                      setEditingBlockDraft(b.translated || b.original);
+                                    }
+                                  }}
+                                  className={`flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-md border transition cursor-pointer shrink-0 ${
+                                    editingBlock?.itemId === item.id && editingBlock.blockIndex === bi
+                                      ? 'bg-sky-500/15 border-sky-400/40 text-sky-600 dark:text-sky-400 font-bold'
+                                      : isLight
+                                      ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-600 shadow-xs'
+                                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                  }`}
+                                  title="行级内联精修此行译文"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  <span>✏️ 编辑</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (b.translated) {
+                                      navigator.clipboard.writeText(b.translated);
+                                      setCopiedBlockIndex(blockKey);
+                                      setTimeout(() => setCopiedBlockIndex((k) => (k === blockKey ? null : k)), 1500);
+                                    }
+                                  }}
+                                  className={`flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-md border transition cursor-pointer shrink-0 ${
+                                    isRowCopied
+                                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400 font-bold'
+                                      : isLight
+                                      ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-600 shadow-xs'
+                                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                  }`}
+                                  title="复制单行译文"
+                                >
+                                  {isRowCopied ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-500" />
+                                      <span>已复制</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>复制</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
                             </div>
 
                             {/* 原文：自然换行 */}
@@ -2769,13 +3298,62 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                               </p>
                             </div>
 
-                            {/* 译文：彻底取消截断，粗体自然折行呈现完整内容 */}
+                            {/* 译文：支持行级内联精修，保存后即时刷新左侧覆写与导出图 */}
                             <div>
-                              <p className={`text-xs font-bold break-words leading-relaxed select-text ${
-                                isLight ? 'text-slate-900' : 'text-zinc-100'
-                              }`}>
-                                {b.translated || b.original}
-                              </p>
+                              {editingBlock?.itemId === item.id && editingBlock.blockIndex === bi ? (
+                                <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    data-testid={`edit-image-block-input-${bi}`}
+                                    value={editingBlockDraft}
+                                    onChange={(e) => setEditingBlockDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        saveBlockTranslation(item.id, bi, editingBlockDraft);
+                                      } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setEditingBlock(null);
+                                      }
+                                    }}
+                                    className={`flex-1 min-w-0 px-2 py-1 rounded-lg border text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                                      isLight
+                                        ? 'bg-white border-sky-300 text-slate-900'
+                                        : 'bg-zinc-900/90 border-sky-400/50 text-zinc-100'
+                                    }`}
+                                    aria-label={`编辑第 ${bi + 1} 行译文`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => saveBlockTranslation(item.id, bi, editingBlockDraft)}
+                                    className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer shrink-0"
+                                    title="保存修改 (Enter)"
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingBlock(null)}
+                                    className={`px-1.5 py-1 rounded-lg text-[10px] font-medium border transition cursor-pointer shrink-0 ${
+                                      isLight
+                                        ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-600'
+                                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                    }`}
+                                    title="取消编辑 (Esc)"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <p className={`text-xs font-bold break-words leading-relaxed select-text ${
+                                  isLight ? 'text-slate-900' : 'text-zinc-100'
+                                }`}>
+                                  {b.translated || b.original}
+                                </p>
+                              )}
                             </div>
                           </div>
                         );
@@ -2946,6 +3524,36 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <Clipboard className="h-3.5 w-3.5" />
                 <span>粘贴</span>
               </button>
+              {sourceText.includes('\n') && (
+                <button
+                  type="button"
+                  data-testid="clean-linebreak-button"
+                  onClick={() => {
+                    const cleaned = cleanPdfLineBreaks(sourceText);
+                    if (cleaned === sourceText) {
+                      if (debounceTimerRef.current) {
+                        clearTimeout(debounceTimerRef.current);
+                        debounceTimerRef.current = null;
+                      }
+                      if (cleaned.trim()) {
+                        void performTranslation(cleaned, sourceLang, targetLang);
+                      }
+                    } else {
+                      immediateTranslateTextRef.current = cleaned;
+                      handleSourceTextChange(cleaned);
+                    }
+                  }}
+                  className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                    isLight
+                      ? 'hover:bg-amber-500/10 text-amber-700 hover:text-amber-900'
+                      : 'hover:bg-amber-500/15 text-amber-300 hover:text-amber-200'
+                  }`}
+                  title="智能净化 PDF/论文复制产生的硬换行，保留空行段落与列表并自动缝合英文断词连字符"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                  <span>去换行</span>
+                </button>
+              )}
               {sourceText && (
                 <button
                   type="button"
@@ -3334,7 +3942,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
             <button
               type="button"
-              onClick={() => performTranslation(sourceText, sourceLang, targetLang)}
+              onClick={() => performTranslation(sourceText, sourceLang, targetLang, { bypassCache: true })}
               className={`p-1.5 rounded-lg transition shrink-0 cursor-pointer ${
                 isLight ? 'hover:bg-slate-100 text-slate-700 hover:text-slate-900' : 'hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100'
               }`}
@@ -3482,6 +4090,88 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     );
                   }
 
+                  if (outputViewMode === 'bilingual') {
+                    const bilingualPairs = buildBilingualPairs(
+                      response?.original || sourceText,
+                      currentTranslationText
+                    );
+                    return (
+                      <div data-testid="bilingual-pairs-list" className="space-y-2.5">
+                        {bilingualPairs.map((pair, idx) => {
+                          const isPairCopied = copiedBilingualPairIdx === idx;
+                          return (
+                            <div
+                              key={idx}
+                              data-testid={`bilingual-pair-${idx}`}
+                              className={`group rounded-xl border p-2.5 transition-all duration-150 ${
+                                isLight
+                                  ? 'bg-slate-50/75 border-slate-200/80 hover:border-sky-300 hover:bg-sky-50/60'
+                                  : 'bg-white/[0.03] border-white/[0.08] hover:border-sky-400/40 hover:bg-sky-500/[0.08]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  {pair.source && (
+                                    <p
+                                      className={`text-xs leading-relaxed break-words select-text ${
+                                        isLight ? 'text-slate-500' : 'text-zinc-400'
+                                      }`}
+                                    >
+                                      {pair.source}
+                                    </p>
+                                  )}
+                                  {pair.translated && (
+                                    <p
+                                      className={`text-sm font-medium leading-relaxed break-words select-text ${
+                                        isLight ? 'text-slate-900' : 'text-zinc-100'
+                                      }`}
+                                    >
+                                      {pair.translated}
+                                    </p>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  data-testid={`copy-bilingual-pair-${idx}`}
+                                  onClick={() => {
+                                    const copyText = pair.translated || pair.source;
+                                    if (!copyText) return;
+                                    navigator.clipboard?.writeText?.(copyText);
+                                    setCopiedBilingualPairIdx(idx);
+                                    setTimeout(
+                                      () => setCopiedBilingualPairIdx((cur) => (cur === idx ? null : cur)),
+                                      1500
+                                    );
+                                  }}
+                                  className={`flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer shrink-0 ${
+                                    isPairCopied
+                                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                                      : isLight
+                                      ? 'bg-white/90 hover:bg-slate-100 border-slate-200 text-slate-600 opacity-75 group-hover:opacity-100'
+                                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300 opacity-75 group-hover:opacity-100'
+                                  }`}
+                                  title="复制该段译文"
+                                >
+                                  {isPairCopied ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-500" />
+                                      <span>已复制</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>复制</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  }
+
                   return (
                     <p
                       className={`font-medium whitespace-pre-wrap selection:bg-blue-600 selection:text-white transition-all ${
@@ -3548,6 +4238,25 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                         <span>复制译文</span>
                       </>
                     )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="bilingual-view-toggle"
+                    onClick={() =>
+                      setOutputViewMode((prev) => (prev === 'bilingual' ? 'translation' : 'bilingual'))
+                    }
+                    className={`lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 ${
+                      outputViewMode === 'bilingual'
+                        ? isLight
+                          ? 'bg-sky-500/15 border-sky-400/50 text-sky-700 font-semibold'
+                          : 'bg-sky-500/20 border-sky-400/50 text-sky-300 font-semibold'
+                        : ''
+                    }`}
+                    title={outputViewMode === 'bilingual' ? '切换为纯译文视图' : '切换为逐段/逐句双语对照视图'}
+                  >
+                    <BookOpen className="h-3.5 w-3.5" />
+                    <span>{outputViewMode === 'bilingual' ? '双语对照' : '纯译文'}</span>
                   </button>
 
                   <button
@@ -4118,8 +4827,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       {/* 高清大图与原位覆写/双语预览模态框 */}
       {zoomModalItem && (
         <div
+          data-testid="image-zoom-modal"
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150"
-          onClick={() => setZoomModalItem(null)}
+          onClick={closeZoomModal}
         >
           <div
             className={`relative flex flex-col w-full max-w-5xl max-h-[90vh] rounded-2xl border shadow-2xl overflow-hidden ${
@@ -4141,7 +4851,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               </div>
 
               {/* 控制按钮组 */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap justify-end">
                 {/* 视图模式切换：覆写 / 双语 / 原图 */}
                 <div className={`flex items-center rounded-lg p-0.5 border ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-white/5 border-white/10'}`}>
                   <button
@@ -4198,32 +4908,149 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   </button>
                 </div>
 
-                {/* 复制整篇译文 */}
+                {/* 缩放控制组 (- / 100% / +) 与按住对比原图 */}
+                {zoomModalMode !== 'text' && (
+                  <>
+                    <div className={`flex items-center rounded-lg p-0.5 border ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-white/5 border-white/10'}`}>
+                      <button
+                        type="button"
+                        data-testid="zoom-out-btn"
+                        onClick={() => setZoomScale((s) => clampZoomScale(s - 0.25))}
+                        disabled={zoomScale <= 0.5}
+                        className={`p-1 rounded-md transition cursor-pointer disabled:opacity-40 ${
+                          isLight ? 'text-slate-600 hover:bg-white hover:text-slate-900' : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                        title="缩小 (最小 50%)"
+                      >
+                        <ZoomOut className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="zoom-reset-btn"
+                        onClick={() => setZoomScale(1.0)}
+                        className={`px-1.5 py-0.5 rounded-md text-[11px] font-mono font-semibold transition cursor-pointer ${
+                          isLight ? 'text-slate-700 hover:bg-white' : 'text-zinc-200 hover:bg-white/10'
+                        }`}
+                        title="重置缩放至 100%（亦支持 Ctrl+滚轮缩放）"
+                      >
+                        {Math.round(zoomScale * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="zoom-in-btn"
+                        onClick={() => setZoomScale((s) => clampZoomScale(s + 0.25))}
+                        disabled={zoomScale >= 3.0}
+                        className={`p-1 rounded-md transition cursor-pointer disabled:opacity-40 ${
+                          isLight ? 'text-slate-600 hover:bg-white hover:text-slate-900' : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                        title="放大 (最大 300%)"
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid="zoom-hold-original-btn"
+                      onPointerDown={() => setZoomHoldOriginal(true)}
+                      onMouseDown={() => setZoomHoldOriginal(true)}
+                      onPointerUp={() => setZoomHoldOriginal(false)}
+                      onMouseUp={() => setZoomHoldOriginal(false)}
+                      onPointerLeave={() => setZoomHoldOriginal(false)}
+                      onMouseLeave={() => setZoomHoldOriginal(false)}
+                      onPointerCancel={() => setZoomHoldOriginal(false)}
+                      onBlur={() => setZoomHoldOriginal(false)}
+                      className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer select-none ${
+                        zoomHoldOriginal
+                          ? 'bg-sky-500 text-white border-sky-500 shadow-sm'
+                          : isLight
+                          ? 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                          : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
+                      }`}
+                      title="按住临时切换展示原图，松开恢复译文"
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>👁️ 按住对比原图</span>
+                    </button>
+                  </>
+                )}
+
+                {/* 高清合成译文图下载 & 一键复制 */}
                 {zoomModalItem.result && (zoomModalItem.result.blocks?.length || 0) > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const full = (zoomModalItem.result?.blocks || []).map((b) => b.translated).join('\n\n');
-                      if (full) {
-                        navigator.clipboard.writeText(full);
-                        setZoomModalCopied(true);
-                        setTimeout(() => setZoomModalCopied(false), 1500);
-                      }
-                    }}
-                    className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer ${
-                      isLight ? 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200' : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
-                    }`}
-                    title="复制整张图片所有译文"
-                  >
-                    {zoomModalCopied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                    <span>{zoomModalCopied ? '已复制' : '复制译文'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      data-testid="download-translated-image-btn"
+                      disabled={composedFeedback[zoomModalItem.id]?.status === 'busy'}
+                      onClick={() => void handleDownloadComposedImage(zoomModalItem, zoomModalMode)}
+                      className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer disabled:opacity-60 ${
+                        composedFeedback[zoomModalItem.id]?.action === 'download' && composedFeedback[zoomModalItem.id]?.status === 'success'
+                          ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                          : isLight
+                          ? 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                          : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
+                      }`}
+                      title="合成并下载原分辨率译文图 PNG"
+                    >
+                      <Download className="h-3 w-3 text-sky-500" />
+                      <span>
+                        {composedFeedback[zoomModalItem.id]?.action === 'download' && composedFeedback[zoomModalItem.id]?.status === 'busy'
+                          ? '合成中…'
+                          : composedFeedback[zoomModalItem.id]?.action === 'download' && composedFeedback[zoomModalItem.id]?.status === 'success'
+                          ? '已保存'
+                          : '💾 下载译文图'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="copy-translated-image-btn"
+                      disabled={composedFeedback[zoomModalItem.id]?.status === 'busy'}
+                      onClick={() => void handleCopyComposedImage(zoomModalItem, zoomModalMode)}
+                      className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer disabled:opacity-60 ${
+                        composedFeedback[zoomModalItem.id]?.action === 'copy' && composedFeedback[zoomModalItem.id]?.status === 'success'
+                          ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                          : isLight
+                          ? 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                          : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
+                      }`}
+                      title="合成并一键复制译文图到剪贴板"
+                    >
+                      <Copy className="h-3 w-3 text-violet-500" />
+                      <span>
+                        {composedFeedback[zoomModalItem.id]?.action === 'copy' && composedFeedback[zoomModalItem.id]?.status === 'busy'
+                          ? '复制中…'
+                          : composedFeedback[zoomModalItem.id]?.action === 'copy' && composedFeedback[zoomModalItem.id]?.status === 'success'
+                          ? '已复制图'
+                          : '📋 复制译文图'}
+                      </span>
+                    </button>
+
+                    {/* 复制整篇译文 */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const full = (zoomModalItem.result?.blocks || []).map((b) => b.translated).join('\n\n');
+                        if (full) {
+                          navigator.clipboard.writeText(full);
+                          setZoomModalCopied(true);
+                          setTimeout(() => setZoomModalCopied(false), 1500);
+                        }
+                      }}
+                      className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer ${
+                        isLight ? 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200' : 'bg-white/5 hover:bg-white/10 text-zinc-200 border-white/10'
+                      }`}
+                      title="复制整张图片所有译文"
+                    >
+                      {zoomModalCopied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      <span>{zoomModalCopied ? '已复制' : '复制译文'}</span>
+                    </button>
+                  </>
                 )}
 
                 {/* 关闭大图 */}
                 <button
                   type="button"
-                  onClick={() => setZoomModalItem(null)}
+                  onClick={closeZoomModal}
                   className={`p-1.5 rounded-lg transition cursor-pointer ${
                     isLight ? 'text-slate-400 hover:text-slate-700 hover:bg-slate-100' : 'text-zinc-400 hover:text-white hover:bg-white/10'
                   }`}
@@ -4234,8 +5061,31 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               </div>
             </div>
 
-            {/* 大图内容展示区 (支持等比缩放、可上下滚动，纯文模式下通读文章) */}
-            <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-slate-900/5 dark:bg-black/30">
+            {composedFeedback[zoomModalItem.id] && composedFeedback[zoomModalItem.id].status !== 'busy' && (
+              <div
+                role="status"
+                className={`px-4 py-1.5 text-[11px] border-b ${
+                  composedFeedback[zoomModalItem.id].status === 'success'
+                    ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-rose-500/10 border-rose-400/25 text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {composedFeedback[zoomModalItem.id].message}
+              </div>
+            )}
+
+            {/* 大图内容展示区 (支持 Ctrl+滚轮/按钮等比缩放、按住对比原图，纯文模式下通读文章) */}
+            <div
+              data-testid="zoom-modal-viewport"
+              onWheel={(e) => {
+                if ((e.ctrlKey || e.metaKey) && zoomModalMode !== 'text') {
+                  e.preventDefault();
+                  const delta = e.deltaY < 0 ? 0.15 : -0.15;
+                  setZoomScale((prev) => clampZoomScale(prev + delta));
+                }
+              }}
+              className="flex-1 overflow-auto p-4 flex items-center justify-center bg-slate-900/5 dark:bg-black/30"
+            >
               {zoomModalMode === 'text' ? (
                 <div className={`w-full max-w-3xl p-5 rounded-2xl border shadow-lg space-y-3 ${
                   isLight ? 'bg-white border-slate-200 text-slate-800' : 'bg-zinc-800 border-white/10 text-zinc-100'
@@ -4296,10 +5146,14 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="relative w-full max-w-4xl mx-auto rounded-xl overflow-hidden shadow-md">
+                <div
+                  data-testid="zoom-modal-stage"
+                  className="relative w-full max-w-4xl mx-auto rounded-xl overflow-hidden shadow-md transition-transform duration-150"
+                  style={{ transform: `scale(${zoomScale})`, transformOrigin: 'center top' }}
+                >
                   <ImageTranslateCardViewer
                     item={zoomModalItem}
-                    viewMode={zoomModalMode}
+                    viewMode={zoomHoldOriginal ? 'original' : zoomModalMode}
                     isLight={isLight}
                     copiedBlockIndex={copiedBlockIndex}
                     onCopyBlock={(key, text) => {
