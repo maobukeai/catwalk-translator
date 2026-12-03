@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "check": "tsc --noEmit",
     "tauri": "tauri",
-    "test": "vitest run",
+    "test": "node ./node_modules/vitest/vitest.mjs run",
     "release:bump": "python ../scripts/bump_version.py"
   },
   "engines": {

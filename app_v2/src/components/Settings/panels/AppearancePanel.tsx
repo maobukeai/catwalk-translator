@@ -52,6 +52,11 @@ export const AppearancePanel: React.FC = () => {
 
   const appearance = settings.appearance || DEFAULT_APPEARANCE_FALLBACK;
   void setAppearance;
+  const enableTransparency = appearance.enableTransparency ?? true;
+  const windowOpacity = appearance.windowOpacity ?? 85;
+  const previewAlpha = enableTransparency
+    ? Math.max(0.4, Math.min(1, windowOpacity / 100))
+    : 1;
   const activeTheme = (appearance.theme as string) === 'fluent-dark' ? 'dark' : (appearance.theme || 'system');
   const themeSlider = useSlidingIndicator<HTMLDivElement>(activeTheme, [isLight]);
   const fontFamilySlider = useSlidingIndicator<HTMLDivElement>(appearance.fontFamily || 'system', [isLight]);
@@ -112,6 +117,14 @@ export const AppearancePanel: React.FC = () => {
                   }`}>
                     磨砂: {(appearance.enableBlur ?? true) ? `${appearance.blurAmount ?? 24}px` : '禁用'}
                   </span>
+                  <span
+                    data-testid="appearance-opacity-badge"
+                    className={`px-2 py-0.5 rounded-full font-semibold border shadow-xs ${
+                      isLight ? 'bg-cyan-100 text-cyan-800 border-cyan-300' : 'bg-cyan-500/20 text-cyan-300 border-cyan-400/30'
+                    }`}
+                  >
+                    透明度: {enableTransparency ? `${windowOpacity}%` : '实底'}
+                  </span>
                 </div>
               </div>
 
@@ -150,6 +163,7 @@ export const AppearancePanel: React.FC = () => {
 
                 {/* 顶层：划词与对译磨砂玻璃悬浮卡片 (紧凑单行/双行横向) */}
                 <div
+                  data-testid="appearance-preview-card"
                   className={`relative z-10 w-full max-w-xl overflow-hidden rounded-lg px-3 py-1.5 sm:py-2 border flex items-center justify-between gap-3 shadow-md ${
                     isLight
                       ? 'text-slate-900 border-white/80 shadow-slate-900/10'
@@ -157,12 +171,8 @@ export const AppearancePanel: React.FC = () => {
                   }`}
                   style={{
                     backgroundColor: isLight
-                      ? (appearance.enableBlur ?? true)
-                        ? `rgba(255, 255, 255, ${(0.28 + ((appearance.blurAmount ?? 24) / 40) * 0.36).toFixed(3)})`
-                        : 'rgba(255, 255, 255, 0.92)'
-                      : (appearance.enableBlur ?? true)
-                        ? `rgba(15, 18, 26, ${(0.30 + ((appearance.blurAmount ?? 24) / 40) * 0.36).toFixed(3)})`
-                        : 'rgba(15, 18, 26, 0.94)',
+                      ? `rgba(255, 255, 255, ${previewAlpha.toFixed(2)})`
+                      : `rgba(15, 18, 26, ${previewAlpha.toFixed(2)})`,
                     backdropFilter: (appearance.enableBlur ?? true) ? `blur(${appearance.blurAmount ?? 24}px) saturate(160%)` : 'none',
                     WebkitBackdropFilter: (appearance.enableBlur ?? true) ? `blur(${appearance.blurAmount ?? 24}px) saturate(160%)` : 'none',
                     fontFamily:
@@ -298,6 +308,58 @@ export const AppearancePanel: React.FC = () => {
                   </div>
                 </div>
               )}
+
+              {/* 窗口透明背景与不透明度控制 */}
+              <div className="flex items-center justify-between pt-2">
+                <div>
+                  <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>开启窗口透明背景</div>
+                  <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
+                    关闭后窗口将切换为不透明实底，适合高对比度阅读或远程桌面环境
+                  </div>
+                </div>
+
+                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    aria-label="开启窗口透明背景"
+                    data-testid="window-transparency-toggle"
+                    checked={enableTransparency}
+                    onChange={(e) => setEnableTransparency(e.target.checked)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-9 h-5 bg-slate-300 dark:bg-zinc-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"></div>
+                </label>
+              </div>
+
+              <div
+                className={`lg-inset space-y-2 p-3.5 rounded-xl transition-all ${
+                  isLight ? 'text-slate-900' : 'text-zinc-300'
+                } ${enableTransparency ? '' : 'opacity-55'}`}
+              >
+                <div className="flex justify-between text-xs">
+                  <span className="font-semibold">窗口背景不透明度 (Window Opacity)</span>
+                  <span className={`font-mono font-bold ${isLight ? 'text-cyan-700' : 'text-cyan-400'}`}>
+                    {enableTransparency ? `${windowOpacity}%` : '实底 (100%)'}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="40"
+                  max="100"
+                  step="5"
+                  aria-label="窗口背景不透明度"
+                  data-testid="window-opacity-slider"
+                  disabled={!enableTransparency}
+                  value={windowOpacity}
+                  onChange={(e) => setWindowOpacity(Number(e.target.value))}
+                  className="w-full h-1.5 bg-zinc-300 dark:bg-zinc-800 rounded-lg appearance-none cursor-pointer disabled:cursor-not-allowed accent-blue-600"
+                />
+                <div className={`flex justify-between text-[10px] pt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
+                  <span>40% (高透视)</span>
+                  <span>85% (默认推荐)</span>
+                  <span>100% (实底不透)</span>
+                </div>
+              </div>
             </div>
 
             {/* 4. Font Family Selector (2D Sliding Card Highlight) */}
