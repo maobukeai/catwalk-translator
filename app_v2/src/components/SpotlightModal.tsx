@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
-import { Volume2, Star, Copy, X, Sparkles, Layers, Check, Clock, Search, Pin, ArrowUpRight, Clipboard } from "lucide-react";
+import { Volume2, Star, Copy, X, Sparkles, Layers, Check, Clock, Search, Pin, ArrowUpRight, Clipboard, Calculator, Trash2 } from "lucide-react";
 import {
   cmdQueryText,
   cmdGetHistory,
@@ -20,12 +20,362 @@ interface SpotlightModalProps {
   settings: AppSettings;
 }
 
+export const SPOTLIGHT_RECENT_STORAGE_KEY = "catwalk_spotlight_recent_v1";
+const SPOTLIGHT_RECENT_MAX = 8;
+
 const SPOTLIGHT_FALLBACK_TERMS = [
   "Principled BSDF",
   "Subsurface Scattering",
   "Lumen",
   "Roughness",
 ];
+
+export interface SpotlightQuickCalcResult {
+  kind: "math" | "radix" | "unit";
+  label: string;
+  expression: string;
+  value: string;
+  detail?: string;
+}
+
+function formatCalcNumber(num: number, maxDecimals = 6): string {
+  if (!Number.isFinite(num)) return "";
+  const normalized = Math.abs(num) < 1e-12 ? 0 : num;
+  const fixed = normalized.toFixed(maxDecimals);
+  return fixed.replace(/\.?0+$/, "");
+}
+
+type CalcToken =
+  | { type: "num"; value: number }
+  | { type: "op"; value: "+" | "-" | "*" | "/" | "%" }
+  | { type: "lparen" }
+  | { type: "rparen" };
+
+function tokenizeArithmetic(input: string): CalcToken[] | null {
+  const tokens: CalcToken[] = [];
+  let i = 0;
+  let hasBinaryOp = false;
+  while (i < input.length) {
+    const ch = input[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ type: "lparen" });
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ type: "rparen" });
+      i++;
+      continue;
+    }
+    if (ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" || ch === "×" || ch === "÷") {
+      const normalizedOp: "+" | "-" | "*" | "/" | "%" =
+        ch === "×" ? "*" : ch === "÷" ? "/" : ch;
+      if (tokens.length > 0 && tokens[tokens.length - 1].type !== "lparen" && tokens[tokens.length - 1].type !== "op") {
+        hasBinaryOp = true;
+      }
+      tokens.push({ type: "op", value: normalizedOp });
+      i++;
+      continue;
+    }
+    if ((ch >= "0" && ch <= "9") || ch === ".") {
+      let numStr = "";
+      let dotCount = 0;
+      while (i < input.length && ((input[i] >= "0" && input[i] <= "9") || input[i] === ".")) {
+        if (input[i] === ".") dotCount++;
+        if (dotCount > 1) return null;
+        numStr += input[i++];
+      }
+      if (numStr === ".") return null;
+      const val = Number(numStr);
+      if (!Number.isFinite(val)) return null;
+      tokens.push({ type: "num", value: val });
+      continue;
+    }
+    return null;
+  }
+  if (!hasBinaryOp || tokens.length < 3) return null;
+  return tokens;
+}
+
+function parseArithmeticExpression(input: string): number | null {
+  if (input.length > 120) return null;
+  const tokens = tokenizeArithmetic(input);
+  if (!tokens) return null;
+  let pos = 0;
+  let depth = 0;
+
+  const peek = (): CalcToken | undefined => tokens[pos];
+
+  const parsePrimary = (): number | null => {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.type === "num") {
+      pos++;
+      return tok.value;
+    }
+    if (tok.type === "lparen") {
+      if (++depth > 32) return null;
+      pos++;
+      const inner = parseExpr();
+      const closeTok = peek();
+      if (inner === null || !closeTok || closeTok.type !== "rparen") return null;
+      pos++;
+      depth--;
+      return inner;
+    }
+    return null;
+  };
+
+  const parseUnary = (): number | null => {
+    const tok = peek();
+    if (tok && tok.type === "op" && (tok.value === "+" || tok.value === "-")) {
+      if (++depth > 32) return null;
+      pos++;
+      const operand = parseUnary();
+      depth--;
+      if (operand === null) return null;
+      return tok.value === "-" ? -operand : operand;
+    }
+    return parsePrimary();
+  };
+
+  const parseTerm = (): number | null => {
+    let left = parseUnary();
+    if (left === null) return null;
+    while (pos < tokens.length) {
+      const tok = peek();
+      if (!tok || tok.type !== "op" || (tok.value !== "*" && tok.value !== "/" && tok.value !== "%")) {
+        break;
+      }
+      pos++;
+      const right = parseUnary();
+      if (right === null) return null;
+      if (tok.value === "*") {
+        left = left * right;
+      } else if (tok.value === "/") {
+        if (right === 0) return null;
+        left = left / right;
+      } else {
+        if (right === 0) return null;
+        left = left % right;
+      }
+      if (!Number.isFinite(left)) return null;
+    }
+    return left;
+  };
+
+  const parseExpr = (): number | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (pos < tokens.length) {
+      const tok = peek();
+      if (!tok || tok.type !== "op" || (tok.value !== "+" && tok.value !== "-")) {
+        break;
+      }
+      pos++;
+      const right = parseTerm();
+      if (right === null) return null;
+      left = tok.value === "+" ? left + right : left - right;
+      if (!Number.isFinite(left)) return null;
+    }
+    return left;
+  };
+
+  const value = parseExpr();
+  if (value === null || pos !== tokens.length || !Number.isFinite(value)) return null;
+  return value;
+}
+
+function parseRadixInt(raw: string): { value: number; base: 2 | 8 | 10 | 16 } | null {
+  const s = raw.trim().toLowerCase();
+  if (/^0x[0-9a-f]+$/.test(s)) {
+    const v = parseInt(s.slice(2), 16);
+    return Number.isSafeInteger(v) ? { value: v, base: 16 } : null;
+  }
+  if (/^0b[01]+$/.test(s)) {
+    const v = parseInt(s.slice(2), 2);
+    return Number.isSafeInteger(v) ? { value: v, base: 2 } : null;
+  }
+  if (/^0o[0-7]+$/.test(s)) {
+    const v = parseInt(s.slice(2), 8);
+    return Number.isSafeInteger(v) ? { value: v, base: 8 } : null;
+  }
+  if (/^\d+$/.test(s)) {
+    const v = parseInt(s, 10);
+    return Number.isSafeInteger(v) ? { value: v, base: 10 } : null;
+  }
+  return null;
+}
+
+const UNIT_DEFINITIONS: Record<
+  string,
+  { group: "css" | "angle" | "length"; factor: number; canonical: string; attachUnit?: boolean }
+> = {
+  px: { group: "css", factor: 1, canonical: "px", attachUnit: true },
+  rem: { group: "css", factor: 16, canonical: "rem", attachUnit: true },
+  em: { group: "css", factor: 16, canonical: "em", attachUnit: true },
+  pt: { group: "css", factor: 4 / 3, canonical: "pt", attachUnit: true },
+  deg: { group: "angle", factor: 1, canonical: "deg" },
+  degree: { group: "angle", factor: 1, canonical: "deg" },
+  degrees: { group: "angle", factor: 1, canonical: "deg" },
+  rad: { group: "angle", factor: 180 / Math.PI, canonical: "rad" },
+  radian: { group: "angle", factor: 180 / Math.PI, canonical: "rad" },
+  radians: { group: "angle", factor: 180 / Math.PI, canonical: "rad" },
+  turn: { group: "angle", factor: 360, canonical: "turn" },
+  turns: { group: "angle", factor: 360, canonical: "turn" },
+  mm: { group: "length", factor: 1, canonical: "mm" },
+  cm: { group: "length", factor: 10, canonical: "cm" },
+  m: { group: "length", factor: 1000, canonical: "m" },
+  meter: { group: "length", factor: 1000, canonical: "m" },
+  meters: { group: "length", factor: 1000, canonical: "m" },
+  km: { group: "length", factor: 1_000_000, canonical: "km" },
+  in: { group: "length", factor: 25.4, canonical: "in" },
+  inch: { group: "length", factor: 25.4, canonical: "in" },
+  inches: { group: "length", factor: 25.4, canonical: "in" },
+  ft: { group: "length", factor: 304.8, canonical: "ft" },
+  foot: { group: "length", factor: 304.8, canonical: "ft" },
+  feet: { group: "length", factor: 304.8, canonical: "ft" },
+};
+
+export function evaluateSpotlightQuickCalc(rawInput: string): SpotlightQuickCalcResult | null {
+  const input = rawInput.trim();
+  if (!input || input.length > 120) return null;
+
+  // 1. 进制直出：0xff / 0b1010 / 0o755 -> 十进制
+  if (/^0[xbo][0-9a-f]+$/i.test(input)) {
+    const parsed = parseRadixInt(input);
+    if (!parsed) return null;
+    const dec = String(parsed.value);
+    const hex = `0x${parsed.value.toString(16).toUpperCase()}`;
+    const bin = `0b${parsed.value.toString(2)}`;
+    const oct = `0o${parsed.value.toString(8)}`;
+    const extras = [
+      parsed.base !== 16 ? `HEX ${hex}` : null,
+      parsed.base !== 2 ? `BIN ${bin}` : null,
+      parsed.base !== 8 ? `OCT ${oct}` : null,
+    ].filter(Boolean);
+    return {
+      kind: "radix",
+      label: "进制换算",
+      expression: input,
+      value: dec,
+      detail: extras.join(" · "),
+    };
+  }
+
+  // 2. 显式进制转换：255 in hex / 255 to bin / 0xff in dec
+  const radixMatch = input.match(/^((?:0[xbo])?[0-9a-f]+)\s+(?:in|to|->)\s+(hex|dec|bin|oct)$/i);
+  if (radixMatch) {
+    const parsed = parseRadixInt(radixMatch[1]);
+    if (!parsed) return null;
+    const target = radixMatch[2].toLowerCase();
+    let value = "";
+    if (target === "hex") value = `0x${parsed.value.toString(16).toUpperCase()}`;
+    else if (target === "bin") value = `0b${parsed.value.toString(2)}`;
+    else if (target === "oct") value = `0o${parsed.value.toString(8)}`;
+    else value = String(parsed.value);
+    return {
+      kind: "radix",
+      label: "进制换算",
+      expression: `${radixMatch[1]} → ${target.toUpperCase()}`,
+      value,
+      detail: `DEC ${parsed.value} · HEX 0x${parsed.value.toString(16).toUpperCase()}`,
+    };
+  }
+
+  // 3. CSS / 3D 单位换算：24px to rem / 90deg to rad / 100cm to inch
+  const unitMatch = input.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-zA-Z]+)\s+(?:to|in|->)\s+([a-zA-Z]+)$/i);
+  if (unitMatch) {
+    const num = Number(unitMatch[1]);
+    const fromDef = UNIT_DEFINITIONS[unitMatch[2].toLowerCase()];
+    const toDef = UNIT_DEFINITIONS[unitMatch[3].toLowerCase()];
+    if (Number.isFinite(num) && fromDef && toDef && fromDef.group === toDef.group && fromDef.canonical !== toDef.canonical) {
+      const converted = (num * fromDef.factor) / toDef.factor;
+      const decimals =
+        fromDef.group === "angle"
+          ? 4
+          : fromDef.group === "length"
+            ? Math.abs(converted) >= 1
+              ? 2
+              : 4
+            : 4;
+      const formattedNum = formatCalcNumber(converted, decimals);
+      const formattedVal = toDef.attachUnit
+        ? `${formattedNum}${toDef.canonical}`
+        : `${formattedNum} ${toDef.canonical}`;
+      const detail =
+        fromDef.group === "css"
+          ? "CSS 基准 1rem = 16px"
+          : fromDef.group === "angle"
+            ? "3D 弧度/角度换算"
+            : "物理/3D 尺度换算";
+      return {
+        kind: "unit",
+        label: "单位换算",
+        expression: `${unitMatch[1]}${fromDef.canonical} → ${toDef.canonical}`,
+        value: formattedVal,
+        detail,
+      };
+    }
+  }
+
+  // 4. 递归下降四则浮点算式：1920/16*9 / 2048*0.75 / (100+20)%7
+  const mathVal = parseArithmeticExpression(input);
+  if (mathVal !== null) {
+    return {
+      kind: "math",
+      label: "算式计算",
+      expression: input,
+      value: formatCalcNumber(mathVal, 6),
+      detail: Number.isInteger(mathVal) && mathVal >= 0 && mathVal <= 0xffffff
+        ? `HEX 0x${mathVal.toString(16).toUpperCase()}`
+        : undefined,
+    };
+  }
+
+  return null;
+}
+
+function readPersistedSpotlightRecent(): string[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(SPOTLIGHT_RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+      if (out.length >= SPOTLIGHT_RECENT_MAX) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writePersistedSpotlightRecent(items: string[]): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (items.length === 0) {
+      localStorage.removeItem(SPOTLIGHT_RECENT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SPOTLIGHT_RECENT_STORAGE_KEY, JSON.stringify(items.slice(0, SPOTLIGHT_RECENT_MAX)));
+    }
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
 
 const SPOTLIGHT_LRU_MAX = 60;
 const spotlightLookupCache = new Map<string, TextQueryResponse>();
@@ -81,16 +431,23 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
   const [error, setError] = useState("");
   const [result, setResult] = useState<TextQueryResponse | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [calcCopied, setCalcCopied] = useState(false);
   const [isFavorite, setIsFavorite] = useState(false);
   const [starAnimKey, setStarAnimKey] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [recentTerms, setRecentTerms] = useState<string[]>([]);
+  const [savedRecentTerms, setSavedRecentTerms] = useState<string[]>(() => readPersistedSpotlightRecent());
   const [clipboardText, setClipboardText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
 
   const { isLight } = useAppTheme();
   const activeLlm = useMemo(() => resolveSpotlightLlm(settings), [settings]);
+  const quickCalcResult = useMemo(() => evaluateSpotlightQuickCalc(query), [query]);
+
+  useEffect(() => {
+    setCalcCopied(false);
+  }, [query]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -104,8 +461,10 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     setResult(null);
     setIsFavorite(false);
     setCopiedIndex(null);
+    setCalcCopied(false);
     setIsSpeaking(false);
     setClipboardText("");
+    setSavedRecentTerms(readPersistedSpotlightRecent());
 
     let cancelled = false;
     if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
@@ -150,6 +509,37 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     };
   }, [isOpen]);
 
+  const recordRecentQuery = (term: string) => {
+    const cleaned = term.trim();
+    if (!cleaned) return;
+    setSavedRecentTerms((prev) => {
+      const lower = cleaned.toLowerCase();
+      const next = [cleaned, ...prev.filter((item) => item.toLowerCase() !== lower)].slice(0, SPOTLIGHT_RECENT_MAX);
+      writePersistedSpotlightRecent(next);
+      return next;
+    });
+  };
+
+  const handleClearRecent = () => {
+    writePersistedSpotlightRecent([]);
+    setSavedRecentTerms([]);
+  };
+
+  const handleCopyCalc = async () => {
+    if (!quickCalcResult) return;
+    const seq = querySeqRef.current;
+    try {
+      await navigator.clipboard.writeText(quickCalcResult.value);
+      if (seq !== querySeqRef.current) return;
+      setCalcCopied(true);
+      setTimeout(() => {
+        if (seq === querySeqRef.current) setCalcCopied(false);
+      }, 1600);
+    } catch {
+      if (seq === querySeqRef.current) setError("复制失败，请选择结果后手动复制。");
+    }
+  };
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isOpen) return;
@@ -158,22 +548,28 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         onClose();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "c" && result) {
-        const firstDef = result.wordDetail?.definition || result.results[0]?.translated || "";
-        if (firstDef) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "c") {
+        if (result) {
+          const firstDef = result.wordDetail?.definition || result.results[0]?.translated || "";
+          if (firstDef) {
+            e.preventDefault();
+            void handleCopy(firstDef, 0);
+          }
+        } else if (quickCalcResult) {
           e.preventDefault();
-          void handleCopy(firstDef, 0);
+          void handleCopyCalc();
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose, result]);
+  }, [isOpen, onClose, result, quickCalcResult]);
 
   const handleSearch = async (text?: string) => {
     const q = (text !== undefined ? text : query).trim();
     if (!q) return;
     if (text !== undefined) setQuery(q);
+    recordRecentQuery(q);
 
     const seq = ++querySeqRef.current;
     const cacheKey = buildSpotlightCacheKey(q, settings.defaultPreset, settings.translationStyle);
@@ -383,7 +779,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
 
   if (!isOpen) return null;
 
-  const isExpanded = Boolean(result || loading || error);
+  const isExpanded = Boolean(result || loading || error || quickCalcResult);
   const quickSuggestions = recentTerms.length > 0 ? recentTerms : SPOTLIGHT_FALLBACK_TERMS;
 
   return (
@@ -397,19 +793,24 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         }
       }}
     >
-      {/* 方案 C：未查词时为悬浮单行灵动胶囊，查词后弹性向下展开词条大卡 */}
+      {/* 方案 C：未查词时为悬浮单行灵动胶囊，查词或触发算式/换算后弹性向下展开 */}
       <div
         data-testid="spotlight-shell"
-        className={`spotlight-shell animate-spotlight-in w-full border shadow-2xl ${
+        className={`spotlight-shell animate-spotlight-in w-full border transition-all duration-200 ${
           isExpanded
             ? "max-w-2xl rounded-[24px] p-5 space-y-4"
             : "max-w-xl rounded-full px-4 py-2"
         }`}
         style={{
-          background: isLight ? "rgba(255, 255, 255, 0.90)" : "rgba(22, 24, 34, 0.92)",
-          borderColor: "var(--g-border)",
-          backdropFilter: "blur(var(--glass-blur)) saturate(170%)",
-          WebkitBackdropFilter: "blur(var(--glass-blur)) saturate(170%)",
+          background: isLight
+            ? "linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 250, 252, 0.88) 100%)"
+            : "linear-gradient(180deg, rgba(28, 31, 45, 0.94) 0%, rgba(18, 20, 30, 0.92) 100%)",
+          borderColor: isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.12)",
+          boxShadow: isLight
+            ? "0 24px 64px -16px rgba(15, 23, 42, 0.22), 0 8px 24px -8px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.9)"
+            : "0 28px 72px -12px rgba(0, 0, 0, 0.68), 0 8px 28px -6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10)",
+          backdropFilter: "blur(var(--glass-blur)) saturate(180%)",
+          WebkitBackdropFilter: "blur(var(--glass-blur)) saturate(180%)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -426,7 +827,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
             }`}
             style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
           >
-            <Sparkles className="h-4 w-4" />
+            {quickCalcResult ? <Calculator className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
           </div>
           <div className="flex-1 relative min-w-0">
             <input
@@ -437,7 +838,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing) handleSearch();
               }}
-              placeholder="键入英文词条/短语，按 Enter 瞬间检索..."
+              placeholder="键入词条/短语，或算式与单位换算 (如 24px to rem、0xff)..."
               className={`w-full bg-transparent text-sm font-medium outline-none pr-7 ${
                 isLight ? "text-slate-900 placeholder:text-slate-400" : "text-white placeholder:text-zinc-500"
               }`}
@@ -452,6 +853,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
                   setQuery("");
                   setResult(null);
                   setIsFavorite(false);
+                  setCalcCopied(false);
                   inputRef.current?.focus();
                 }}
                 className={`absolute right-0 top-1/2 -translate-y-1/2 cursor-pointer ${
@@ -484,6 +886,79 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {/* ⚡ 极速算式与单位换算器（零 eval 实时直出） */}
+        {quickCalcResult && (
+          <div
+            data-testid="spotlight-quick-calc"
+            className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border transition-all animate-fade-in"
+            style={{
+              background: isLight
+                ? "linear-gradient(135deg, rgba(239, 246, 255, 0.92), rgba(245, 243, 255, 0.86))"
+                : "linear-gradient(135deg, rgba(30, 58, 138, 0.24), rgba(76, 29, 149, 0.20))",
+              borderColor: "var(--accent-border)",
+            }}
+          >
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border"
+                  style={{
+                    background: "var(--accent-soft)",
+                    borderColor: "var(--accent-border)",
+                    color: "var(--accent-text)",
+                  }}
+                >
+                  <Calculator className="h-3 w-3" />
+                  <span>⚡ {quickCalcResult.label}</span>
+                </span>
+                <span className={`text-xs font-mono truncate ${isLight ? "text-slate-500" : "text-zinc-400"}`}>
+                  {quickCalcResult.expression}
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2.5 flex-wrap">
+                <span
+                  data-testid="spotlight-quick-calc-value"
+                  className={`text-2xl font-extrabold font-mono tracking-tight select-all ${
+                    isLight ? "text-slate-900" : "text-white"
+                  }`}
+                >
+                  {quickCalcResult.value}
+                </span>
+                {quickCalcResult.detail && (
+                  <span className={`text-[11px] font-mono ${isLight ? "text-slate-500" : "text-zinc-400"}`}>
+                    {quickCalcResult.detail}
+                  </span>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="spotlight-quick-calc-copy"
+              onClick={() => void handleCopyCalc()}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer active:scale-95 ${
+                calcCopied
+                  ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-500"
+                  : isLight
+                    ? "bg-white/90 hover:bg-white border-slate-200/80 text-slate-700 shadow-2xs"
+                    : "bg-white/[0.08] hover:bg-white/[0.14] border-white/15 text-zinc-100"
+              }`}
+              title="一键复制计算结果"
+            >
+              {calcCopied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  <span>已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>复制结果</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
 
         {/* 展开后的加载态或结果区 */}
         {error && <p role="alert" className="select-text text-xs text-rose-500">{error}</p>}
@@ -675,29 +1150,56 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
                       {result.results.map((res, idx) => (
                         <div
                           key={idx}
-                          className="p-3 rounded-xl border space-y-1.5"
-                          style={{
-                            background: "var(--g-surface-2)",
-                            borderColor: "var(--g-hairline)",
+                          role="button"
+                          tabIndex={0}
+                          data-testid={`spotlight-engine-copy-${idx}`}
+                          data-copied={copiedIndex === idx ? "true" : "false"}
+                          onClick={() => void handleCopy(res.translated, idx)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void handleCopy(res.translated, idx);
+                            }
                           }}
+                          className={`group p-3 rounded-xl border space-y-1.5 cursor-pointer transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                            copiedIndex === idx
+                              ? "ring-1 ring-emerald-400/50"
+                              : isLight
+                                ? "hover:border-[var(--accent-border)] hover:bg-white/95"
+                                : "hover:border-[var(--accent-border)] hover:bg-white/[0.06]"
+                          }`}
+                          style={{
+                            background: copiedIndex === idx
+                              ? isLight
+                                ? "rgba(236, 253, 245, 0.85)"
+                                : "rgba(16, 185, 129, 0.12)"
+                              : "var(--g-surface-2)",
+                            borderColor: copiedIndex === idx ? "rgba(52, 211, 153, 0.55)" : "var(--g-hairline)",
+                          }}
+                          title="复制译文"
                         >
                           <div className="flex items-center justify-between text-[11px] gap-2">
                             <span className="font-semibold truncate" style={{ color: "var(--accent-text)" }}>
                               {res.engineName}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(res.translated, idx)}
-                              className="flex items-center space-x-1 cursor-pointer transition hover:text-[var(--g-text-1)] shrink-0"
-                              style={{ color: "var(--g-text-3)" }}
-                              title="复制译文"
+                            <span
+                              className={`inline-flex items-center gap-1 text-[10.5px] shrink-0 transition ${
+                                copiedIndex === idx
+                                  ? "text-emerald-500 font-semibold"
+                                  : isLight
+                                    ? "text-slate-400 group-hover:text-[var(--accent-text)]"
+                                    : "text-zinc-400 group-hover:text-sky-300"
+                              }`}
                             >
                               {copiedIndex === idx ? (
-                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                <>
+                                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                  <span>已复制</span>
+                                </>
                               ) : (
                                 <Copy className="h-3.5 w-3.5" />
                               )}
-                            </button>
+                            </span>
                           </div>
                           <p className={`text-xs leading-relaxed font-medium ${isLight ? "text-slate-800" : "text-zinc-100"}`}>
                             {res.translated}
@@ -711,11 +1213,48 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
             ) : null}
 
             <div
-              className="flex items-center justify-between text-[11px] pt-2 border-t font-mono"
+              className="flex items-center justify-between gap-2 flex-wrap text-[11px] pt-2.5 border-t"
               style={{ borderColor: "var(--g-hairline)", color: "var(--g-text-3)" }}
             >
-              <span>Enter 查词 · Ctrl+Shift+C 复制首条释义</span>
-              <span>Esc 关闭弹窗</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1">
+                  <kbd
+                    className={`px-1.5 py-0.5 rounded-md border font-mono text-[10px] ${
+                      isLight ? "bg-slate-100/90 border-slate-200 text-slate-600" : "bg-white/[0.06] border-white/10 text-zinc-300"
+                    }`}
+                  >
+                    Enter
+                  </kbd>
+                  <span>查词</span>
+                </span>
+                <span className="opacity-40">·</span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd
+                    className={`px-1.5 py-0.5 rounded-md border font-mono text-[10px] ${
+                      isLight ? "bg-slate-100/90 border-slate-200 text-slate-600" : "bg-white/[0.06] border-white/10 text-zinc-300"
+                    }`}
+                  >
+                    Ctrl+Shift+C
+                  </kbd>
+                  <span>{result ? "复制首条释义" : "复制计算结果"}</span>
+                </span>
+                {result && (
+                  <>
+                    <span className="opacity-40">·</span>
+                    <span>点击引擎卡即拷</span>
+                  </>
+                )}
+              </div>
+              <span className="inline-flex items-center gap-1">
+                <kbd
+                  className={`px-1.5 py-0.5 rounded-md border font-mono text-[10px] ${
+                    isLight ? "bg-slate-100/90 border-slate-200 text-slate-600" : "bg-white/[0.06] border-white/10 text-zinc-300"
+                  }`}
+                >
+                  Esc
+                </kbd>
+                <span>关闭</span>
+              </span>
             </div>
           </div>
         )}
@@ -747,8 +1286,56 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         </div>
       )}
 
+      {/* 最近快译持久化胶囊条（输入框为空且存在最近 8 条记录时展示） */}
+      {!isExpanded && !query.trim() && savedRecentTerms.length > 0 && (
+        <div
+          data-testid="spotlight-recent-bar"
+          className="mt-2.5 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span
+            className="text-[11px] font-medium flex items-center gap-1 mr-0.5"
+            style={{ color: isLight ? "rgba(255,255,255,0.92)" : "var(--g-text-3)" }}
+          >
+            <Clock className="h-3 w-3" />
+            <span>最近快译:</span>
+          </span>
+          {savedRecentTerms.map((term) => (
+            <button
+              key={term}
+              type="button"
+              onClick={() => handleSearch(term)}
+              className="px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-all duration-150 cursor-pointer hover:-translate-y-0.5 active:scale-95 backdrop-blur-md max-w-[160px] truncate"
+              style={{
+                background: isLight ? "rgba(255,255,255,0.88)" : "rgba(26,29,42,0.84)",
+                borderColor: "var(--g-border)",
+                color: isLight ? "#0f172a" : "#e2e8f0",
+              }}
+              title={`点击瞬查：${term}`}
+            >
+              {term}
+            </button>
+          ))}
+          <button
+            type="button"
+            data-testid="spotlight-recent-clear"
+            onClick={handleClearRecent}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-medium border transition-all duration-150 cursor-pointer hover:text-rose-500 active:scale-95 backdrop-blur-md"
+            style={{
+              background: isLight ? "rgba(255,255,255,0.72)" : "rgba(24,26,38,0.72)",
+              borderColor: "var(--g-hairline)",
+              color: isLight ? "#64748b" : "#94a3b8",
+            }}
+            title="清空最近快译历史"
+          >
+            <Trash2 className="h-3 w-3" />
+            <span>清空</span>
+          </button>
+        </div>
+      )}
+
       {/* 未展开时的轻量悬浮联想标签条（贴合单行胶囊下方，点按瞬查） */}
-      {!isExpanded && (
+      {!isExpanded && savedRecentTerms.length === 0 && (
         <div
           data-testid="spotlight-quick-chips"
           className="mt-3 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"

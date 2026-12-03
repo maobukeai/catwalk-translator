@@ -23,6 +23,8 @@ import {
   ZoomOut,
   Star,
   Eye,
+  Languages,
+  FileDown,
 } from "lucide-react";
 import {
   cmdClosePin,
@@ -197,6 +199,9 @@ export function PinWindowApp() {
   const [starredMap, setStarredMap] = useState<Record<string, { id?: string; isFavorite: boolean }>>({});
   const [copied, setCopied] = useState(false);
   const [copiedBlockIdx, setCopiedBlockIdx] = useState<number | null>(null);
+  const [translationOnly, setTranslationOnly] = useState(false);
+  const [blockFilter, setBlockFilter] = useState("");
+  const [exportedMd, setExportedMd] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState("");
   const [isTranslating, setIsTranslating] = useState(false);
@@ -806,6 +811,39 @@ export function PinWindowApp() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleClose]);
 
+  // ── 导出当前贴图词条为 Markdown 对照表 ──
+  const handleExportMarkdown = useCallback(async () => {
+    const blocks = payload?.blocks || [];
+    if (blocks.length === 0) return;
+    const kw = blockFilter.trim().toLowerCase();
+    const targetBlocks = kw
+      ? blocks.filter(
+          (b) =>
+            (b.original || "").toLowerCase().includes(kw) ||
+            (b.translated || "").toLowerCase().includes(kw) ||
+            (b.sourceTier || "").toLowerCase().includes(kw) ||
+            (b.wordDetail?.definition || "").toLowerCase().includes(kw)
+        )
+      : blocks;
+    const list = targetBlocks.length > 0 ? targetBlocks : blocks;
+    const esc = (s: string) => s.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br/>").trim();
+    const lines = [
+      "| 原文 | 译文 | 来源 |",
+      "| --- | --- | --- |",
+      ...list.map(
+        (b) =>
+          `| ${esc(b.original || "-")} | ${esc(b.translated || b.original || "-")} | ${esc(b.sourceTier || "贴图翻译")} |`
+      ),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setExportedMd(true);
+      setTimeout(() => setExportedMd(false), 1800);
+    } catch {
+      setExportedMd(false);
+    }
+  }, [payload, blockFilter]);
+
   // ── 复制全部译文 ──
   const handleCopyAll = useCallback(async () => {
     if (!payload || payload.blocks.length === 0) return;
@@ -869,6 +907,7 @@ export function PinWindowApp() {
     ++transSeqRef.current;
     setIsTranslating(false);
     setHasError(false);
+    setBlockFilter("");
     setPayload((p) => (p ? { ...p, blocks: [] } : null));
     setQuery("");
     inputRef.current?.focus();
@@ -1513,6 +1552,102 @@ export function PinWindowApp() {
         </div>
       </div>
 
+      {/* 贴图二级紧凑毛玻璃工具条（不挤占 440–460px 窄顶栏） */}
+      {!collapsed && activeTab === "translate" && currentPayload.blocks.length >= 1 && (
+        <div
+          data-testid="pin-subtoolbar"
+          className={`shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--g-hairline)] backdrop-blur-md select-none transition-colors ${
+            isLight ? "bg-white/55 text-slate-600" : "bg-white/[0.03] text-zinc-300"
+          }`}
+        >
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="pin-view-mode-toggle"
+              aria-pressed={translationOnly}
+              data-mode={translationOnly ? "translation-only" : "bilingual"}
+              onClick={() => setTranslationOnly((v) => !v)}
+              className={`h-6 px-2 rounded-lg border text-[10.5px] font-medium flex items-center gap-1 transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                translationOnly
+                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] font-semibold"
+                  : isLight
+                    ? "bg-white/75 hover:bg-white border-slate-200/80 text-slate-600 hover:text-[var(--accent-text)]"
+                    : "bg-white/[0.05] hover:bg-white/[0.1] border-white/10 text-zinc-300 hover:text-white"
+              }`}
+              title={translationOnly ? "当前仅译文（点击恢复双语对照）" : "当前双语对照（点击切换为仅译文）"}
+            >
+              <Languages className="w-3 h-3 shrink-0" />
+              <span>{translationOnly ? "仅译文" : "双语"}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="pin-export-md-btn"
+              data-exported={exportedMd ? "true" : "false"}
+              onClick={() => void handleExportMarkdown()}
+              className={`h-6 px-2 rounded-lg border text-[10.5px] font-medium flex items-center gap-1 transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                exportedMd
+                  ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-500 font-semibold"
+                  : isLight
+                    ? "bg-white/75 hover:bg-white border-slate-200/80 text-slate-600 hover:text-[var(--accent-text)]"
+                    : "bg-white/[0.05] hover:bg-white/[0.1] border-white/10 text-zinc-300 hover:text-white"
+              }`}
+              title="导出当前词条为 Markdown 对照表并复制到剪贴板"
+            >
+              {exportedMd ? (
+                <>
+                  <Check className="w-3 h-3 shrink-0 text-emerald-500" />
+                  <span>已导出</span>
+                </>
+              ) : (
+                <>
+                  <FileDown className="w-3 h-3 shrink-0" />
+                  <span>导出 MD</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {currentPayload.blocks.length >= 3 ? (
+            <div className="relative flex-1 min-w-[96px] max-w-[180px] flex items-center">
+              <Search
+                className={`absolute left-2 w-3 h-3 pointer-events-none ${
+                  isLight ? "text-slate-400" : "text-zinc-500"
+                }`}
+              />
+              <input
+                type="text"
+                data-testid="pin-blocks-filter"
+                value={blockFilter}
+                onChange={(e) => setBlockFilter(e.target.value)}
+                placeholder="筛选词条..."
+                className={`w-full h-6 pl-6 pr-5 rounded-lg border text-[10.5px] outline-none transition-colors ${
+                  isLight
+                    ? "bg-white/80 border-slate-200/80 text-slate-700 placeholder:text-slate-400 focus:border-[var(--accent-border)]"
+                    : "bg-white/[0.06] border-white/10 text-zinc-200 placeholder:text-zinc-500 focus:border-[var(--accent-border)]"
+                }`}
+              />
+              {blockFilter && (
+                <button
+                  type="button"
+                  onClick={() => setBlockFilter("")}
+                  className={`absolute right-1.5 text-[10px] leading-none cursor-pointer ${
+                    isLight ? "text-slate-400 hover:text-slate-700" : "text-zinc-400 hover:text-white"
+                  }`}
+                  title="清空筛选"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className={`text-[10px] font-mono shrink-0 ${isLight ? "text-slate-400" : "text-zinc-500"}`}>
+              {currentPayload.blocks.length} 条
+            </span>
+          )}
+        </div>
+      )}
+
       {/* 翻译模式内容区：对话式呈现（用户提问气泡在右，译文应答卡片在左），超出时内部平滑滚动 */}
       {!collapsed && activeTab === "translate" && (
         <div className="scrollbar-thin flex-1 space-y-3 overflow-y-auto px-3 py-3 overscroll-contain">
@@ -1589,28 +1724,65 @@ export function PinWindowApp() {
             </div>
           )}
 
-          {currentPayload.blocks.map((b, i) => {
-            const isFirstOfGroup = i === 0 || currentPayload.blocks[i - 1].original !== b.original;
-            return (
-              <div key={i} className="space-y-2">
-                {/* 用户提问气泡（右对齐 Vision 渐变胶囊） */}
-                {isFirstOfGroup && (
-                  <div className="flex justify-end pt-1">
-                    <div className="pin-vision-bubble-user max-w-[85%] rounded-2xl rounded-tr-xs px-3.5 py-2 text-xs select-text">
-                      <div className="flex items-center justify-between gap-2.5">
-                        <span className="break-words font-medium">{b.original}</span>
-                        <button
-                          type="button"
-                          onClick={() => speakText(b.original)}
-                          className="text-white/80 hover:text-white transition cursor-pointer text-[10.5px] shrink-0 active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
-                          title="朗读原文"
-                        >
-                          <Volume2 className="w-3.5 h-3.5" />
-                        </button>
+          {(() => {
+            const filterKw = blockFilter.trim().toLowerCase();
+            const visibleEntries = currentPayload.blocks
+              .map((block, origIdx) => ({ block, origIdx }))
+              .filter(({ block }) => {
+                if (!filterKw) return true;
+                return (
+                  (block.original || "").toLowerCase().includes(filterKw) ||
+                  (block.translated || "").toLowerCase().includes(filterKw) ||
+                  (block.sourceTier || "").toLowerCase().includes(filterKw) ||
+                  (block.wordDetail?.definition || "").toLowerCase().includes(filterKw)
+                );
+              });
+
+            if (currentPayload.blocks.length > 0 && visibleEntries.length === 0) {
+              return (
+                <div
+                  data-testid="pin-filter-empty"
+                  className={`py-8 px-4 text-center rounded-2xl border text-xs space-y-2 ${
+                    isLight
+                      ? "bg-white/60 border-slate-200/70 text-slate-500"
+                      : "bg-white/[0.03] border-white/[0.08] text-zinc-400"
+                  }`}
+                >
+                  <p>未找到包含「{blockFilter.trim()}」的贴图词条</p>
+                  <button
+                    type="button"
+                    onClick={() => setBlockFilter("")}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)] text-[11px] font-medium cursor-pointer"
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              );
+            }
+
+            return visibleEntries.map(({ block: b, origIdx: i }, renderIdx) => {
+              const prevVisible = renderIdx > 0 ? visibleEntries[renderIdx - 1].block : null;
+              const isFirstOfGroup = !prevVisible || prevVisible.original !== b.original;
+              return (
+                <div key={i} className="space-y-2">
+                  {/* 用户提问气泡（右对齐 Vision 渐变胶囊，仅译文模式下隐藏） */}
+                  {!translationOnly && isFirstOfGroup && (
+                    <div className="flex justify-end pt-1">
+                      <div className="pin-vision-bubble-user max-w-[85%] rounded-2xl rounded-tr-xs px-3.5 py-2 text-xs select-text">
+                        <div className="flex items-center justify-between gap-2.5">
+                          <span className="break-words font-medium">{b.original}</span>
+                          <button
+                            type="button"
+                            onClick={() => speakText(b.original)}
+                            className="text-white/80 hover:text-white transition cursor-pointer text-[10.5px] shrink-0 active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
+                            title="朗读原文"
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
                 {/* 翻译应答卡片（左对齐 Vision 液态棱镜卡片） */}
                 <div className="flex justify-start">
@@ -1982,8 +2154,9 @@ export function PinWindowApp() {
                   </div>
                 </div>
               </div>
-            );
-          })}
+              );
+            });
+          })()}
 
           {isTranslating && (
             <div className="flex justify-start">
