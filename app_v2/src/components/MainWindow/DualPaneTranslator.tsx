@@ -40,11 +40,22 @@ import {
   Pencil,
   ZoomIn,
   ZoomOut,
+  Tag,
+  Code2,
 } from "lucide-react";
 import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
 import { composeTranslatedImageDataUrl, dataUrlToBlob } from "../../services/composeTranslatedImage";
+import {
+  parseSubtitleTimeline,
+  extractAlignedSubtitleParagraphs,
+  alignTranslatedCues,
+  formatTranslatedSubtitle,
+  formatBilingualSubtitle,
+  buildSubtitleExportFilename,
+  type SubtitleDocument,
+} from "../../services/subtitleTranslator";
 import { hasUsableTranslation } from "../../services/pipelineDiagnostics";
 import { speakText } from "../../services/tts";
 import { detectSpeechLang } from "../../services/langDetect";
@@ -64,6 +75,7 @@ import type {
   AiStyleRewrite,
   AiVocabularyItem,
   LlmConfig,
+  UserGlossaryEntry,
 } from "../../services/types";
 import { LanguageDropdown } from "./LanguageDropdown";
 import { TranslationStyleDropdown } from "./TranslationStyleDropdown";
@@ -286,6 +298,143 @@ export function buildBilingualPairs(source: string, translated: string): Bilingu
 }
 
 const MAX_TRANSLATION_LRU_ENTRIES = 80;
+
+export interface TranslatorTextStats {
+  chars: number;
+  words: number;
+  lines: number;
+}
+
+/** 实时文本统计：精确统计字符数、词数（兼容中英文混排）与行数 */
+export function computeTextStats(text: string): TranslatorTextStats {
+  if (!text) return { chars: 0, words: 0, lines: 0 };
+  const chars = text.length;
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').length;
+  const tokenMatches = text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g);
+  const words = tokenMatches
+    ? tokenMatches.length
+    : text.trim()
+    ? text.trim().split(/\s+/).length
+    : 0;
+  return { chars, words, lines };
+}
+
+export interface NamingCaseVariants {
+  source: string;
+  camelCase: string;
+  PascalCase: string;
+  snake_case: string;
+  CONSTANT_CASE: string;
+  'kebab-case': string;
+}
+
+const NAMING_CASE_KEYS: ReadonlyArray<keyof Omit<NamingCaseVariants, 'source'>> = [
+  'camelCase',
+  'PascalCase',
+  'snake_case',
+  'CONSTANT_CASE',
+  'kebab-case',
+];
+
+function extractNamingTokens(raw: string): string[] | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 60 || trimmed.includes('\n')) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9 _\-./]*$/.test(trimmed)) return null;
+  if (!/[A-Za-z]/.test(trimmed)) return null;
+
+  const spaced = trimmed
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  const tokens = spaced
+    .split(/[\s_\-./]+/)
+    .map((t) => t.toLowerCase())
+    .filter(Boolean);
+
+  if (tokens.length < 1 || tokens.length > 6) return null;
+  return tokens;
+}
+
+/** 开发者 / CG 命名格式转换：对短词组或标识符（1-60 字符、≤6 个英文词）生成 5 种常见命名格式 */
+export function buildNamingCaseVariants(
+  sourceText: string,
+  translationText: string
+): NamingCaseVariants | null {
+  const srcTokens = extractNamingTokens(sourceText);
+  const tokens = srcTokens ?? extractNamingTokens(translationText);
+  if (!tokens) return null;
+  const candidateSource = srcTokens ? sourceText.trim() : translationText.trim();
+  const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : '');
+  return {
+    source: candidateSource,
+    camelCase: tokens[0] + tokens.slice(1).map(cap).join(''),
+    PascalCase: tokens.map(cap).join(''),
+    snake_case: tokens.join('_'),
+    CONSTANT_CASE: tokens.map((t) => t.toUpperCase()).join('_'),
+    'kebab-case': tokens.join('-'),
+  };
+}
+
+interface NormalizedGlossaryTerm {
+  id: string;
+  source: string;
+  target: string;
+  category: string;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchGlossaryTerms(
+  sourceText: string,
+  terms: readonly NormalizedGlossaryTerm[],
+  maxHits = 12
+): NormalizedGlossaryTerm[] {
+  const text = (sourceText || '').trim();
+  if (!text || terms.length === 0) return [];
+  const lowerText = text.toLowerCase();
+
+  const seen = new Set<string>();
+  const hits: { item: NormalizedGlossaryTerm; pos: number }[] = [];
+
+  for (const item of terms) {
+    const src = item.source.trim();
+    const tgt = item.target.trim();
+    if (!src || !tgt) continue;
+    const lowerSrc = src.toLowerCase();
+    if (seen.has(lowerSrc)) continue;
+
+    let pos = -1;
+    const isShortAscii = src.length <= 3 && /^[A-Za-z0-9]+$/.test(src);
+    if (isShortAscii) {
+      const re = new RegExp(`(^|[^A-Za-z0-9])(${escapeRegExp(src)})(?=$|[^A-Za-z0-9])`, 'i');
+      const m = re.exec(text);
+      if (m) {
+        pos = m.index + (m[1]?.length || 0);
+      }
+    } else {
+      pos = lowerText.indexOf(lowerSrc);
+    }
+
+    if (pos >= 0) {
+      seen.add(lowerSrc);
+      hits.push({ item: { ...item, source: src, target: tgt }, pos });
+    }
+  }
+
+  hits.sort((a, b) => a.pos - b.pos || b.item.source.length - a.item.source.length);
+  return hits.slice(0, maxHits).map((h) => h.item);
+}
+
+function buildCompactTermDraft(raw: string): string {
+  const firstLine =
+    (raw || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean) || '';
+  return firstLine.length > 80 ? firstLine.slice(0, 80).trim() : firstLine;
+}
 
 function buildTranslationCacheKey(
   trimmed: string,
@@ -967,8 +1116,101 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     originalLength: number;
     isSubtitle: boolean;
   } | null>(null);
+  const [subtitleDoc, setSubtitleDoc] = useState<SubtitleDocument | null>(null);
+  const [subtitleExportState, setSubtitleExportState] = useState<{
+    mode: 'target' | 'bilingual';
+    status: 'busy' | 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const subtitleExportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 实时术语命中透视 + 一键记入术语浮层
+  const [customGlossary, setCustomGlossary] = useState<UserGlossaryEntry[]>([]);
+  const [copiedGlossaryId, setCopiedGlossaryId] = useState<string | null>(null);
+  const copiedGlossaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isQuickAddTermOpen, setIsQuickAddTermOpen] = useState(false);
+  const [quickTermSource, setQuickTermSource] = useState('');
+  const [quickTermTarget, setQuickTermTarget] = useState('');
+  const [quickTermSaving, setQuickTermSaving] = useState(false);
+  const [quickTermError, setQuickTermError] = useState<string | null>(null);
+  const [quickTermSavedNotice, setQuickTermSavedNotice] = useState(false);
+  const quickTermNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 开发者 / CG 命名转换复制反馈
+  const [copiedCaseKey, setCopiedCaseKey] = useState<string | null>(null);
+  const copiedCaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [exportedText, setExportedText] = useState(false);
   const exportTextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 挂载时异步加载用户专属术语库
+  useEffect(() => {
+    let cancelled = false;
+    tauriService
+      .cmdGetCustomGlossary()
+      .then((entries) => {
+        if (!cancelled && Array.isArray(entries)) {
+          setCustomGlossary(entries);
+        }
+      })
+      .catch((err) => {
+        console.warn('加载专属术语库失败:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 卸载时统一清理本组件新增定时器
+  useEffect(() => {
+    return () => {
+      if (subtitleExportTimerRef.current) clearTimeout(subtitleExportTimerRef.current);
+      if (copiedGlossaryTimerRef.current) clearTimeout(copiedGlossaryTimerRef.current);
+      if (quickTermNoticeTimerRef.current) clearTimeout(quickTermNoticeTimerRef.current);
+      if (copiedCaseTimerRef.current) clearTimeout(copiedCaseTimerRef.current);
+    };
+  }, []);
+
+  const mergedGlossaryTerms = React.useMemo<NormalizedGlossaryTerm[]>(() => {
+    const list: NormalizedGlossaryTerm[] = [];
+    const seen = new Set<string>();
+    for (const entry of customGlossary) {
+      const src = (entry.source || '').trim();
+      const tgt = (entry.target || '').trim();
+      if (!src || !tgt) continue;
+      const key = src.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        id: entry.id || `g_${key}`,
+        source: src,
+        target: tgt,
+        category: entry.category || '术语库',
+      });
+    }
+    for (const item of settings.customDictItems || []) {
+      const src = (item.original || '').trim();
+      const tgt = (item.translated || '').trim();
+      if (!src || !tgt) continue;
+      const key = src.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        id: item.id || `d_${key}`,
+        source: src,
+        target: tgt,
+        category: item.category || '自定义词典',
+      });
+    }
+    return list;
+  }, [customGlossary, settings.customDictItems]);
+
+  const matchedGlossaryTerms = React.useMemo(
+    () => matchGlossaryTerms(sourceText, mergedGlossaryTerms, 12),
+    [sourceText, mergedGlossaryTerms]
+  );
+
+  const textStats = React.useMemo(() => computeTextStats(sourceText), [sourceText]);
 
   // 图片翻译通道列表：严格仅包含智能并发、已配置AI大模型与已开启在线通道，排除词库与词典
   const imageEngineChoices = React.useMemo(() => buildImageTranslateEngineChoices(settings), [settings]);
@@ -1924,6 +2166,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (!trimmed) {
         prevDetectedLangRef.current = null;
         setImportedDoc(null);
+        setSubtitleDoc(null);
+        setSubtitleExportState(null);
+        setIsQuickAddTermOpen(false);
         return;
       }
 
@@ -2402,6 +2647,14 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           originalLength: parsed.originalLength,
           isSubtitle: parsed.isSubtitle,
         });
+        if (parsed.isSubtitle) {
+          const timeline = parseSubtitleTimeline(file.name, raw);
+          setSubtitleDoc(timeline.cues.length > 0 ? timeline : null);
+          setSubtitleExportState(null);
+        } else {
+          setSubtitleDoc(null);
+          setSubtitleExportState(null);
+        }
       } catch (err) {
         console.warn("导入文档失败:", err);
       }
@@ -2513,6 +2766,214 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const currentTranslationText = customAppliedText || currentEngine?.translated || response?.mainTranslation || "";
   const isCurrentCgTerm = isCgTermSource(currentEngine?.sourceTier, currentEngine?.engineName);
 
+  const namingVariants = React.useMemo(
+    () => buildNamingCaseVariants(sourceText, currentTranslationText),
+    [sourceText, currentTranslationText]
+  );
+
+  /** 保真时间轴导出译文字幕 / 双语字幕（优先复用段落对齐译文，否则调用 cmdTranslatePhrasesStyled 按条精准翻译） */
+  const handleExportSubtitle = useCallback(
+    async (mode: 'target' | 'bilingual') => {
+      if (!subtitleDoc || subtitleDoc.cues.length === 0) return;
+      if (subtitleExportTimerRef.current) {
+        clearTimeout(subtitleExportTimerRef.current);
+        subtitleExportTimerRef.current = null;
+      }
+      setSubtitleExportState({
+        mode,
+        status: 'busy',
+        message: mode === 'bilingual' ? '正在对齐双语字幕…' : '正在生成译文字幕…',
+      });
+
+      try {
+        let translatedTexts = extractAlignedSubtitleParagraphs(
+          currentTranslationText,
+          subtitleDoc.cues.length
+        );
+
+        if (!translatedTexts) {
+          const cueTexts = subtitleDoc.cues.map((c) => c.text);
+          const pool =
+            settings.llmConfigs && settings.llmConfigs.length > 0
+              ? settings.llmConfigs
+              : settings.llmConfig
+              ? [settings.llmConfig]
+              : [];
+          const activeLlm =
+            (settings.llmConfig && isLlmChannelReady(settings.llmConfig) ? settings.llmConfig : null) ||
+            pool.find(isLlmChannelReady) ||
+            settings.llmConfig ||
+            null;
+          const preset = settings.defaultPreset || 'auto';
+          const BATCH_SIZE = 40;
+          const collected: string[] = [];
+
+          for (let start = 0; start < cueTexts.length; start += BATCH_SIZE) {
+            const slice = cueTexts.slice(start, start + BATCH_SIZE);
+            const res = await tauriService.cmdTranslatePhrasesStyled(
+              slice,
+              preset,
+              activeLlm,
+              settings.translationStyle,
+              targetLang
+            );
+            for (let i = 0; i < slice.length; i++) {
+              const tr = res?.[i]?.translated?.trim();
+              collected.push(tr || slice[i]);
+            }
+          }
+          translatedTexts = collected;
+        }
+
+        const aligned = alignTranslatedCues(subtitleDoc, translatedTexts);
+        const output =
+          mode === 'bilingual'
+            ? formatBilingualSubtitle(subtitleDoc, aligned)
+            : formatTranslatedSubtitle(subtitleDoc, aligned);
+        const filename = buildSubtitleExportFilename(subtitleDoc.fileName, mode, subtitleDoc.format);
+        const mimeType =
+          subtitleDoc.format === 'vtt'
+            ? 'text/vtt;charset=utf-8'
+            : 'application/x-subrip;charset=utf-8';
+
+        let downloaded = false;
+        if (
+          typeof Blob !== 'undefined' &&
+          typeof URL !== 'undefined' &&
+          typeof URL.createObjectURL === 'function'
+        ) {
+          try {
+            const blob = new Blob([output], { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = filename;
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+            if (typeof URL.revokeObjectURL === 'function') {
+              URL.revokeObjectURL(url);
+            }
+            downloaded = true;
+          } catch {
+            downloaded = false;
+          }
+        }
+
+        if (!downloaded && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(output).catch(() => {});
+        }
+
+        setSubtitleExportState({
+          mode,
+          status: 'success',
+          message: downloaded
+            ? mode === 'bilingual'
+              ? `已导出双语字幕 (${filename})`
+              : `已导出译文字幕 (${filename})`
+            : mode === 'bilingual'
+            ? '已复制双语字幕到剪贴板'
+            : '已复制译文字幕到剪贴板',
+        });
+        subtitleExportTimerRef.current = setTimeout(() => {
+          setSubtitleExportState(null);
+        }, 3000);
+      } catch (err) {
+        console.error('导出字幕失败:', err);
+        setSubtitleExportState({
+          mode,
+          status: 'error',
+          message: `导出失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+        subtitleExportTimerRef.current = setTimeout(() => {
+          setSubtitleExportState(null);
+        }, 4000);
+      }
+    },
+    [
+      subtitleDoc,
+      currentTranslationText,
+      settings.llmConfig,
+      settings.llmConfigs,
+      settings.defaultPreset,
+      settings.translationStyle,
+      targetLang,
+    ]
+  );
+
+  /** 复制命中术语的目标译文 */
+  const handleCopyGlossaryTarget = useCallback((termId: string, target: string) => {
+    if (!target) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(target).catch(() => {});
+    }
+    setCopiedGlossaryId(termId);
+    if (copiedGlossaryTimerRef.current) clearTimeout(copiedGlossaryTimerRef.current);
+    copiedGlossaryTimerRef.current = setTimeout(() => setCopiedGlossaryId(null), 1600);
+  }, []);
+
+  /** 打开快捷记入术语内联浮层并自动预填精简原词与译文 */
+  const handleOpenQuickAddTerm = useCallback(() => {
+    if (!sourceText.trim() || !currentTranslationText.trim()) return;
+    setQuickTermSource(buildCompactTermDraft(sourceText));
+    setQuickTermTarget(buildCompactTermDraft(currentTranslationText));
+    setQuickTermError(null);
+    setIsQuickAddTermOpen(true);
+  }, [sourceText, currentTranslationText]);
+
+  /** 保存快捷术语至用户专属术语库并立即刷新实时命中透视条 */
+  const handleSaveQuickAddTerm = useCallback(async () => {
+    const src = quickTermSource.trim();
+    const tgt = quickTermTarget.trim();
+    if (!src || !tgt) {
+      setQuickTermError('原词与译文均不能为空');
+      return;
+    }
+    setQuickTermSaving(true);
+    setQuickTermError(null);
+    try {
+      const existing = customGlossary.find((e) => e.source.toLowerCase() === src.toLowerCase());
+      const entry: UserGlossaryEntry = {
+        id: existing?.id || `term_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        source: src,
+        target: tgt,
+        category: existing?.category || '通用',
+        note: existing?.note,
+        createdAt: existing?.createdAt || Date.now(),
+      };
+      await tauriService.cmdUpsertCustomGlossaryEntry(entry);
+      setCustomGlossary((prev) => {
+        const idx = prev.findIndex((e) => e.id === entry.id || e.source.toLowerCase() === src.toLowerCase());
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = entry;
+          return next;
+        }
+        return [entry, ...prev];
+      });
+      setIsQuickAddTermOpen(false);
+      setQuickTermSavedNotice(true);
+      if (quickTermNoticeTimerRef.current) clearTimeout(quickTermNoticeTimerRef.current);
+      quickTermNoticeTimerRef.current = setTimeout(() => setQuickTermSavedNotice(false), 2200);
+    } catch (err) {
+      console.error('记入术语失败:', err);
+      setQuickTermError(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setQuickTermSaving(false);
+    }
+  }, [quickTermSource, quickTermTarget, customGlossary]);
+
+  /** 复制开发者/CG 命名格式结果 */
+  const handleCopyCaseVariant = useCallback((caseKey: string, value: string) => {
+    if (!value) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(value).catch(() => {});
+    }
+    setCopiedCaseKey(caseKey);
+    if (copiedCaseTimerRef.current) clearTimeout(copiedCaseTimerRef.current);
+    copiedCaseTimerRef.current = setTimeout(() => setCopiedCaseKey(null), 1600);
+  }, []);
+
   /** 导出当前原文与译文为 Markdown 双语对照文件（无 Blob URL 时优雅回退剪贴板） */
   const handleExportText = useCallback(() => {
     if (!currentTranslationText) return;
@@ -2590,6 +3051,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       const incoming = typeof detail?.text === 'string' ? detail.text : '';
       if (!incoming.trim()) return;
       setImportedDoc(null);
+      setSubtitleDoc(null);
+      setSubtitleExportState(null);
       if (incoming === sourceText) {
         if (debounceTimerRef.current) {
           clearTimeout(debounceTimerRef.current);
@@ -3455,7 +3918,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
       {/* Main Workspace: Dual Glass Islands + Collapsible AI Copilot Drawer (900px+ 默认左右并排) */}
       <div className="flex flex-col min-[900px]:flex-row gap-4 items-stretch">
-        <div className="flex-1 min-w-0 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="flex-1 min-w-0 flex flex-col gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {/* Left Pane: Source Input */}
         <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 rounded-2xl">
           <div className={`flex items-center justify-between pb-2 border-b text-xs ${
@@ -3559,6 +4023,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   type="button"
                   onClick={() => {
                     setImportedDoc(null);
+                    setSubtitleDoc(null);
+                    setSubtitleExportState(null);
                     handleSourceTextChange("");
                   }}
                   className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
@@ -3604,6 +4070,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 aria-label="清除已导入文档"
                 onClick={() => {
                   setImportedDoc(null);
+                  setSubtitleDoc(null);
+                  setSubtitleExportState(null);
                   handleSourceTextChange("");
                 }}
                 className={`p-0.5 rounded-md transition cursor-pointer shrink-0 ${
@@ -3613,6 +4081,74 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               >
                 <X className="h-3.5 w-3.5" />
               </button>
+            </div>
+          )}
+
+          {subtitleDoc && subtitleDoc.cues.length > 0 && (
+            <div
+              data-testid="subtitle-timeline-badge"
+              className={`mt-1.5 flex items-center justify-between gap-2 flex-wrap px-2.5 py-1.5 rounded-xl border text-xs ${
+                isLight
+                  ? 'bg-sky-500/10 border-sky-500/25 text-sky-900'
+                  : 'bg-sky-500/12 border-sky-400/25 text-sky-200'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-semibold whitespace-nowrap">
+                  🎬 字幕时间轴已锁定 ({subtitleDoc.cues.length} 条)
+                </span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono uppercase ${
+                  isLight ? 'bg-sky-600/15 text-sky-800' : 'bg-sky-400/15 text-sky-300'
+                }`}>
+                  .{subtitleDoc.format}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="export-subtitle-target-btn"
+                  disabled={subtitleExportState?.status === 'busy'}
+                  onClick={() => void handleExportSubtitle('target')}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-medium transition cursor-pointer disabled:opacity-60 ${
+                    isLight
+                      ? 'bg-white/85 border-sky-300/70 text-sky-800 hover:bg-white'
+                      : 'bg-sky-500/20 border-sky-400/35 text-sky-100 hover:bg-sky-500/30'
+                  }`}
+                  title="保留原时间轴导出纯译文字幕"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>导出译文字幕</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="export-subtitle-bilingual-btn"
+                  disabled={subtitleExportState?.status === 'busy'}
+                  onClick={() => void handleExportSubtitle('bilingual')}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-medium transition cursor-pointer disabled:opacity-60 ${
+                    isLight
+                      ? 'bg-sky-600 text-white border-sky-600 hover:bg-sky-700'
+                      : 'bg-sky-500/35 border-sky-400/50 text-white hover:bg-sky-500/45'
+                  }`}
+                  title="保留原时间轴导出原文+译文双语字幕"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>导出双语字幕</span>
+                </button>
+              </div>
+              {subtitleExportState && (
+                <div
+                  data-testid="subtitle-export-feedback"
+                  className={`w-full text-[11px] font-medium ${
+                    subtitleExportState.status === 'error'
+                      ? isLight ? 'text-rose-700' : 'text-rose-300'
+                      : subtitleExportState.status === 'success'
+                      ? isLight ? 'text-emerald-700' : 'text-emerald-300'
+                      : isLight ? 'text-sky-700' : 'text-sky-300'
+                  }`}
+                >
+                  {subtitleExportState.message}
+                </div>
+              )}
             </div>
           )}
 
@@ -3642,9 +4178,22 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   <Volume2 className="h-4 w-4" />
                 </button>
               )}
-              <span>
-                {sourceText.length} 字符 | {sourceText.trim() ? sourceText.trim().split(/\s+/).length : 0} 词
-              </span>
+              {sourceText.trim().length > 0 && (
+                <span
+                  data-testid="translator-text-stats"
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium tabular-nums ${
+                    isLight
+                      ? 'bg-slate-900/[0.04] border-slate-900/10 text-slate-600'
+                      : 'bg-white/[0.05] border-white/10 text-zinc-300'
+                  }`}
+                >
+                  <span>{textStats.chars} 字符</span>
+                  <span className="opacity-40">·</span>
+                  <span>{textStats.words} 词</span>
+                  <span className="opacity-40">·</span>
+                  <span>{textStats.lines} 行</span>
+                </span>
+              )}
             </div>
 
             {loading && (
@@ -4299,6 +4848,132 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       </>
                     )}
                   </button>
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      data-testid="translator-quick-add-term-btn"
+                      disabled={!sourceText.trim() || !currentTranslationText.trim()}
+                      onClick={() => {
+                        if (isQuickAddTermOpen) {
+                          setIsQuickAddTermOpen(false);
+                        } else {
+                          handleOpenQuickAddTerm();
+                        }
+                      }}
+                      className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 disabled:opacity-50"
+                      title="将当前原词与译文一键记入专属术语库"
+                    >
+                      {quickTermSavedNotice ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          <span>已记入术语</span>
+                        </>
+                      ) : (
+                        <>
+                          <Tag className="h-3.5 w-3.5 text-amber-500" />
+                          <span>+ 记入术语</span>
+                        </>
+                      )}
+                    </button>
+
+                    {isQuickAddTermOpen && (
+                      <div
+                        data-testid="translator-quick-add-term-popover"
+                        className={`absolute right-0 bottom-[calc(100%+8px)] z-50 w-72 p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
+                          isLight
+                            ? 'bg-white/95 border-slate-200/90 text-slate-800 shadow-slate-900/15'
+                            : 'bg-zinc-900/95 border-white/15 text-zinc-100 shadow-black/50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold flex items-center gap-1.5">
+                            <Tag className="h-3.5 w-3.5 text-amber-500" />
+                            <span>记入专属术语库</span>
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="关闭记入术语浮层"
+                            onClick={() => setIsQuickAddTermOpen(false)}
+                            className={`p-0.5 rounded-md cursor-pointer transition ${
+                              isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
+                            }`}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="space-y-2">
+                          <label className="block space-y-1">
+                            <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                              原词
+                            </span>
+                            <input
+                              type="text"
+                              aria-label="术语原词"
+                              value={quickTermSource}
+                              onChange={(e) => setQuickTermSource(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setIsQuickAddTermOpen(false);
+                                if (e.key === 'Enter') void handleSaveQuickAddTerm();
+                              }}
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                                isLight
+                                  ? 'bg-slate-50 border-slate-200 text-slate-900'
+                                  : 'bg-zinc-800/90 border-white/10 text-zinc-100'
+                              }`}
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                              译文
+                            </span>
+                            <input
+                              type="text"
+                              aria-label="术语译文"
+                              value={quickTermTarget}
+                              onChange={(e) => setQuickTermTarget(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setIsQuickAddTermOpen(false);
+                                if (e.key === 'Enter') void handleSaveQuickAddTerm();
+                              }}
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                                isLight
+                                  ? 'bg-slate-50 border-slate-200 text-slate-900'
+                                  : 'bg-zinc-800/90 border-white/10 text-zinc-100'
+                              }`}
+                            />
+                          </label>
+                        </div>
+
+                        {quickTermError && (
+                          <p className={`text-[11px] ${isLight ? 'text-rose-600' : 'text-rose-400'}`}>
+                            {quickTermError}
+                          </p>
+                        )}
+
+                        <div className="flex items-center justify-end gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setIsQuickAddTermOpen(false)}
+                            className={`px-2.5 py-1 rounded-lg text-xs cursor-pointer transition ${
+                              isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/10 text-zinc-300'
+                            }`}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="translator-quick-add-term-save"
+                            disabled={quickTermSaving}
+                            onClick={() => void handleSaveQuickAddTerm()}
+                            className="lg-btn lg-btn-primary px-3 py-1 rounded-lg text-xs cursor-pointer disabled:opacity-60"
+                          >
+                            {quickTermSaving ? '保存中…' : '保存'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={handleAskAi}
@@ -4340,6 +5015,111 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           </div>
           )}
         </div>
+        </div>
+
+        {/* 实时术语命中透视栏：匹配用户专属术语库与自定义词典，点击胶囊一键复制译文 */}
+        {matchedGlossaryTerms.length > 0 && (
+          <div
+            data-testid="translator-glossary-bar"
+            className={`translator-pane flex items-center flex-wrap gap-2 px-3.5 py-2.5 rounded-2xl border backdrop-blur-xl text-xs ${
+              isLight
+                ? 'bg-amber-500/[0.06] border-amber-500/20 text-slate-800'
+                : 'bg-amber-400/[0.06] border-amber-400/20 text-zinc-200'
+            }`}
+          >
+            <span className={`inline-flex items-center gap-1.5 font-semibold shrink-0 ${
+              isLight ? 'text-amber-800' : 'text-amber-300'
+            }`}>
+              <Tag className="h-3.5 w-3.5" />
+              <span>术语命中 ({matchedGlossaryTerms.length})</span>
+            </span>
+            <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+              {matchedGlossaryTerms.map((term) => {
+                const isCopied = copiedGlossaryId === term.id;
+                return (
+                  <button
+                    key={term.id}
+                    type="button"
+                    data-testid="translator-glossary-hit-chip"
+                    onClick={() => handleCopyGlossaryTarget(term.id, term.target)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                      isCopied
+                        ? isLight
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-800'
+                          : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                        : isLight
+                        ? 'bg-white/80 border-amber-500/25 text-slate-800 hover:bg-amber-50 hover:border-amber-400/50'
+                        : 'bg-white/[0.06] border-white/12 text-zinc-100 hover:bg-amber-400/15 hover:border-amber-400/40'
+                    }`}
+                    title={`点击复制目标译文：${term.target}（来源：${term.category}）`}
+                  >
+                    <span className="opacity-80">{term.source}</span>
+                    <span className="opacity-45">→</span>
+                    <span className="font-semibold">{term.target}</span>
+                    {isCopied && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-600 dark:text-emerald-300">
+                        <Check className="h-3 w-3" />
+                        <span>已复制</span>
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 开发者 / CG 命名格式一键转换微工具 */}
+        {namingVariants && (
+          <div
+            data-testid="translator-case-bar"
+            className={`translator-pane flex items-center flex-wrap gap-2 px-3.5 py-2 rounded-2xl border backdrop-blur-xl text-xs ${
+              isLight
+                ? 'bg-sky-500/[0.05] border-sky-500/20 text-slate-800'
+                : 'bg-sky-400/[0.06] border-sky-400/20 text-zinc-200'
+            }`}
+          >
+            <span className={`inline-flex items-center gap-1.5 font-semibold shrink-0 ${
+              isLight ? 'text-sky-800' : 'text-sky-300'
+            }`}>
+              <Code2 className="h-3.5 w-3.5" />
+              <span>命名转换</span>
+            </span>
+            <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+              {NAMING_CASE_KEYS.map((caseKey) => {
+                const value = namingVariants[caseKey];
+                const isCopied = copiedCaseKey === caseKey;
+                return (
+                  <button
+                    key={caseKey}
+                    type="button"
+                    data-testid={`translator-case-btn-${caseKey}`}
+                    onClick={() => handleCopyCaseVariant(caseKey, value)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono transition cursor-pointer ${
+                      isCopied
+                        ? isLight
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-800'
+                          : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                        : isLight
+                        ? 'bg-white/80 border-slate-200/90 text-slate-800 hover:bg-sky-50 hover:border-sky-300'
+                        : 'bg-white/[0.06] border-white/12 text-zinc-100 hover:bg-sky-400/15 hover:border-sky-400/40'
+                    }`}
+                    title={`点击复制 ${caseKey}：${value}`}
+                  >
+                    <span className="opacity-55 font-sans text-[10px]">{caseKey}</span>
+                    <span className="font-semibold">{value}</span>
+                    {isCopied && (
+                      <span className="inline-flex items-center gap-0.5 font-sans text-[10px] text-emerald-600 dark:text-emerald-300">
+                        <Check className="h-3 w-3" />
+                        <span>已复制</span>
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         </div>
 
         {/* 方案 C 右侧可折叠「AI 深度副驾抽屉」（词汇拆解与地道例句独立展示，不挤占译文栏高度） */}
