@@ -158,6 +158,39 @@ export function estimateDenseProseColumnWidths(blocks: OverlayBlock[], heights: 
   return widths;
 }
 
+/**
+ * 同行键值列 / 表格列横向防踩踏：
+ * 对同一水平行（垂直重叠 >= 45% 较小行高）右侧存在近邻块（other.logicalX >= block.logicalX + block.logicalW + 4）
+ * 的卡片，收敛其横向最大宽度为 Math.max(block.logicalW, nearestRightX - block.logicalX - 6)，
+ * 防止 3D 属性面板或表格左列的长译文横向覆盖右列数值。
+ */
+export function estimateSameRowRightLimits(
+  blocks: Array<Pick<OverlayBlock, 'logicalX' | 'logicalY' | 'logicalW' | 'logicalH'>>,
+): (number | undefined)[] {
+  return blocks.map((block, index) => {
+    const x1 = block.logicalX;
+    const x2 = x1 + block.logicalW;
+    const y1 = block.logicalY;
+    const y2 = y1 + block.logicalH;
+    let nearestRightX = Infinity;
+    for (let j = 0; j < blocks.length; j++) {
+      if (j === index) continue;
+      const other = blocks[j];
+      const ox1 = other.logicalX;
+      if (ox1 < x2 + 4) continue;
+      const oy1 = other.logicalY;
+      const oy2 = oy1 + other.logicalH;
+      const overlapY = Math.min(y2, oy2) - Math.max(y1, oy1);
+      const minH = Math.min(block.logicalH, other.logicalH);
+      if (minH > 0 && overlapY >= minH * 0.45 && ox1 < nearestRightX) {
+        nearestRightX = ox1;
+      }
+    }
+    if (!Number.isFinite(nearestRightX)) return undefined;
+    return Math.max(block.logicalW, nearestRightX - x1 - 6);
+  });
+}
+
 /** Shared budget for font fitting and the card's actual CSS max-width. */
 export function getOverlayCardMaxWidth(
   block: Pick<OverlayBlock, 'logicalX' | 'logicalW' | 'layoutMaxWidth' | 'layoutRight'>,
@@ -485,6 +518,17 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
         horizAdjusted[idx] = true;
         curX += newW + margin;
       }
+    }
+  }
+
+  // 同行键值列 / 表格列右邻宽度收敛：避免左列译文横向覆盖右侧数值或表格列
+  const sameRowRightLimits = estimateSameRowRightLimits(resolved);
+  for (let i = 0; i < n; i++) {
+    const limit = sameRowRightLimits[i];
+    if (limit !== undefined) {
+      resolved[i].layoutMaxWidth = resolved[i].layoutMaxWidth !== undefined
+        ? Math.min(resolved[i].layoutMaxWidth!, limit)
+        : limit;
     }
   }
 

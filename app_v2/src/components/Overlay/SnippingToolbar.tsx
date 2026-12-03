@@ -25,8 +25,16 @@ import { buildCaptureEngineChoices } from '../../services/engineOptions';
 import { GlassSelect } from '../Common/GlassSelect';
 import { useSlidingIndicator } from '../../hooks/useSlidingIndicator';
 import { SlidingHighlight } from '../Common/SlidingHighlight';
+import type { OverlayBackdropMode } from './OverlayBlockCard';
 
 export type AnnotationTool = 'rect' | 'arrow' | 'pen' | 'mosaic' | 'text' | null;
+
+const BACKDROP_MODE_OPTIONS: { value: OverlayBackdropMode; label: string; title: string }[] = [
+  { value: 'seamless', label: '无痕', title: '无痕融色 · 默认贴合原图背景 (B)' },
+  { value: 'glass', label: '毛玻璃', title: '毛玻璃透景 · 适合游戏 HUD / 3D 视口 / 复杂摄影图 (B)' },
+  { value: 'contrast', label: '高对比', title: '高对比护眼 · 适合密排文档 / 灰底浅字 / 极小 UI (B)' },
+  { value: 'stroke', label: '描边', title: '纯净双描边 · 适合视频字幕 / 漫画 / 直播监控 (B)' },
+];
 
 export interface SnippingToolbarProps {
   testId?: string;
@@ -63,6 +71,8 @@ export interface SnippingToolbarProps {
   bannerDismissed?: boolean;
   viewMode?: 'translated' | 'original' | 'bilingual';
   onSelectViewMode?: (mode: 'translated' | 'original' | 'bilingual') => void;
+  backdropMode?: OverlayBackdropMode;
+  onSelectBackdropMode?: (mode: OverlayBackdropMode) => void;
   onSpeech?: () => void;
   fontScale?: number;
   onZoomIn?: () => void;
@@ -142,6 +152,8 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
   bannerDismissed = false,
   viewMode = 'translated',
   onSelectViewMode,
+  backdropMode = 'seamless',
+  onSelectBackdropMode,
   onSpeech,
   fontScale = 1.0,
   onZoomIn,
@@ -197,6 +209,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
     isDowngraded,
     bannerDismissed,
     viewMode,
+    backdropMode,
     fontScale,
   ]);
 
@@ -397,6 +410,39 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
             </div>
           );
         })()}
+
+        {/* 4 档复杂场景自适应底板模式切换器 [ 无痕 | 毛玻璃 | 高对比 | 描边 ] */}
+        <div
+          data-testid="overlay-backdrop-switcher"
+          className="flex items-center p-0.5 rounded-full border shrink-0 gap-0.5"
+          style={{ background: 'var(--g-surface-2)', borderColor: 'var(--g-border)' }}
+        >
+          {BACKDROP_MODE_OPTIONS.map((opt) => {
+            const active = backdropMode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                data-testid={`backdrop-mode-${opt.value}`}
+                aria-pressed={active}
+                onClick={() => onSelectBackdropMode?.(opt.value)}
+                className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap"
+                style={
+                  active
+                    ? {
+                        background: 'var(--accent-soft)',
+                        color: 'var(--accent-text)',
+                        boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                      }
+                    : { color: 'var(--g-text-2)' }
+                }
+                title={opt.title}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
 
         {/* 🔊 朗读 按钮 */}
         <button
