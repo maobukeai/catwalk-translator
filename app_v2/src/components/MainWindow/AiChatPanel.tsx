@@ -31,6 +31,10 @@ import {
   Volume2,
   ArrowUpRight,
   Wand2,
+  Paperclip,
+  Scale,
+  Trophy,
+  Clock,
 } from 'lucide-react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { useAppTheme } from '../../hooks/useAppTheme';
@@ -129,6 +133,114 @@ interface CustomPromptPreset {
   id: string;
   label: string;
   promptPrefix: string;
+}
+
+interface ChatAttachment {
+  id: string;
+  name: string;
+  ext: string;
+  content: string;
+  originalLength: number;
+  truncated: boolean;
+}
+
+interface ArenaCandidate {
+  configKey: string;
+  modelLabel: string;
+  vendorLabel: string;
+  content: string;
+  reasoning: string;
+  elapsedMs: number | null;
+  streaming: boolean;
+  error?: string;
+}
+
+interface ArenaBattle {
+  id: string;
+  sessionId: string;
+  userMsgId: string;
+  startedAt: number;
+  a: ArenaCandidate;
+  b: ArenaCandidate;
+}
+
+const ATTACHMENT_ALLOWED_EXTS = [
+  '.txt',
+  '.md',
+  '.srt',
+  '.vtt',
+  '.json',
+  '.csv',
+  '.py',
+  '.ts',
+  '.rs',
+  '.hlsl',
+] as const;
+
+const ATTACHMENT_ACCEPT_ATTR = ATTACHMENT_ALLOWED_EXTS.join(',');
+const MAX_ATTACHMENT_CHARS = 24000;
+
+const FOLLOWUP_CHIPS = [
+  {
+    id: 'refine',
+    label: '✨ 更地道精炼',
+    prompt: '请将上面的回复润色得更地道、更精炼自然，保留核心专业含义与关键细节。',
+  },
+  {
+    id: 'bilingual_table',
+    label: '📊 整理为双语对照表',
+    prompt: '请将上面的核心内容整理为清晰的中英双语对照 Markdown 表格。',
+  },
+  {
+    id: 'terms',
+    label: '📖 提取核心专业术语',
+    prompt: '请提取上面内容中的核心专业术语，列出英文原词、精准中文译名及简明释义。',
+  },
+] as const;
+
+function getFileExtension(filename: string): string {
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx < 0) return '';
+  return filename.slice(dotIdx).toLowerCase();
+}
+
+function isAllowedAttachment(filename: string): boolean {
+  const ext = getFileExtension(filename);
+  return (ATTACHMENT_ALLOWED_EXTS as readonly string[]).includes(ext);
+}
+
+async function readFileAsTextSafe(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return await file.text();
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsText(file);
+  });
+}
+
+function formatElapsedMs(ms: number | null): string {
+  if (ms === null) return '生成中...';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function splitThinkTags(replyText: string): { content: string; reasoning?: string } {
+  if (replyText.includes('<think>') && replyText.includes('</think>')) {
+    const parts = replyText.split('</think>');
+    return {
+      reasoning: parts[0].replace('<think>', '').trim(),
+      content: parts.slice(1).join('</think>').trim(),
+    };
+  }
+  return { content: replyText };
+}
+
+function formatAttachmentChars(len: number): string {
+  if (len >= 1000) return `${(len / 1000).toFixed(1)}k 字`;
+  return `${len} 字`;
 }
 
 const SESSIONS_KEY = 'maobu_chat_sessions_v1';
@@ -299,11 +411,12 @@ function renderInlineTokens(
       return (
         <span
           key={pIdx}
-          className={`font-bold px-1.5 py-0.5 rounded font-mono mx-0.5 text-[0.92em] ${
-            isLight
-              ? 'text-blue-700 bg-blue-500/10 border border-blue-300/50'
-              : 'text-sky-300 bg-sky-500/15 border border-sky-400/30'
-          }`}
+          className="font-bold px-1.5 py-0.5 rounded font-mono mx-0.5 text-[0.92em] border"
+          style={{
+            color: 'var(--accent-text)',
+            background: 'var(--accent-soft)',
+            borderColor: 'var(--accent-border)',
+          }}
         >
           {renderHighlightedText(part.slice(2, -2), highlightQuery)}
         </span>
@@ -313,10 +426,10 @@ function renderInlineTokens(
       return (
         <code
           key={pIdx}
-          className={`font-mono px-1.5 py-0.5 rounded mx-0.5 text-[0.88em] ${
+          className={`font-mono px-1.5 py-0.5 rounded mx-0.5 text-[0.88em] border ${
             isLight
-              ? 'bg-slate-900/[0.06] text-slate-800 border border-slate-900/10'
-              : 'bg-white/10 text-sky-200 border border-white/10'
+              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]'
+              : 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]'
           }`}
         >
           {renderHighlightedText(part.slice(1, -1), highlightQuery)}
@@ -768,11 +881,12 @@ const FormattedContent = React.memo(function FormattedContent({
                   <blockquote
                     key={bIdx}
                     className={`my-1.5 rounded-r-xl border-l-[3px] px-3 py-1.5 backdrop-blur-xs space-y-0.5 ${
-                      isLight
-                        ? 'bg-sky-500/[0.06] text-slate-700'
-                        : 'bg-sky-400/[0.08] text-slate-200'
+                      isLight ? 'text-slate-700' : 'text-slate-200'
                     }`}
-                    style={{ borderLeftColor: 'var(--accent)' }}
+                    style={{
+                      borderLeftColor: 'var(--accent)',
+                      background: 'var(--accent-soft)',
+                    }}
                   >
                     {block.lines.map((qLine, qIdx) => (
                       <div key={qIdx}>{renderInlineTokens(qLine, isLight, highlightQuery)}</div>
@@ -997,6 +1111,49 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [messageSearchQuery, setMessageSearchQuery] = useState('');
   const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+
+  // ⚖️ 双模型同屏竞技对比模式状态
+  const [arenaEnabled, setArenaEnabled] = useState(false);
+  const [arenaModelBKey, setArenaModelBKey] = useState<string>('');
+  const [arenaBattle, setArenaBattle] = useState<ArenaBattle | null>(null);
+
+  const canUseArena = allAvailableConfigs.length >= 2;
+  const activeConfigKeyA = llm ? getConfigKey(llm) : '';
+
+  const arenaModelB = React.useMemo(() => {
+    if (!canUseArena) return null;
+    if (arenaModelBKey) {
+      const explicit = allAvailableConfigs.find((c) => getConfigKey(c) === arenaModelBKey);
+      if (explicit && getConfigKey(explicit) !== activeConfigKeyA) {
+        return explicit;
+      }
+    }
+    const different = allAvailableConfigs.find((c) => getConfigKey(c) !== activeConfigKeyA);
+    return different || allAvailableConfigs[1] || null;
+  }, [canUseArena, allAvailableConfigs, arenaModelBKey, activeConfigKeyA]);
+
+  useEffect(() => {
+    if (!canUseArena && arenaEnabled) {
+      setArenaEnabled(false);
+    }
+  }, [canUseArena, arenaEnabled]);
+
+  useEffect(() => {
+    if (arenaModelB) {
+      const keyB = getConfigKey(arenaModelB);
+      if (keyB !== arenaModelBKey) {
+        setArenaModelBKey(keyB);
+      }
+    }
+  }, [arenaModelB, arenaModelBKey, getConfigKey]);
+
+  // 📎 文档/代码附件投喂状态
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragCounterRef = useRef(0);
+  const msgSeqRef = useRef(0);
 
   // 自定义 AI 角色指令预设与 / 斜杠命令菜单状态
   const [customPresets, setCustomPresets] = useState<CustomPromptPreset[]>(() => loadCustomPresets());
@@ -1378,11 +1535,108 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     return { sessions: nextSessions, activeId };
   }, [sessions]);
 
+  const handleProcessFiles = useCallback(async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    const added: ChatAttachment[] = [];
+    const rejectedNames: string[] = [];
+    let anyTruncated = false;
+
+    for (const file of files) {
+      if (!isAllowedAttachment(file.name)) {
+        rejectedNames.push(file.name);
+        continue;
+      }
+      try {
+        const rawText = await readFileAsTextSafe(file);
+        const truncated = rawText.length > MAX_ATTACHMENT_CHARS;
+        if (truncated) anyTruncated = true;
+        const safeContent = truncated ? rawText.slice(0, MAX_ATTACHMENT_CHARS) : rawText;
+        added.push({
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name,
+          ext: getFileExtension(file.name),
+          content: safeContent,
+          originalLength: rawText.length,
+          truncated,
+        });
+      } catch {
+        rejectedNames.push(file.name);
+      }
+    }
+
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+    }
+
+    if (rejectedNames.length > 0) {
+      setAttachmentNotice(
+        `已忽略不支持或读取失败的文件：${rejectedNames.join('、')}（支持 ${ATTACHMENT_ALLOWED_EXTS.join(' / ')}）`
+      );
+    } else if (anyTruncated) {
+      setAttachmentNotice(
+        `部分文档超过 ${MAX_ATTACHMENT_CHARS.toLocaleString()} 字符上限，已自动安全截断`
+      );
+    } else {
+      setAttachmentNotice(null);
+    }
+  }, []);
+
+  const handleRemoveAttachment = useCallback((attId: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== attId));
+  }, []);
+
+  const handleAdoptArenaCandidate = useCallback(
+    (slot: 'a' | 'b') => {
+      if (!arenaBattle) return;
+      if (stopStreamRef.current) {
+        stopStreamRef.current(false);
+        setLoading(false);
+      }
+      const winner = arenaBattle[slot];
+      const adoptedMsg: ChatMessage = {
+        id: `ai_${Date.now()}`,
+        role: 'assistant',
+        content: winner.content,
+        reasoning: winner.reasoning || undefined,
+        timestamp: nowTime(),
+        model: winner.modelLabel,
+      };
+      const targetSessionId = arenaBattle.sessionId;
+      setSessions((prev) => {
+        const next = prev.map((s) =>
+          s.id !== targetSessionId
+            ? s
+            : {
+                ...s,
+                messages: [...s.messages, adoptedMsg],
+                updatedAt: Date.now(),
+              }
+        );
+        if (initializedRef.current) persistSessions(next);
+        return next;
+      });
+      setArenaBattle(null);
+    },
+    [arenaBattle]
+  );
+
+  const handleDismissArenaBattle = useCallback(() => {
+    if (stopStreamRef.current) {
+      stopStreamRef.current(false);
+      setLoading(false);
+    }
+    setArenaBattle(null);
+  }, []);
+
   const handleSend = async (textToSend?: string, replaceAnswerId?: string) => {
-    const rawText = (textToSend || input).trim();
-    if (!rawText || loading || stopStreamRef.current) return;
+    const currentAttachments = replaceAnswerId ? [] : attachments;
+    const rawText = (textToSend !== undefined ? textToSend : input).trim();
+    if ((!rawText && currentAttachments.length === 0) || loading || stopStreamRef.current) return;
 
     setErrorMsg(null);
+    setAttachmentNotice(null);
 
     // 若输入的内容包含了预设提示词，自动清洗提取纯净的用户内容展示在气泡中
     let displayContent = rawText;
@@ -1391,7 +1645,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         displayContent = displayContent.slice(p.promptPrefix.length).trimStart();
       }
     }
-    if (!displayContent) displayContent = rawText;
+    if (!displayContent) {
+      displayContent =
+        currentAttachments.length > 0
+          ? `请分析以下附加文档（${currentAttachments.map((a) => a.name).join('、')}）`
+          : rawText;
+    }
+
+    const attachmentSummaryLine =
+      currentAttachments.length > 0
+        ? `\n📎 附件：${currentAttachments.map((a) => a.name).join(' · ')}`
+        : '';
+
+    const attachmentContextBlock =
+      currentAttachments.length > 0
+        ? currentAttachments
+            .map(
+              (att) =>
+                `\n\n[附件文档: ${att.name}${att.truncated ? ` (已截断至 ${MAX_ATTACHMENT_CHARS} 字符)` : ''}]\n\`\`\`${att.ext.replace(/^\./, '') || 'text'}\n${att.content}\n\`\`\``
+            )
+            .join('')
+        : '';
 
     const currentPreset = allPresets.find((p) => p.label === activePresetLabel);
     let dynamicPromptPrefix = currentPreset?.promptPrefix || '';
@@ -1408,10 +1682,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       }
     }
 
+    const nextSeq = ++msgSeqRef.current;
     const userMsg: ChatMessage = {
-      id: `user_${Date.now()}`,
+      id: `user_${Date.now()}_${nextSeq}`,
       role: 'user',
-      content: displayContent,
+      content: `${displayContent}${attachmentSummaryLine}`,
       timestamp: nowTime(),
       mode: modeBadge,
     };
@@ -1432,7 +1707,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         model: '未配置模型',
       };
       putAnswer(warnMsg);
-      if (!textToSend) setInput('');
+      if (textToSend === undefined) setInput('');
+      setAttachments([]);
       setErrorMsg('未配置任何 AI 大模型。请点击【前往设置】添加。');
       return;
     }
@@ -1449,12 +1725,227 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         model: resolveModelLabel(llm),
       };
       putAnswer(warnMsg);
-      if (!textToSend) setInput('');
+      if (textToSend === undefined) setInput('');
+      setAttachments([]);
       setErrorMsg(`未配置 ${vendorName} 的 API 密钥。请点击【前往设置 Key】填写，或切换模型。`);
       return;
     }
 
-    const aiMsgId = replaceAnswerId || `ai_${Date.now() + 1}`;
+    const buildApiMessages = (effectiveMsgs: ChatMessage[]) =>
+      effectiveMsgs.map((m, idx) => {
+        if (idx === effectiveMsgs.length - 1 && m.role === 'user') {
+          const baseContent =
+            currentAttachments.length > 0 ? `${displayContent}${attachmentContextBlock}` : m.content;
+          if (dynamicPromptPrefix && !baseContent.startsWith(dynamicPromptPrefix)) {
+            return {
+              role: m.role,
+              content: `${dynamicPromptPrefix}${baseContent}`,
+            };
+          }
+          return {
+            role: m.role,
+            content: baseContent,
+          };
+        }
+        return {
+          role: m.role,
+          content: m.content,
+        };
+      });
+
+    // ⚖️ 双模型同屏竞技对比分支
+    if (arenaEnabled && canUseArena && arenaModelB && !replaceAnswerId) {
+      const { activeId, sessions: nextSessions } = upsertSession(activeSessionId, (msgs) => [
+        ...msgs,
+        userMsg,
+      ]);
+      if (textToSend === undefined) setInput('');
+      setAttachments([]);
+      setTranslatorContext(null);
+      setLoading(true);
+
+      const targetSession = nextSessions.find((s) => s.id === activeId);
+      const existingMsgs = targetSession?.messages ?? [userMsg];
+      const effectiveMsgs = enableContext ? existingMsgs : [userMsg];
+      const apiMessages = buildApiMessages(effectiveMsgs);
+
+      const battleId = `arena_${Date.now()}`;
+      const streamIdA = `${battleId}_a`;
+      const streamIdB = `${battleId}_b`;
+      let stopped = false;
+
+      const initialBattle: ArenaBattle = {
+        id: battleId,
+        sessionId: activeId,
+        userMsgId: userMsg.id,
+        startedAt: Date.now(),
+        a: {
+          configKey: getConfigKey(llm),
+          modelLabel: resolveModelLabel(llm),
+          vendorLabel: resolveVendor(llm),
+          content: '',
+          reasoning: '',
+          elapsedMs: null,
+          streaming: true,
+        },
+        b: {
+          configKey: getConfigKey(arenaModelB),
+          modelLabel: resolveModelLabel(arenaModelB),
+          vendorLabel: resolveVendor(arenaModelB),
+          content: '',
+          reasoning: '',
+          elapsedMs: null,
+          streaming: true,
+        },
+      };
+      setArenaBattle(initialBattle);
+
+      stopStreamRef.current = (unmounting) => {
+        stopped = true;
+        stopStreamRef.current = null;
+        void cmdCancelChatStream(streamIdA).catch(() => {});
+        void cmdCancelChatStream(streamIdB).catch(() => {});
+        if (!unmounting) {
+          setArenaBattle((prev) =>
+            prev && prev.id === battleId
+              ? {
+                  ...prev,
+                  a: prev.a.streaming
+                    ? { ...prev.a, streaming: false, content: prev.a.content || '已停止生成' }
+                    : prev.a,
+                  b: prev.b.streaming
+                    ? { ...prev.b, streaming: false, content: prev.b.content || '已停止生成' }
+                    : prev.b,
+                }
+              : prev
+          );
+        }
+      };
+
+      const runCandidate = async (slot: 'a' | 'b', cfg: LlmConfig, sId: string) => {
+        const started = performance.now();
+        const isLocal = cfg.endpoint.includes('localhost') || cfg.endpoint.includes('127.0.0.1');
+        if (!cfg.apiKey && !isLocal) {
+          const msg = `⚠️ 未检测到 **${resolveVendor(cfg)}** 的有效 API 密钥。`;
+          setArenaBattle((prev) =>
+            prev && prev.id === battleId
+              ? {
+                  ...prev,
+                  [slot]: {
+                    ...prev[slot],
+                    content: msg,
+                    error: msg,
+                    streaming: false,
+                    elapsedMs: Math.max(1, Math.round(performance.now() - started)),
+                  },
+                }
+              : prev
+          );
+          return;
+        }
+
+        let pendingDelta = '';
+        let pendingReasoning = '';
+        let lastFlushTs = 0;
+
+        const flushDelta = (force = false) => {
+          const now = Date.now();
+          if (!pendingDelta && !pendingReasoning) return;
+          if (!force && lastFlushTs !== 0 && now - lastFlushTs < 60) return;
+          const chunk = pendingDelta;
+          const rChunk = pendingReasoning;
+          pendingDelta = '';
+          pendingReasoning = '';
+          lastFlushTs = now;
+          setArenaBattle((prev) =>
+            prev && prev.id === battleId
+              ? {
+                  ...prev,
+                  [slot]: {
+                    ...prev[slot],
+                    content: prev[slot].content + chunk,
+                    reasoning: prev[slot].reasoning + rChunk,
+                  },
+                }
+              : prev
+          );
+        };
+
+        try {
+          let replyText = '';
+          try {
+            replyText = await cmdChatLlmStream(
+              apiMessages,
+              cfg,
+              (delta, reasoning) => {
+                if (stopped) return;
+                if (delta) pendingDelta += delta;
+                if (reasoning) pendingReasoning += reasoning;
+                flushDelta();
+              },
+              sId
+            );
+            if (!stopped) flushDelta(true);
+          } catch (streamErr) {
+            if (stopped) return;
+            console.warn(`Arena ${slot} stream failed, falling back to non-stream:`, streamErr);
+            replyText = await cmdChatLlm(apiMessages, cfg);
+          }
+          if (stopped) return;
+
+          const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+          const parsed = splitThinkTags(replyText);
+          setArenaBattle((prev) => {
+            if (!prev || prev.id !== battleId) return prev;
+            const curr = prev[slot];
+            return {
+              ...prev,
+              [slot]: {
+                ...curr,
+                content: parsed.content.trim() ? parsed.content : curr.content,
+                reasoning: parsed.reasoning || curr.reasoning,
+                elapsedMs,
+                streaming: false,
+              },
+            };
+          });
+        } catch (err) {
+          if (stopped) return;
+          const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+          const rawErr = typeof err === 'string' ? err : (err as Error)?.message || String(err || '');
+          const errContent = `⚠️ **请求失败**：${rawErr || '模型响应异常'}`;
+          setArenaBattle((prev) =>
+            prev && prev.id === battleId
+              ? {
+                  ...prev,
+                  [slot]: {
+                    ...prev[slot],
+                    content: errContent,
+                    error: rawErr || '模型响应异常',
+                    elapsedMs,
+                    streaming: false,
+                  },
+                }
+              : prev
+          );
+        }
+      };
+
+      try {
+        await Promise.allSettled([
+          runCandidate('a', llm, streamIdA),
+          runCandidate('b', arenaModelB, streamIdB),
+        ]);
+      } finally {
+        if (!stopped) {
+          stopStreamRef.current = null;
+          setLoading(false);
+        }
+      }
+      return;
+    }
+
+    const aiMsgId = replaceAnswerId || `ai_${Date.now()}_${++msgSeqRef.current}`;
     const aiMsg: ChatMessage = {
       id: aiMsgId,
       role: 'assistant',
@@ -1463,8 +1954,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       model: llm.model,
     };
 
+    if (arenaBattle && arenaBattle.sessionId === activeSessionId) {
+      setArenaBattle(null);
+    }
+
     const { activeId, sessions: nextSessions } = putAnswer(aiMsg);
-    if (!textToSend) setInput('');
+    if (textToSend === undefined) setInput('');
+    setAttachments([]);
     setTranslatorContext(null);
     setLoading(true);
 
@@ -1473,19 +1969,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     const existingMsgs = targetSession?.messages.slice(0, answerIndex) ?? [userMsg];
     const effectiveMsgs = enableContext ? existingMsgs : [userMsg];
     
-    // 若处于特定预设模式，在后台静默附加指令
-    const apiMessages = effectiveMsgs.map((m, idx) => {
-      if (idx === effectiveMsgs.length - 1 && m.role === 'user' && dynamicPromptPrefix && !m.content.startsWith(dynamicPromptPrefix)) {
-        return {
-          role: m.role,
-          content: `${dynamicPromptPrefix}${m.content}`,
-        };
-      }
-      return {
-        role: m.role,
-        content: m.content,
-      };
-    });
+    // 若处于特定预设模式或携带文档附件，在后台静默附加指令与上下文
+    const apiMessages = buildApiMessages(effectiveMsgs);
 
     const streamId = `chat_${aiMsgId}`;
     let stopped = false;
@@ -1662,15 +2147,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   };
 
   const handleNewSession = () => {
+    if (stopStreamRef.current) {
+      stopStreamRef.current(false);
+      setLoading(false);
+    }
     setActiveSessionId(null);
     setErrorMsg(null);
     setActivePresetLabel(null);
     setTranslatorContext(null);
+    setArenaBattle(null);
+    setAttachments([]);
+    setAttachmentNotice(null);
     setInput('');
   };
 
 
   const handleClearChat = () => {
+    setArenaBattle(null);
+    setAttachments([]);
+    setAttachmentNotice(null);
     if (activeSessionId) handleDeleteSession(activeSessionId);
     else setErrorMsg(null);
   };
@@ -1949,7 +2444,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           <div
             className="flex h-7 w-7 items-center justify-center rounded-xl text-white shadow-sm shrink-0"
             style={{
-              background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 72%, #6366f1))',
+              background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 78%, #000))',
             }}
           >
             <Bot className="h-3.5 w-3.5" />
@@ -2089,6 +2584,32 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
             <span>{showPresets ? '收起预设' : '快捷预设'}</span>
           </button>
 
+          {/* ⚖️ 双模型同屏竞技对比模式开关 */}
+          <button
+            type="button"
+            data-testid="aichat-arena-toggle"
+            disabled={!canUseArena}
+            onClick={() => {
+              if (!canUseArena) return;
+              setArenaEnabled((prev) => !prev);
+            }}
+            className={`lg-btn !px-2 !py-1 !gap-1 !text-[11px] !rounded-full font-medium whitespace-nowrap shrink-0 transition disabled:opacity-45 disabled:cursor-not-allowed ${
+              arenaEnabled && canUseArena
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold shadow-xs'
+                : ''
+            }`}
+            title={
+              canUseArena
+                ? arenaEnabled
+                  ? '关闭双模型同屏竞技对比模式'
+                  : '开启双模型同屏竞技对比模式（并发 PK 并采纳最优回答）'
+                : '配置至少 2 个可用大模型后可开启双模对比'
+            }
+          >
+            <Scale className="h-3 w-3" />
+            <span>⚖️ 双模对比</span>
+          </button>
+
           {/* 连续上下文记忆开关（当预设栏折叠时在 Header 保持显示） */}
           {!showPresets && (
             <button
@@ -2096,7 +2617,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               onClick={() => setEnableContext(!enableContext)}
               className={`lg-btn !px-2 !py-1 !gap-1 !text-[11px] !rounded-full font-semibold whitespace-nowrap shrink-0 transition ${
                 enableContext
-                  ? 'border-blue-500/50 bg-blue-500/10 text-blue-500'
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
                   : 'opacity-70'
               }`}
               title={enableContext ? '已开启连续上下文记忆' : '已关闭上下文记忆'}
@@ -2164,6 +2685,65 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           </button>
         </div>
       </div>
+
+      {/* ⚖️ 双模型竞技配置条（仅开启双模对比后挂载，不渲染任何多余 text input） */}
+      {arenaEnabled && canUseArena && llm && arenaModelB && (
+        <div
+          data-testid="aichat-arena-bar"
+          className="translator-pane rounded-2xl px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 border border-[var(--accent-border)] bg-[var(--accent-soft)] animate-fade-in"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold shrink-0"
+              style={{ background: 'var(--accent)', color: '#fff' }}
+            >
+              <Scale className="h-3 w-3" />
+              <span>双模竞技</span>
+            </span>
+            <div className="flex items-center gap-1 text-[11px] min-w-0">
+              <span className="opacity-70 shrink-0">主模型 A:</span>
+              <span className="font-mono font-semibold truncate max-w-[180px]" style={{ color: 'var(--accent-text)' }}>
+                {activeVendor} · {resolveModelLabel(llm)}
+              </span>
+            </div>
+            <span className="text-[11px] font-bold opacity-60 px-0.5">VS</span>
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="opacity-70 shrink-0">挑战者 B:</span>
+              <GlassSelect
+                value={getConfigKey(arenaModelB)}
+                options={allAvailableConfigs.map((cfg) => {
+                  const key = getConfigKey(cfg);
+                  const isSameAsA = key === activeConfigKeyA;
+                  return {
+                    value: key,
+                    label: `${resolveVendor(cfg)} · ${resolveModelLabel(cfg)}${isSameAsA ? ' (主模型)' : ''}`,
+                    disabled: isSameAsA,
+                  };
+                })}
+                onChange={(val) => setArenaModelBKey(val)}
+                searchable={false}
+                size="xs"
+                variant="pill"
+                title="选择双模型竞技对比的挑战者模型 B"
+                ariaLabel="选择对比模型 B"
+                selectTestId="aichat-arena-model-b"
+                triggerTestId="aichat-arena-model-b-trigger"
+                menuMinWidth={220}
+                triggerClassName="max-w-[220px]"
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setArenaEnabled(false)}
+            className="lg-btn lg-btn-ghost !px-2 !py-0.5 !text-[11px] shrink-0"
+            title="退出双模竞技模式"
+          >
+            <X className="h-3 w-3" />
+            <span>退出对比</span>
+          </button>
+        </div>
+      )}
 
       {/* 可折叠对话内消息搜索栏（仅用户点击搜索按钮后挂载，Esc 自动关闭并卸载） */}
       {isSearchOpen && (
@@ -2284,7 +2864,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                 <div
                   className="flex h-12 w-12 items-center justify-center rounded-2xl border shadow-sm"
                   style={{
-                    background: 'linear-gradient(135deg, var(--accent-soft), rgba(99,102,241,0.14))',
+                    background: 'linear-gradient(135deg, var(--accent-soft), color-mix(in srgb, var(--accent) 16%, transparent))',
                     borderColor: 'var(--accent-border)',
                   }}
                 >
@@ -2379,7 +2959,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               </button>
             </div>
           ) : (
-            visibleMessages.map((msg) => {
+            visibleMessages.map((msg, msgIdx) => {
               const isUser = msg.role === 'user';
               const isStreaming = streamingId === msg.id;
               const isCompact = chatDensity === 'compact';
@@ -2396,7 +2976,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                     style={
                       isUser
                         ? {
-                            background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 72%, #2563eb))',
+                            background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 82%, #000))',
                             color: '#fff',
                           }
                         : { background: 'var(--g-surface-2)', border: '1px solid var(--g-border)', color: 'var(--accent-text)' }
@@ -2433,7 +3013,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                       style={
                         isUser
                           ? {
-                              background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 78%, #2563eb))',
+                              background: 'linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 84%, #000))',
                               color: '#fff',
                             }
                           : undefined
@@ -2454,8 +3034,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                               <div
                                 className="rounded-xl border border-dashed overflow-hidden text-xs transition-all animate-fade-in"
                                 style={{
-                                  background: isLight ? 'rgba(0, 113, 227, 0.035)' : 'rgba(10, 132, 255, 0.05)',
-                                  borderColor: 'color-mix(in srgb, var(--accent) 32%, var(--g-border))',
+                                  background: 'var(--accent-soft)',
+                                  borderColor: 'var(--accent-border)',
                                 }}
                               >
                                 <button
@@ -2647,6 +3227,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                       </div>
                     )}
 
+                    {/* ✨ 智能一键追问快捷胶囊（仅在最新一条已完成 AI 回复下方展示） */}
+                    {!isUser &&
+                      !isStreaming &&
+                      !loading &&
+                      !activeMessageSearch &&
+                      !(arenaBattle && arenaBattle.sessionId === activeSessionId) &&
+                      msgIdx === visibleMessages.length - 1 &&
+                      msg.content.trim().length > 0 &&
+                      !msg.content.startsWith('⚠️') && (
+                        <div
+                          data-testid="aichat-followup-chips"
+                          className="flex flex-wrap items-center gap-1.5 pt-1.5 select-none animate-fade-in"
+                        >
+                          {FOLLOWUP_CHIPS.map((chip) => (
+                            <button
+                              key={chip.id}
+                              type="button"
+                              data-testid={`aichat-followup-${chip.id}`}
+                              onClick={() => void handleSend(chip.prompt)}
+                              className="lg-btn !px-2.5 !py-1 !text-[11px] !rounded-full font-medium transition hover:scale-[1.02] active:scale-95 cursor-pointer border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                              title={chip.prompt}
+                            >
+                              {chip.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
                     {/* Actions bar for User messages */}
                     {isUser && (
                       <div className={`flex items-center ${isCompact ? 'space-x-2 text-[11px]' : 'space-x-2.5 text-xs'} pt-0.5 px-1 select-none justify-end`}>
@@ -2697,6 +3305,124 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               );
             })
           )}
+
+          {/* ⚖️ 双模型同屏 Liquid Glass 竞技对照卡 */}
+          {arenaBattle && arenaBattle.sessionId === activeSessionId && !activeMessageSearch && (
+            <div
+              data-testid="aichat-arena-card"
+              className="animate-chat-msg-in rounded-[20px] border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3 sm:p-3.5 space-y-2.5 backdrop-blur-xl shadow-sm"
+            >
+              <div className="flex items-center justify-between gap-2 px-0.5 select-none">
+                <div className="flex items-center gap-1.5 text-xs font-bold" style={{ color: 'var(--accent-text)' }}>
+                  <Scale className="h-3.5 w-3.5 shrink-0" />
+                  <span>⚖️ 双模型同屏竞技对照 · 选择最优回答固化入对话</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDismissArenaBattle}
+                  className="lg-btn lg-btn-ghost !px-2 !py-0.5 !text-[11px]"
+                  title="关闭本次对比卡片"
+                >
+                  <X className="h-3 w-3" />
+                  <span>放弃本次对比</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(['a', 'b'] as const).map((slot) => {
+                  const cand = arenaBattle[slot];
+                  const isSlotA = slot === 'a';
+                  return (
+                    <div
+                      key={slot}
+                      data-testid={`aichat-arena-col-${slot}`}
+                      className="lg-inset !rounded-2xl flex flex-col justify-between p-3 sm:p-3.5 space-y-2.5 border border-[var(--g-border)]"
+                    >
+                      <div className="space-y-2 min-w-0">
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--g-hairline)]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="inline-flex h-5 px-1.5 items-center justify-center rounded-full text-[10px] font-bold shrink-0"
+                              style={{
+                                background: isSlotA ? 'var(--accent)' : 'var(--accent-soft)',
+                                color: isSlotA ? '#fff' : 'var(--accent-text)',
+                                border: isSlotA ? 'none' : '1px solid var(--accent-border)',
+                              }}
+                            >
+                              {isSlotA ? '模型 A' : '模型 B'}
+                            </span>
+                            <span className="text-xs font-bold truncate" title={`${cand.vendorLabel} · ${cand.modelLabel}`}>
+                              {cand.modelLabel}
+                            </span>
+                            <span className="text-[10px] opacity-65 truncate hidden sm:inline">
+                              ({cand.vendorLabel})
+                            </span>
+                          </div>
+                          <span
+                            data-testid={`aichat-arena-time-${slot}`}
+                            className="inline-flex items-center gap-1 text-[10.5px] font-mono shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          >
+                            <Clock className="h-3 w-3" />
+                            <span>{formatElapsedMs(cand.elapsedMs)}</span>
+                          </span>
+                        </div>
+
+                        {cand.reasoning && (
+                          <div
+                            className="rounded-xl border border-dashed px-2.5 py-1.5 text-[11px] font-mono max-h-24 overflow-y-auto scrollbar-thin whitespace-pre-wrap"
+                            style={{
+                              background: 'var(--accent-soft)',
+                              borderColor: 'var(--accent-border)',
+                              color: 'var(--g-text-2)',
+                            }}
+                          >
+                            💭 {cand.reasoning}
+                          </div>
+                        )}
+
+                        <div className="min-h-[64px]">
+                          {cand.content ? (
+                            <FormattedContent
+                              text={cand.content}
+                              isLight={isLight}
+                              streaming={cand.streaming}
+                              fontSize={chatFontSize}
+                              isCompact={chatDensity === 'compact'}
+                            />
+                          ) : (
+                            <div className="flex items-center gap-2 py-4 text-xs" style={{ color: 'var(--g-text-3)' }}>
+                              <span
+                                className="h-2 w-2 rounded-full animate-ping"
+                                style={{ background: 'var(--accent)' }}
+                              />
+                              <span>正在流式生成回复...</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-[var(--g-hairline)] flex items-center justify-between gap-2 select-none">
+                        <span className="text-[10.5px] font-mono opacity-65" style={{ color: 'var(--g-text-3)' }}>
+                          {cand.content.length} 字
+                        </span>
+                        <button
+                          type="button"
+                          data-testid={`aichat-arena-adopt-${slot}`}
+                          disabled={!cand.content.trim()}
+                          onClick={() => handleAdoptArenaCandidate(slot)}
+                          className="lg-btn !px-3 !py-1 !text-[11px] !rounded-full font-semibold transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed border-[var(--accent-border)] bg-[var(--accent)] text-white hover:brightness-110 active:scale-95"
+                          title={`采纳 ${cand.modelLabel} 的回复为正式对话记录`}
+                        >
+                          <Trophy className="h-3 w-3" />
+                          <span>🏆 采纳此回复</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 悬浮滚到底部按钮 */}
@@ -2714,18 +3440,70 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         {messages.length > 0 && <div ref={messagesEndRef} />}
       </div>
 
-      {/* 底部 Vision 悬浮玻璃输入舱（预设胶囊与上下文开关一体整合） */}
+      {/* 底部 Vision 悬浮玻璃输入舱（预设胶囊、文档投喂与上下文开关一体整合） */}
       <div
         data-testid="chat-composer-shell"
-        className="chat-composer-shell relative z-10 rounded-[20px] p-2.5 sm:p-3 space-y-2 shrink-0"
+        onDragEnter={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current += 1;
+          setIsDragOver(true);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+          if (dragCounterRef.current === 0) setIsDragOver(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current = 0;
+          setIsDragOver(false);
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            void handleProcessFiles(e.dataTransfer.files);
+          }
+        }}
+        className={`chat-composer-shell relative z-10 rounded-[20px] p-2.5 sm:p-3 space-y-2 shrink-0 transition-all ${
+          isDragOver ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : ''
+        }`}
       >
+        {isDragOver && (
+          <div
+            data-testid="aichat-drop-overlay"
+            className="pointer-events-none absolute inset-1 z-30 rounded-[16px] border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)] backdrop-blur-md flex items-center justify-center gap-2 text-xs font-semibold"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            <Paperclip className="h-4 w-4" />
+            <span>释放以附加文档上下文（支持 .txt / .md / .srt / .json / .py / .ts / .rs / .hlsl 等）</span>
+          </div>
+        )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ATTACHMENT_ACCEPT_ATTR}
+          multiple
+          data-testid="aichat-attach-input"
+          className="hidden"
+          onChange={(e) => {
+            const picked = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            if (picked.length > 0) {
+              void handleProcessFiles(picked);
+            }
+          }}
+        />
+
         {translatorContext && (
           <div
             data-testid="ai-chat-context-banner"
-            className={`rounded-2xl border px-3 py-2 text-xs backdrop-blur-xl transition-all ${
-              isLight
-                ? 'bg-sky-500/10 border-sky-400/30 text-slate-800 shadow-xs'
-                : 'bg-sky-500/12 border-sky-400/25 text-zinc-100 shadow-inner'
+            className={`rounded-2xl border px-3 py-2 text-xs backdrop-blur-xl transition-all border-[var(--accent-border)] bg-[var(--accent-soft)] ${
+              isLight ? 'text-slate-800 shadow-xs' : 'text-zinc-100 shadow-inner'
             }`}
           >
             <div className="flex items-center justify-between gap-2 mb-1">
@@ -2758,15 +3536,68 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               )}
               {translatorContext.translation && (
                 <div className="flex items-start gap-1.5 min-w-0">
-                  <span className={`px-1.5 py-0.2 rounded text-[10px] font-medium shrink-0 ${
-                    isLight ? 'bg-sky-500/15 text-sky-800' : 'bg-sky-400/20 text-sky-200'
-                  }`}>
+                  <span className="px-1.5 py-0.2 rounded text-[10px] font-medium shrink-0 bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)]">
                     译文
                   </span>
                   <p className="line-clamp-2 break-words opacity-90">{translatorContext.translation}</p>
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* 📎 已附加文档/代码上下文胶囊 */}
+        {(attachments.length > 0 || attachmentNotice) && (
+          <div className="space-y-1.5">
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {attachments.map((att) => (
+                  <span
+                    key={att.id}
+                    data-testid="aichat-attachment-chip"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)] max-w-full"
+                    title={
+                      att.truncated
+                        ? `${att.name}（原长 ${att.originalLength.toLocaleString()} 字，已安全截断至 ${MAX_ATTACHMENT_CHARS.toLocaleString()} 字）`
+                        : `${att.name}（${att.content.length.toLocaleString()} 字）`
+                    }
+                  >
+                    <Paperclip className="h-3 w-3 shrink-0" />
+                    <span className="truncate max-w-[180px] font-semibold">{att.name}</span>
+                    <span className="text-[10px] font-mono opacity-80 shrink-0">
+                      {formatAttachmentChars(att.content.length)}
+                      {att.truncated ? ' · 已截断' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="aichat-attachment-remove"
+                      aria-label={`移除附件 ${att.name}`}
+                      onClick={() => handleRemoveAttachment(att.id)}
+                      className="ml-0.5 rounded-full p-0.5 hover:bg-black/15 transition cursor-pointer shrink-0"
+                      title={`移除附件 ${att.name}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {attachmentNotice && (
+              <div
+                data-testid="aichat-attachment-notice"
+                className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-600 dark:text-amber-300"
+              >
+                <span className="truncate">{attachmentNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAttachmentNotice(null)}
+                  className="p-0.5 rounded hover:bg-amber-500/20 cursor-pointer shrink-0"
+                  title="关闭提示"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -3053,6 +3884,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           />
 
           <div className="flex items-center gap-1.5 shrink-0 pb-0.5 pr-0.5 select-none">
+            <button
+              type="button"
+              data-testid="aichat-attach-btn"
+              onClick={() => fileInputRef.current?.click()}
+              className={`lg-btn !h-8 !px-2.5 !rounded-xl !text-[11px] font-medium transition cursor-pointer shrink-0 flex items-center gap-1 ${
+                attachments.length > 0
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                  : ''
+              }`}
+              title="附加文档或代码文件作为上下文（支持 .txt/.md/.srt/.vtt/.json/.csv/.py/.ts/.rs/.hlsl，也支持拖拽导入）"
+            >
+              <Paperclip className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">📎 附加文档</span>
+            </button>
+
             {input.length > 0 && (
               <span className="text-[10px] font-mono opacity-50 hidden sm:inline-block" style={{ color: 'var(--g-text-3)' }}>
                 {input.length} 字
@@ -3073,9 +3919,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               <button
                 type="button"
                 onClick={() => handleSend()}
-                disabled={!input.trim()}
+                disabled={!input.trim() && attachments.length === 0}
                 className={`flex h-8 px-3.5 items-center justify-center space-x-1.5 rounded-xl transition-all cursor-pointer ${
-                  input.trim()
+                  input.trim() || attachments.length > 0
                     ? 'bg-[var(--accent)] text-white shadow-sm hover:opacity-92 hover:scale-[1.02] active:scale-95'
                     : 'opacity-65 cursor-not-allowed bg-[var(--g-surface-2)] text-[var(--g-text-2)] border border-[var(--g-border)]'
                 }`}
@@ -3186,7 +4032,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               onClick={() => setEnableContext(!enableContext)}
               className={`lg-btn !px-2.5 !py-1 !text-[11px] !rounded-full shrink-0 flex items-center space-x-1 transition ${
                 enableContext
-                  ? 'border-blue-500/50 bg-blue-500/10 text-blue-500 font-semibold'
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                   : 'opacity-70'
               }`}
               title={enableContext ? '已开启连续上下文记忆（提问时自动携带上文对话）' : '已关闭上下文记忆（单轮独立提问，更省 Token，速度更快）'}

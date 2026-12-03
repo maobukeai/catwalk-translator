@@ -118,7 +118,7 @@ function renderPinInlineTokens(content: string, isLight?: boolean) {
           return (
             <strong
               key={index}
-              className={`font-semibold ${isLight ? "text-indigo-600" : "text-indigo-300"}`}
+              className="font-semibold text-[var(--accent-text)]"
             >
               {part.slice(2, -2)}
             </strong>
@@ -128,11 +128,7 @@ function renderPinInlineTokens(content: string, isLight?: boolean) {
           return (
             <code
               key={index}
-              className={`font-mono text-[11px] px-1.5 py-0.5 rounded ${
-                isLight
-                  ? "bg-slate-100 text-indigo-700 border border-slate-200/80"
-                  : "bg-white/10 text-indigo-200 border border-white/10"
-              }`}
+              className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]"
             >
               {part.slice(1, -1)}
             </code>
@@ -359,10 +355,8 @@ function PinMarkdownContent({
                 return (
                   <blockquote
                     key={bIdx}
-                    className={`my-1 rounded-r-lg border-l-[3px] px-2.5 py-1 space-y-0.5 ${
-                      isLight
-                        ? "bg-sky-500/[0.06] text-slate-700"
-                        : "bg-sky-400/[0.08] text-zinc-200"
+                    className={`my-1 rounded-r-lg border-l-[3px] px-2.5 py-1 space-y-0.5 bg-[var(--accent-soft)] ${
+                      isLight ? "text-slate-700" : "text-zinc-200"
                     }`}
                     style={{ borderLeftColor: "var(--accent)" }}
                   >
@@ -899,11 +893,12 @@ export function PinChatView({
                 isSelected
                   ? pinPresetSlider.isReady
                     ? "font-medium text-white"
-                    : "bg-indigo-600/90 font-medium text-white shadow-xs"
+                    : "bg-indigo-600/90 !bg-[var(--accent)] font-medium text-white shadow-xs"
                   : isLight
                     ? "bg-white/70 text-slate-600 hover:bg-white hover:text-slate-900 border border-slate-200/70"
                     : "bg-white/[0.05] text-zinc-400 hover:bg-white/10 hover:text-zinc-200 border border-white/[0.08]"
               }`}
+              style={isSelected && !pinPresetSlider.isReady ? { background: "var(--accent)" } : undefined}
               title={p.promptPrefix}
               data-testid={`pin-preset-${p.id}`}
             >
@@ -947,8 +942,8 @@ export function PinChatView({
                 disabled={isLoading}
                 className={`rounded-full border px-2.5 py-0.5 text-[10.5px] transition disabled:opacity-40 cursor-pointer font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                   isLight
-                    ? "border-white/90 bg-white/85 text-[var(--accent-text)] hover:bg-white shadow-2xs"
-                    : "border-white/15 bg-white/10 text-sky-200 hover:bg-white/20 hover:text-white"
+                    ? "border-[var(--accent-border)] bg-white/85 text-[var(--accent-text)] hover:bg-white shadow-2xs"
+                    : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 hover:text-white"
                 }`}
                 data-testid={`context-action-${act.id}`}
               >
@@ -967,13 +962,19 @@ export function PinChatView({
       >
         {messages.length === 0 && !contextTerm && (
           <div className="relative flex h-full flex-col items-center justify-center py-10 text-center select-none overflow-hidden">
-            <div className="pointer-events-none absolute -top-4 h-40 w-40 rounded-full bg-gradient-to-tr from-sky-500/12 via-indigo-500/12 to-transparent blur-2xl" />
             <div
-              className={`relative flex h-12 w-12 items-center justify-center rounded-2xl mb-2.5 shadow-sm transition-transform duration-300 hover:scale-105 border ${
-                isLight
-                  ? "bg-gradient-to-br from-sky-50 to-white text-[var(--accent-text)] border-white/90 shadow-sky-500/10"
-                  : "bg-gradient-to-br from-sky-500/20 to-indigo-900/20 text-sky-300 border-white/15 shadow-black/40"
+              className="pointer-events-none absolute -top-4 h-40 w-40 rounded-full blur-2xl"
+              style={{ background: "radial-gradient(circle, var(--accent-soft), transparent 70%)" }}
+            />
+            <div
+              className={`relative flex h-12 w-12 items-center justify-center rounded-2xl mb-2.5 shadow-sm transition-transform duration-300 hover:scale-105 border text-[var(--accent-text)] border-[var(--accent-border)] ${
+                isLight ? "" : "shadow-black/40"
               }`}
+              style={{
+                background: isLight
+                  ? "linear-gradient(135deg, var(--accent-soft), rgba(255,255,255,0.92))"
+                  : "linear-gradient(135deg, var(--accent-soft), rgba(255,255,255,0.06))",
+              }}
             >
               <span className="text-xl">💬</span>
             </div>
@@ -1190,7 +1191,11 @@ export function PinChatView({
             <button
               type="submit"
               disabled={!input.trim()}
-              className="rounded-xl bg-gradient-to-r from-[var(--accent)] to-indigo-600 hover:brightness-110 px-3.5 py-2 text-xs font-semibold text-white transition-all shadow-sm shadow-sky-500/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
+              className="rounded-xl bg-[var(--accent)] hover:brightness-110 px-3.5 py-2 text-xs font-semibold text-white transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
+              style={{
+                background: "linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 82%, #000))",
+                boxShadow: "0 4px 14px color-mix(in srgb, var(--accent) 28%, transparent)",
+              }}
               title="发送消息 (Enter)"
               data-testid="pin-chat-send"
             >
