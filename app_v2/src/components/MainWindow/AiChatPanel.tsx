@@ -26,6 +26,11 @@ import {
   ChevronsUp,
   ChevronsDown,
   Plus,
+  Search,
+  Pin,
+  Volume2,
+  ArrowUpRight,
+  Wand2,
 } from 'lucide-react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { useAppTheme } from '../../hooks/useAppTheme';
@@ -36,6 +41,7 @@ import { CascadingModelSelect } from './CascadingModelSelect';
 import { resolveVendor, resolveModelLabel } from '../../services/defaultSettings';
 import type { ChatMessage, LlmConfig } from '../../services/types';
 import { cmdChatLlm, cmdChatLlmStream, cmdCancelChatStream } from '../../services/tauri';
+import { speakText } from '../../services/tts';
 
 interface AiChatPanelProps {
   initialPrompt?: string;
@@ -115,7 +121,14 @@ interface ChatSession {
   title: string;
   createdAt: number;
   updatedAt: number;
+  pinned?: boolean;
   messages: ChatMessage[];
+}
+
+interface CustomPromptPreset {
+  id: string;
+  label: string;
+  promptPrefix: string;
 }
 
 const SESSIONS_KEY = 'maobu_chat_sessions_v1';
@@ -124,6 +137,7 @@ const CHAT_FONT_SIZE_KEY = 'maobu_chat_fontsize_v1';
 const CHAT_DENSITY_KEY = 'maobu_chat_density_v1';
 const CHAT_SHOW_PRESETS_KEY = 'maobu_chat_show_presets_v1';
 const PENDING_AI_CONTEXT_KEY = 'catwalk_pending_ai_context';
+const CUSTOM_PROMPTS_KEY = 'catwalk_custom_ai_prompts_v1';
 
 interface PendingTranslatorContext {
   source: string;
@@ -149,12 +163,21 @@ function buildTranslatorFollowUpPrompt(ctx: PendingTranslatorContext): string {
   return `请深入解析以下文本的语义、重点词汇与地道表达：\n${ctx.source || ctx.translation || ''}`;
 }
 
+function sortSessions(list: ChatSession[]): ChatSession[] {
+  return [...list].sort((a, b) => {
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+}
+
 function loadSessions(): ChatSession[] {
   try {
     const raw = localStorage.getItem(SESSIONS_KEY);
     if (!raw) return [];
     const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.slice(0, MAX_SESSIONS) : [];
+    if (!Array.isArray(arr)) return [];
+    return sortSessions(arr.slice(0, MAX_SESSIONS));
   } catch {
     return [];
   }
@@ -162,9 +185,38 @@ function loadSessions(): ChatSession[] {
 
 function persistSessions(sessions: ChatSession[]) {
   try {
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.slice(0, MAX_SESSIONS)));
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sortSessions(sessions).slice(0, MAX_SESSIONS)));
   } catch {
     /* 存储满/隐私模式时静默降级为内存会话 */
+  }
+}
+
+function loadCustomPresets(): CustomPromptPreset[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PROMPTS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(
+      (item): item is CustomPromptPreset =>
+        !!item &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        typeof item.label === 'string' &&
+        item.label.trim().length > 0 &&
+        typeof item.promptPrefix === 'string' &&
+        item.promptPrefix.trim().length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+function persistCustomPresets(presets: CustomPromptPreset[]) {
+  try {
+    localStorage.setItem(CUSTOM_PROMPTS_KEY, JSON.stringify(presets));
+  } catch {
+    /* 静默降级 */
   }
 }
 
@@ -211,7 +263,36 @@ function splitCodeFences(text: string): ContentSegment[] {
   return segments.length > 0 ? segments : [{ type: 'text', content: text }];
 }
 
-function renderInlineTokens(text: string, isLight: boolean): React.ReactNode[] {
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function renderHighlightedText(text: string, highlightQuery?: string): React.ReactNode {
+  const q = highlightQuery?.trim();
+  if (!q || !text) return text;
+  const regex = new RegExp(`(${escapeRegExp(q)})`, 'gi');
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={idx}
+        data-testid="aichat-search-highlight"
+        className="rounded px-0.5 bg-amber-300/80 text-slate-950 font-medium"
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
+function renderInlineTokens(
+  text: string,
+  isLight: boolean,
+  highlightQuery?: string
+): React.ReactNode[] {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, pIdx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
@@ -224,7 +305,7 @@ function renderInlineTokens(text: string, isLight: boolean): React.ReactNode[] {
               : 'text-sky-300 bg-sky-500/15 border border-sky-400/30'
           }`}
         >
-          {part.slice(2, -2)}
+          {renderHighlightedText(part.slice(2, -2), highlightQuery)}
         </span>
       );
     }
@@ -238,12 +319,284 @@ function renderInlineTokens(text: string, isLight: boolean): React.ReactNode[] {
               : 'bg-white/10 text-sky-200 border border-white/10'
           }`}
         >
-          {part.slice(1, -1)}
+          {renderHighlightedText(part.slice(1, -1), highlightQuery)}
         </code>
       );
     }
-    return part;
+    return <React.Fragment key={pIdx}>{renderHighlightedText(part, highlightQuery)}</React.Fragment>;
   });
+}
+
+type MarkdownBlock =
+  | { type: 'heading'; level: 1 | 2 | 3 | 4; content: string }
+  | { type: 'blockquote'; lines: string[] }
+  | { type: 'hr' }
+  | { type: 'ol'; start: number; items: Array<{ num: number; content: string }> }
+  | { type: 'ul'; items: string[] }
+  | {
+      type: 'table';
+      headers: string[];
+      alignments: Array<'left' | 'center' | 'right'>;
+      rows: string[][];
+      rawMarkdown: string;
+    }
+  | { type: 'blank' }
+  | { type: 'line'; content: string };
+
+function parseTableCells(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map((c) => c.trim());
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') && !/^:?-{2,}:?$/.test(trimmed)) return false;
+  const cells = parseTableCells(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function parseTableAlignments(line: string): Array<'left' | 'center' | 'right'> {
+  return parseTableCells(line).map((c) => {
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function parseMarkdownBlocks(text: string): MarkdownBlock[] {
+  const lines = text.split(/\r?\n/);
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed === '') {
+      blocks.push({ type: 'blank' });
+      i++;
+      continue;
+    }
+
+    // GFM Markdown Table
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      isTableSeparatorLine(lines[i + 1])
+    ) {
+      const headers = parseTableCells(line);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      const rawLines = [line, lines[i + 1]];
+      const rows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length) {
+        const rowLine = lines[j];
+        if (rowLine.trim() === '' || !rowLine.includes('|') || isTableSeparatorLine(rowLine)) {
+          break;
+        }
+        rawLines.push(rowLine);
+        rows.push(parseTableCells(rowLine));
+        j++;
+      }
+      blocks.push({
+        type: 'table',
+        headers,
+        alignments,
+        rows,
+        rawMarkdown: rawLines.join('\n'),
+      });
+      i = j;
+      continue;
+    }
+
+    // Horizontal Rule
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ type: 'hr' });
+      i++;
+      continue;
+    }
+
+    // Heading (# / ## / ### / ####)
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({
+        type: 'heading',
+        level: headingMatch[1].length as 1 | 2 | 3 | 4,
+        content: headingMatch[2].trim(),
+      });
+      i++;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      blocks.push({ type: 'blockquote', lines: quoteLines });
+      continue;
+    }
+
+    // Ordered List (1. ...)
+    const olMatch = /^(\d+)\.\s+(.*)$/.exec(trimmed);
+    if (olMatch) {
+      const items: Array<{ num: number; content: string }> = [];
+      const start = parseInt(olMatch[1], 10) || 1;
+      while (i < lines.length) {
+        const m = /^(\d+)\.\s+(.*)$/.exec(lines[i].trim());
+        if (!m) break;
+        items.push({ num: parseInt(m[1], 10) || items.length + 1, content: m[2] });
+        i++;
+      }
+      blocks.push({ type: 'ol', start, items });
+      continue;
+    }
+
+    // Unordered List (- / * / +)
+    const ulMatch = /^[-*+]\s+(.*)$/.exec(trimmed);
+    if (ulMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = /^[-*+]\s+(.*)$/.exec(lines[i].trim());
+        if (!m) break;
+        items.push(m[1]);
+        i++;
+      }
+      blocks.push({ type: 'ul', items });
+      continue;
+    }
+
+    blocks.push({ type: 'line', content: line });
+    i++;
+  }
+
+  return blocks;
+}
+
+function TableBlockCard({
+  headers,
+  alignments,
+  rows,
+  rawMarkdown,
+  isLight,
+  highlightQuery,
+}: {
+  headers: string[];
+  alignments: Array<'left' | 'center' | 'right'>;
+  rows: string[][];
+  rawMarkdown: string;
+  isLight: boolean;
+  highlightQuery?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopyTable = () => {
+    navigator.clipboard?.writeText?.(rawMarkdown)?.catch?.(() => {});
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 2000);
+  };
+
+  const alignClass = (idx: number) => {
+    const a = alignments[idx] || 'left';
+    if (a === 'center') return 'text-center';
+    if (a === 'right') return 'text-right';
+    return 'text-left';
+  };
+
+  return (
+    <div
+      data-testid="chat-md-table"
+      className={`my-2 overflow-x-auto scrollbar-thin rounded-xl border backdrop-blur-md shadow-xs ${
+        isLight
+          ? 'bg-white/75 border-slate-200/80 text-slate-800'
+          : 'bg-white/[0.04] border-white/12 text-slate-100'
+      }`}
+    >
+      <div
+        className={`flex items-center justify-between px-3 py-1.5 text-[10.5px] border-b select-none ${
+          isLight
+            ? 'bg-slate-900/[0.03] border-slate-200/70 text-slate-500'
+            : 'bg-white/[0.05] border-white/10 text-slate-300'
+        }`}
+      >
+        <span className="font-semibold tracking-wide">表格 ({rows.length} 行)</span>
+        <button
+          type="button"
+          onClick={handleCopyTable}
+          data-testid="chat-md-table-copy"
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition cursor-pointer ${
+            isLight ? 'hover:bg-slate-200/70 text-slate-700' : 'hover:bg-white/10 text-slate-200'
+          }`}
+          title="复制表格"
+        >
+          {copied ? (
+            <>
+              <Check className="h-3 w-3 text-emerald-500" />
+              <span className="text-emerald-500 font-semibold">已复制</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3" />
+              <span>复制表格</span>
+            </>
+          )}
+        </button>
+      </div>
+      <table className="w-full border-collapse text-[0.9em]">
+        <thead>
+          <tr
+            className={
+              isLight
+                ? 'bg-slate-900/[0.035] border-b border-slate-200/80'
+                : 'bg-white/[0.06] border-b border-white/10'
+            }
+          >
+            {headers.map((cell, cIdx) => (
+              <th
+                key={cIdx}
+                className={`px-3 py-1.5 font-semibold whitespace-nowrap ${alignClass(cIdx)}`}
+              >
+                {renderInlineTokens(cell, isLight, highlightQuery)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, rIdx) => (
+            <tr
+              key={rIdx}
+              className={`border-b last:border-b-0 transition-colors ${
+                isLight
+                  ? `border-slate-200/60 ${rIdx % 2 === 1 ? 'bg-slate-900/[0.02]' : ''}`
+                  : `border-white/[0.07] ${rIdx % 2 === 1 ? 'bg-white/[0.025]' : ''}`
+              }`}
+            >
+              {headers.map((_, cIdx) => (
+                <td key={cIdx} className={`px-3 py-1.5 align-top ${alignClass(cIdx)}`}>
+                  {renderInlineTokens(row[cIdx] ?? '', isLight, highlightQuery)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 function CodeBlockCard({
@@ -306,7 +659,7 @@ function CodeBlockCard({
 }
 
 /**
- * 格式化轻量 Markdown（围栏代码块、行内代码、**bold** 高亮与 - 列表项）。
+ * 富 Markdown 排版引擎（支持围栏代码块、GFM 表格、标题、有序/无序列表、毛玻璃引用块、分割线、行内代码与搜索高亮）。
  * React.memo：流式输出期间 delta 只重渲染正在生成的消息，
  * 其余已完成消息 props 不变直接跳过（30 会话列表不再全量重算）。
  */
@@ -316,12 +669,14 @@ const FormattedContent = React.memo(function FormattedContent({
   streaming,
   fontSize = 'medium',
   isCompact = false,
+  highlightQuery,
 }: {
   text: string;
   isLight: boolean;
   streaming: boolean;
   fontSize?: 'small' | 'medium' | 'large';
   isCompact?: boolean;
+  highlightQuery?: string;
 }) {
   const segments = splitCodeFences(text);
   const sizeClass =
@@ -340,38 +695,152 @@ const FormattedContent = React.memo(function FormattedContent({
           return <CodeBlockCard key={`code-${sIdx}`} lang={seg.lang} code={seg.content} isLight={isLight} />;
         }
 
-        const lines = seg.content.split('\n');
+        const blocks = parseMarkdownBlocks(seg.content);
         return (
           <React.Fragment key={`txt-${sIdx}`}>
-            {lines.map((line, idx) => {
-              const trimmed = line.trim();
-              const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('* ');
-              const contentStr = isBullet ? trimmed.substring(2) : line;
-              const lineNodes = renderInlineTokens(contentStr, isLight);
-
-              if (isBullet) {
+            {blocks.map((block, bIdx) => {
+              if (block.type === 'table') {
                 return (
-                  <div key={idx} className={`flex items-start ${isCompact ? 'space-x-1.5 my-0.5' : 'space-x-2 my-1'} pl-1`}>
-                    <span className="shrink-0 mt-0.5 text-[0.85em]" style={{ color: 'var(--accent-text)' }}>•</span>
-                    <span className="flex-1">{lineNodes}</span>
-                  </div>
+                  <TableBlockCard
+                    key={bIdx}
+                    headers={block.headers}
+                    alignments={block.alignments}
+                    rows={block.rows}
+                    rawMarkdown={block.rawMarkdown}
+                    isLight={isLight}
+                    highlightQuery={highlightQuery}
+                  />
                 );
+              }
+
+              if (block.type === 'hr') {
+                return (
+                  <hr
+                    key={bIdx}
+                    className="my-2.5 border-0 h-px"
+                    style={{ background: 'var(--g-hairline)' }}
+                  />
+                );
+              }
+
+              if (block.type === 'heading') {
+                const contentNodes = renderInlineTokens(block.content, isLight, highlightQuery);
+                if (block.level === 1) {
+                  return (
+                    <h1
+                      key={bIdx}
+                      className="text-[1.28em] font-bold tracking-tight pt-1.5 pb-1 border-b border-[var(--g-hairline)]"
+                    >
+                      {contentNodes}
+                    </h1>
+                  );
+                }
+                if (block.level === 2) {
+                  return (
+                    <h2
+                      key={bIdx}
+                      className="text-[1.16em] font-bold tracking-tight pt-1 pb-0.5"
+                    >
+                      {contentNodes}
+                    </h2>
+                  );
+                }
+                if (block.level === 3) {
+                  return (
+                    <h3
+                      key={bIdx}
+                      className="text-[1.06em] font-semibold tracking-tight pt-0.5"
+                      style={{ color: 'var(--accent-text)' }}
+                    >
+                      {contentNodes}
+                    </h3>
+                  );
+                }
+                return (
+                  <h4 key={bIdx} className="text-[1em] font-semibold pt-0.5">
+                    {contentNodes}
+                  </h4>
+                );
+              }
+
+              if (block.type === 'blockquote') {
+                return (
+                  <blockquote
+                    key={bIdx}
+                    className={`my-1.5 rounded-r-xl border-l-[3px] px-3 py-1.5 backdrop-blur-xs space-y-0.5 ${
+                      isLight
+                        ? 'bg-sky-500/[0.06] text-slate-700'
+                        : 'bg-sky-400/[0.08] text-slate-200'
+                    }`}
+                    style={{ borderLeftColor: 'var(--accent)' }}
+                  >
+                    {block.lines.map((qLine, qIdx) => (
+                      <div key={qIdx}>{renderInlineTokens(qLine, isLight, highlightQuery)}</div>
+                    ))}
+                  </blockquote>
+                );
+              }
+
+              if (block.type === 'ol') {
+                return (
+                  <ol
+                    key={bIdx}
+                    start={block.start}
+                    className={`list-none pl-1 ${isCompact ? 'space-y-0.5 my-0.5' : 'space-y-1 my-1'}`}
+                  >
+                    {block.items.map((item, itemIdx) => (
+                      <li key={itemIdx} className="flex items-start space-x-2">
+                        <span
+                          className="shrink-0 font-mono font-semibold text-[0.88em] mt-0.5 min-w-[1.25rem]"
+                          style={{ color: 'var(--accent-text)' }}
+                        >
+                          {item.num}.
+                        </span>
+                        <span className="flex-1">
+                          {renderInlineTokens(item.content, isLight, highlightQuery)}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                );
+              }
+
+              if (block.type === 'ul') {
+                return (
+                  <ul
+                    key={bIdx}
+                    className={`list-none pl-1 ${isCompact ? 'space-y-0.5 my-0.5' : 'space-y-1 my-1'}`}
+                  >
+                    {block.items.map((item, itemIdx) => (
+                      <li key={itemIdx} className={`flex items-start ${isCompact ? 'space-x-1.5' : 'space-x-2'}`}>
+                        <span className="shrink-0 mt-0.5 text-[0.85em]" style={{ color: 'var(--accent-text)' }}>
+                          •
+                        </span>
+                        <span className="flex-1">
+                          {renderInlineTokens(item, isLight, highlightQuery)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+
+              if (block.type === 'blank') {
+                return <div key={bIdx} className={isCompact ? 'h-1.5' : 'h-2'} />;
               }
 
               return (
                 <div
-                  key={idx}
+                  key={bIdx}
                   className={
-                    trimmed === ''
-                      ? isCompact ? 'h-1.5' : 'h-2'
-                      : fontSize === 'small'
+                    fontSize === 'small'
                       ? 'min-h-[1.15rem]'
                       : fontSize === 'large'
                       ? 'min-h-[1.65rem]'
                       : 'min-h-[1.35rem]'
                   }
                 >
-                  {lineNodes}
+                  {renderInlineTokens(block.content, isLight, highlightQuery)}
                 </div>
               );
             })}
@@ -524,6 +993,50 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const [exportedToast, setExportedToast] = useState(false);
   const [translatorContext, setTranslatorContext] = useState<PendingTranslatorContext | null>(null);
 
+  // 对话内搜索与历史会话搜索状态（默认闭合，保证初始渲染仅存在唯一 textbox）
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [messageSearchQuery, setMessageSearchQuery] = useState('');
+  const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+
+  // 自定义 AI 角色指令预设与 / 斜杠命令菜单状态
+  const [customPresets, setCustomPresets] = useState<CustomPromptPreset[]>(() => loadCustomPresets());
+  const [isCustomPresetFormOpen, setIsCustomPresetFormOpen] = useState(false);
+  const [customPresetName, setCustomPresetName] = useState('');
+  const [customPresetPrompt, setCustomPresetPrompt] = useState('');
+  const [customPresetError, setCustomPresetError] = useState('');
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+  const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
+
+  const allPresets = React.useMemo(() => {
+    return [
+      ...PROMPT_PRESETS.map((p) => ({ ...p, isCustom: false as const })),
+      ...customPresets.map((p) => ({
+        id: p.id,
+        label: p.label,
+        promptPrefix: p.promptPrefix,
+        icon: Wand2,
+        isCustom: true as const,
+      })),
+    ];
+  }, [customPresets]);
+
+  const isSlashMenuOpen = input.startsWith('/') && !input.includes('\n') && !slashMenuDismissed;
+  const slashQuery = isSlashMenuOpen ? input.slice(1).trim().toLowerCase() : '';
+  const slashFilteredPresets = React.useMemo(() => {
+    if (!isSlashMenuOpen) return [];
+    if (!slashQuery) return allPresets;
+    return allPresets.filter(
+      (p) =>
+        p.label.toLowerCase().includes(slashQuery) ||
+        p.id.toLowerCase().includes(slashQuery) ||
+        p.promptPrefix.toLowerCase().includes(slashQuery)
+    );
+  }, [isSlashMenuOpen, slashQuery, allPresets]);
+
+  useEffect(() => {
+    setSlashSelectedIndex(0);
+  }, [slashQuery, isSlashMenuOpen]);
+
   // 聊天文字字号（小 12px / 中 14.5px / 大 17.5px）与紧凑排版状态
   const [chatFontSize, setChatFontSize] = useState<'small' | 'medium' | 'large'>(() => {
     try {
@@ -571,7 +1084,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   };
 
   const chatFontSizeSlider = useSlidingIndicator<HTMLDivElement>(chatFontSize);
-  const presetSlider = useSlidingIndicator<HTMLDivElement>(activePresetLabel, [showPresets]);
+  const presetSlider = useSlidingIndicator<HTMLDivElement>(activePresetLabel, [showPresets, customPresets.length]);
 
   const stopStreamRef = useRef<((unmounting: boolean) => void) | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -677,6 +1190,28 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     : null;
   const messages = activeSession?.messages ?? [];
 
+  const activeMessageSearch = isSearchOpen ? messageSearchQuery.trim() : '';
+  const visibleMessages = React.useMemo(() => {
+    if (!activeMessageSearch) return messages;
+    const q = activeMessageSearch.toLowerCase();
+    return messages.filter(
+      (m) =>
+        m.content.toLowerCase().includes(q) ||
+        (m.reasoning ? m.reasoning.toLowerCase().includes(q) : false)
+    );
+  }, [messages, activeMessageSearch]);
+
+  const sortedAndFilteredSessions = React.useMemo(() => {
+    const sorted = sortSessions(sessions);
+    const q = sessionSearchQuery.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter(
+      (sess) =>
+        sess.title.toLowerCase().includes(q) ||
+        sess.messages.some((m) => m.content.toLowerCase().includes(q))
+    );
+  }, [sessions, sessionSearchQuery]);
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   };
@@ -775,6 +1310,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     }
   };
 
+  const handleTogglePinSession = (sessId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = sortSessions(
+      sessions.map((s) => (s.id === sessId ? { ...s, pinned: !s.pinned } : s))
+    );
+    setSessions(next);
+    persistSessions(next);
+  };
+
   const handleStartRenameSession = (sess: ChatSession, e: React.MouseEvent) => {
     e.stopPropagation();
     setEditingSessionId(sess.id);
@@ -786,8 +1330,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       setEditingSessionId(null);
       return;
     }
-    const next = sessions.map((s) =>
-      s.id === sessId ? { ...s, title: editingSessionTitle.trim() } : s
+    const next = sortSessions(
+      sessions.map((s) =>
+        s.id === sessId ? { ...s, title: editingSessionTitle.trim() } : s
+      )
     );
     setSessions(next);
     persistSessions(next);
@@ -825,7 +1371,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       nextSessions = [newSession, ...sessions.filter((s) => s.id !== newSession.id)];
       activeId = newSession.id;
     }
-    nextSessions = nextSessions.slice(0, MAX_SESSIONS);
+    nextSessions = sortSessions(nextSessions).slice(0, MAX_SESSIONS);
     setSessions(nextSessions);
     setActiveSessionId(activeId);
     if (initializedRef.current) persistSessions(nextSessions);
@@ -840,14 +1386,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
     // 若输入的内容包含了预设提示词，自动清洗提取纯净的用户内容展示在气泡中
     let displayContent = rawText;
-    for (const p of PROMPT_PRESETS) {
+    for (const p of allPresets) {
       if (displayContent.startsWith(p.promptPrefix)) {
         displayContent = displayContent.slice(p.promptPrefix.length).trimStart();
       }
     }
     if (!displayContent) displayContent = rawText;
 
-    const currentPreset = PROMPT_PRESETS.find((p) => p.label === activePresetLabel);
+    const currentPreset = allPresets.find((p) => p.label === activePresetLabel);
     let dynamicPromptPrefix = currentPreset?.promptPrefix || '';
     let modeBadge = activePresetLabel || undefined;
 
@@ -1137,7 +1683,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       // 保持输入框干净清爽，若有历史残留长前缀则自动清除
       setInput((prev) => {
         let cleaned = prev;
-        for (const p of PROMPT_PRESETS) {
+        for (const p of allPresets) {
           if (cleaned.startsWith(p.promptPrefix)) {
             cleaned = cleaned.slice(p.promptPrefix.length);
           }
@@ -1147,6 +1693,72 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     }
   };
 
+  const handleSelectSlashPreset = (label: string) => {
+    setActivePresetLabel(label);
+    setInput('');
+    setSlashSelectedIndex(0);
+    setSlashMenuDismissed(false);
+    textareaRef.current?.focus();
+  };
+
+  const handleAddCustomPreset = () => {
+    const trimmedName = customPresetName.trim();
+    const trimmedPrompt = customPresetPrompt.trim();
+    if (!trimmedName || !trimmedPrompt) {
+      setCustomPresetError('请填写指令名称与角色提示词内容');
+      return;
+    }
+    if (allPresets.some((p) => p.label === trimmedName)) {
+      setCustomPresetError(`已存在名为「${trimmedName}」的指令预设`);
+      return;
+    }
+    const nextPreset: CustomPromptPreset = {
+      id: `custom_${Date.now()}`,
+      label: trimmedName,
+      promptPrefix: trimmedPrompt.endsWith('\n') ? trimmedPrompt : `${trimmedPrompt}\n`,
+    };
+    const nextList = [...customPresets, nextPreset];
+    setCustomPresets(nextList);
+    persistCustomPresets(nextList);
+    setCustomPresetName('');
+    setCustomPresetPrompt('');
+    setCustomPresetError('');
+    setIsCustomPresetFormOpen(false);
+  };
+
+  const handleDeleteCustomPreset = (presetId: string, label: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextList = customPresets.filter((p) => p.id !== presetId);
+    setCustomPresets(nextList);
+    persistCustomPresets(nextList);
+    if (activePresetLabel === label) {
+      setActivePresetLabel(null);
+    }
+  };
+
+  const handleSendToTranslator = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    window.dispatchEvent(
+      new CustomEvent('catwalk:open-in-translator', {
+        detail: { text: trimmed },
+      })
+    );
+  };
+
+  const handleToggleSearch = () => {
+    setIsSearchOpen((prev) => {
+      if (prev) setMessageSearchQuery('');
+      return !prev;
+    });
+  };
+
+  const handleCloseHistory = () => {
+    setIsHistoryOpen(false);
+    setSessionSearchQuery('');
+    setEditingSessionId(null);
+  };
+
   return (
     <div className="flex flex-col flex-1 h-full min-h-0 w-full gap-2.5 select-text relative">
       {/* 历史会话滑出式毛玻璃抽屉 */}
@@ -1154,7 +1766,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         <>
           <div
             className="absolute inset-0 z-20 rounded-2xl bg-black/15 backdrop-blur-[2px] animate-fade-in"
-            onClick={() => setIsHistoryOpen(false)}
+            onClick={handleCloseHistory}
             aria-hidden="true"
           />
           <div
@@ -1178,12 +1790,47 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIsHistoryOpen(false)}
+                  onClick={handleCloseHistory}
                   className="lg-btn lg-btn-ghost !p-1"
                   title="关闭抽屉"
                 >
                   <X className="h-4 w-4" />
                 </button>
+              </div>
+            </div>
+
+            {/* 历史会话搜索框 */}
+            <div className="px-2.5 pt-2.5 pb-1">
+              <div className="relative flex items-center">
+                <Search
+                  className="h-3.5 w-3.5 absolute left-2.5 pointer-events-none"
+                  style={{ color: 'var(--g-text-3)' }}
+                />
+                <input
+                  type="text"
+                  data-testid="aichat-session-search"
+                  value={sessionSearchQuery}
+                  onChange={(e) => setSessionSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      if (sessionSearchQuery) setSessionSearchQuery('');
+                      else handleCloseHistory();
+                    }
+                  }}
+                  placeholder="搜索历史会话标题或内容..."
+                  className="lg-input w-full !pl-8 !pr-7 !py-1.5 text-xs"
+                />
+                {sessionSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSessionSearchQuery('')}
+                    className="absolute right-2 p-0.5 rounded hover:bg-[var(--g-surface-3)] cursor-pointer"
+                    style={{ color: 'var(--g-text-3)' }}
+                    title="清空会话搜索"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1193,16 +1840,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                 <div className="p-8 text-center text-xs" style={{ color: 'var(--g-text-3)' }}>
                   暂无历史对话记录
                 </div>
+              ) : sortedAndFilteredSessions.length === 0 ? (
+                <div className="p-8 text-center text-xs" style={{ color: 'var(--g-text-3)' }}>
+                  未找到匹配的历史会话
+                </div>
               ) : (
-                sessions.map((sess) => {
+                sortedAndFilteredSessions.map((sess) => {
                   const isActive = sess.id === activeSessionId;
                   const isEditing = editingSessionId === sess.id;
                   return (
                     <div
                       key={sess.id}
+                      data-testid={`aichat-session-item-${sess.id}`}
+                      data-pinned={sess.pinned ? 'true' : 'false'}
                       onClick={() => {
                         setActiveSessionId(sess.id);
-                        setIsHistoryOpen(false);
+                        handleCloseHistory();
                       }}
                       className={`group flex items-center justify-between p-2.5 rounded-xl cursor-pointer text-xs transition border ${
                         isActive
@@ -1214,6 +1867,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                         {isEditing ? (
                           <input
                             type="text"
+                            data-testid="aichat-session-rename-input"
                             value={editingSessionTitle}
                             onChange={(e) => setEditingSessionTitle(e.target.value)}
                             onBlur={() => handleSaveRenameSession(sess.id)}
@@ -1226,7 +1880,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                             className="lg-input !py-0.5 !px-1.5 text-xs w-full"
                           />
                         ) : (
-                          <div className="truncate font-medium">{sess.title}</div>
+                          <div className="flex items-center gap-1 min-w-0">
+                            {sess.pinned && (
+                              <Pin
+                                className="h-3 w-3 shrink-0 fill-current"
+                                style={{ color: 'var(--accent-text)' }}
+                                aria-label="已置顶"
+                              />
+                            )}
+                            <span className="truncate font-medium">{sess.title}</span>
+                          </div>
                         )}
                         <div className="text-[10px] mt-0.5 text-[var(--g-text-3)] flex items-center space-x-1.5">
                           <span>{sess.messages.length} 条对话</span>
@@ -1235,11 +1898,29 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                         </div>
                       </div>
 
-                      <div className="flex items-center space-x-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div
+                        className={`flex items-center space-x-1 transition-opacity ${
+                          sess.pinned ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                      >
                         <button
                           type="button"
+                          data-testid="aichat-session-pin-btn"
+                          onClick={(e) => handleTogglePinSession(sess.id, e)}
+                          className={`p-1 rounded hover:bg-[var(--g-surface-3)] transition cursor-pointer ${
+                            sess.pinned
+                              ? 'text-[var(--accent-text)]'
+                              : 'text-[var(--g-text-3)] hover:text-[var(--g-text-1)]'
+                          }`}
+                          title={sess.pinned ? '取消置顶' : '置顶会话'}
+                        >
+                          <Pin className={`h-3 w-3 ${sess.pinned ? 'fill-current' : ''}`} />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="aichat-session-rename-btn"
                           onClick={(e) => handleStartRenameSession(sess, e)}
-                          className="p-1 rounded hover:bg-[var(--g-surface-3)] text-[var(--g-text-3)] hover:text-[var(--g-text-1)]"
+                          className="p-1 rounded hover:bg-[var(--g-surface-3)] text-[var(--g-text-3)] hover:text-[var(--g-text-1)] cursor-pointer"
                           title="重命名会话"
                         >
                           <Pencil className="h-3 w-3" />
@@ -1247,7 +1928,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                         <button
                           type="button"
                           onClick={(e) => handleDeleteSession(sess.id, e)}
-                          className="p-1 rounded hover:bg-red-500/10 text-[var(--g-text-3)] hover:text-red-500"
+                          className="p-1 rounded hover:bg-red-500/10 text-[var(--g-text-3)] hover:text-red-500 cursor-pointer"
                           title="删除此会话"
                         >
                           <Trash2 className="h-3 w-3" />
@@ -1427,6 +2108,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
           <button
             type="button"
+            data-testid="aichat-search-toggle"
+            onClick={handleToggleSearch}
+            className={`lg-btn !px-2 !py-1 !gap-1 !text-[11px] !rounded-full font-medium whitespace-nowrap shrink-0 transition ${
+              isSearchOpen ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold shadow-xs' : ''
+            }`}
+            title="搜索当前对话内容"
+          >
+            <Search className="h-3 w-3" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsHistoryOpen(!isHistoryOpen)}
             className={`lg-btn !px-2 !py-1 !gap-1 !text-[11px] !rounded-full font-medium whitespace-nowrap shrink-0 transition ${
               isHistoryOpen ? 'lg-btn-primary font-semibold' : ''
@@ -1471,6 +2164,63 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           </button>
         </div>
       </div>
+
+      {/* 可折叠对话内消息搜索栏（仅用户点击搜索按钮后挂载，Esc 自动关闭并卸载） */}
+      {isSearchOpen && (
+        <div
+          data-testid="aichat-search-bar"
+          className="translator-pane rounded-2xl px-3 py-1.5 flex items-center gap-2 shrink-0 animate-fade-in"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
+          <input
+            type="text"
+            data-testid="aichat-search-input"
+            value={messageSearchQuery}
+            onChange={(e) => setMessageSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setIsSearchOpen(false);
+                setMessageSearchQuery('');
+              }
+            }}
+            autoFocus
+            placeholder="搜索当前对话中的关键词... (按 Esc 关闭)"
+            className="flex-1 bg-transparent border-0 text-xs focus:outline-none focus:ring-0"
+            style={{ color: 'var(--g-text)' }}
+          />
+          {activeMessageSearch && (
+            <span
+              data-testid="aichat-search-count"
+              className="text-[11px] font-mono px-2 py-0.5 rounded-full shrink-0"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+            >
+              {visibleMessages.length} / {messages.length} 条命中
+            </span>
+          )}
+          {messageSearchQuery && (
+            <button
+              type="button"
+              onClick={() => setMessageSearchQuery('')}
+              className="lg-btn lg-btn-ghost !px-1.5 !py-0.5 !text-[11px] shrink-0"
+              title="清空搜索词"
+            >
+              清空
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setIsSearchOpen(false);
+              setMessageSearchQuery('');
+            }}
+            className="lg-btn lg-btn-ghost !p-1 shrink-0"
+            title="关闭搜索栏 (Esc)"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* 居中可读聊天消息流主视图 */}
       <div
@@ -1614,8 +2364,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                 </div>
               </div>
             </div>
+          ) : visibleMessages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 text-center space-y-2">
+              <Search className="h-6 w-6 opacity-40" style={{ color: 'var(--g-text-3)' }} />
+              <div className="text-xs font-medium" style={{ color: 'var(--g-text-2)' }}>
+                未找到包含「{activeMessageSearch}」的消息
+              </div>
+              <button
+                type="button"
+                onClick={() => setMessageSearchQuery('')}
+                className="lg-btn !px-3 !py-1 !text-[11px]"
+              >
+                清除搜索条件
+              </button>
+            </div>
           ) : (
-            messages.map((msg) => {
+            visibleMessages.map((msg) => {
               const isUser = msg.role === 'user';
               const isStreaming = streamingId === msg.id;
               const isCompact = chatDensity === 'compact';
@@ -1676,7 +2440,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                       }
                     >
                       {isUser ? (
-                        <p className="whitespace-pre-wrap select-text">{msg.content}</p>
+                        <p className="whitespace-pre-wrap select-text">
+                          {renderHighlightedText(msg.content, activeMessageSearch)}
+                        </p>
                       ) : (
                         <div className={isCompact ? 'space-y-2' : 'space-y-2.5'}>
                           {/* 深度思考过程 / 思路文字折叠卡片：回复完默认闭合，限高紧凑不遮挡上下文 */}
@@ -1774,6 +2540,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                               streaming={isStreaming}
                               fontSize={chatFontSize}
                               isCompact={isCompact}
+                              highlightQuery={activeMessageSearch}
                             />
                           ) : null}
                         </div>
@@ -1782,7 +2549,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
                     {/* Actions bar for AI messages */}
                     {!isUser && (
-                      <div className={`flex items-center ${isCompact ? 'space-x-2.5 pt-0.5 text-[11px]' : 'space-x-3 pt-0.5 text-xs'} px-1 select-none`}>
+                      <div className={`flex flex-wrap items-center gap-y-1 ${isCompact ? 'space-x-2.5 pt-0.5 text-[11px]' : 'space-x-3 pt-0.5 text-xs'} px-1 select-none`}>
                         {msg.content && (
                           <button
                             type="button"
@@ -1801,6 +2568,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                                 <span>复制回答</span>
                               </>
                             )}
+                          </button>
+                        )}
+
+                        {msg.content && (
+                          <button
+                            type="button"
+                            data-testid="aichat-speak-btn"
+                            onClick={() => speakText(msg.content)}
+                            className="flex items-center space-x-1 transition cursor-pointer hover:opacity-80"
+                            style={{ color: 'var(--g-text-3)' }}
+                            title="朗读此条回答"
+                          >
+                            <Volume2 className="h-3.5 w-3.5" />
+                            <span>朗读</span>
+                          </button>
+                        )}
+
+                        {msg.content && (
+                          <button
+                            type="button"
+                            data-testid="aichat-send-to-translator"
+                            onClick={() => handleSendToTranslator(msg.content)}
+                            className="flex items-center space-x-1 transition cursor-pointer hover:opacity-80"
+                            style={{ color: 'var(--g-text-3)' }}
+                            title="将此回答送回翻译工作台"
+                          >
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                            <span>送回翻译台</span>
                           </button>
                         )}
 
@@ -2009,7 +2804,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
             <button
               type="button"
               onClick={() => {
-                const currentPreset = PROMPT_PRESETS.find((p) => p.label === activePresetLabel);
+                const currentPreset = allPresets.find((p) => p.label === activePresetLabel);
                 if (currentPreset && input.startsWith(currentPreset.promptPrefix)) {
                   setInput(input.slice(currentPreset.promptPrefix.length));
                 }
@@ -2024,12 +2819,214 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           </div>
         )}
 
+        {/* 自定义指令玻璃表单（仅点击 + 自定义指令后挂载，严守默认单 textbox 红线） */}
+        {isCustomPresetFormOpen && (
+          <div
+            data-testid="aichat-custom-preset-form"
+            className={`rounded-2xl border p-3 space-y-2 backdrop-blur-xl animate-fade-in ${
+              isLight
+                ? 'bg-white/85 border-slate-200/90 shadow-sm'
+                : 'bg-slate-900/75 border-white/15 shadow-lg'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-bold" style={{ color: 'var(--accent-text)' }}>
+                <Wand2 className="h-3.5 w-3.5" />
+                <span>新建自定义 AI 角色指令</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCustomPresetFormOpen(false);
+                  setCustomPresetError('');
+                }}
+                className="lg-btn lg-btn-ghost !p-1"
+                title="关闭自定义指令表单"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              <input
+                type="text"
+                data-testid="aichat-custom-preset-name"
+                value={customPresetName}
+                onChange={(e) => {
+                  setCustomPresetName(e.target.value);
+                  if (customPresetError) setCustomPresetError('');
+                }}
+                placeholder="指令名称（例如：日语商务邮件）"
+                className="lg-input w-full !py-1.5 !px-2.5 text-xs"
+              />
+              <textarea
+                rows={2}
+                data-testid="aichat-custom-preset-prompt"
+                value={customPresetPrompt}
+                onChange={(e) => {
+                  setCustomPresetPrompt(e.target.value);
+                  if (customPresetError) setCustomPresetError('');
+                }}
+                placeholder="角色指令前缀（例如：请将以下内容改写为礼貌的日语商务邮件，并附中文说明：）"
+                className="lg-input w-full !py-1.5 !px-2.5 text-xs resize-none"
+              />
+              {customPresetError && (
+                <div className="text-[11px] font-medium text-rose-500">{customPresetError}</div>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                data-testid="aichat-custom-preset-cancel"
+                onClick={() => {
+                  setIsCustomPresetFormOpen(false);
+                  setCustomPresetName('');
+                  setCustomPresetPrompt('');
+                  setCustomPresetError('');
+                }}
+                className="lg-btn !px-2.5 !py-1 !text-[11px]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="aichat-custom-preset-save"
+                onClick={handleAddCustomPreset}
+                className="lg-btn lg-btn-primary !px-3 !py-1 !text-[11px] font-semibold"
+              >
+                保存指令
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="relative flex items-end gap-2">
+          {/* / 斜杠快捷命令菜单 */}
+          {isSlashMenuOpen && (
+            <div
+              data-testid="aichat-slash-menu"
+              role="listbox"
+              aria-label="斜杠快捷指令菜单"
+              className={`absolute bottom-full left-0 right-0 mb-2 z-40 rounded-2xl border backdrop-blur-2xl shadow-xl overflow-hidden animate-fade-in ${
+                isLight
+                  ? 'bg-white/95 border-slate-200/90 text-slate-800'
+                  : 'bg-slate-900/95 border-white/15 text-slate-100'
+              }`}
+            >
+              <div
+                className={`flex items-center justify-between px-3 py-1.5 text-[10.5px] border-b select-none ${
+                  isLight
+                    ? 'bg-slate-900/[0.03] border-slate-200/70 text-slate-500'
+                    : 'bg-white/[0.04] border-white/10 text-slate-400'
+                }`}
+              >
+                <span className="font-semibold">快捷指令预设</span>
+                <span className="font-mono text-[10px]">↑↓ 选择 · Enter 应用 · Esc 关闭</span>
+              </div>
+              <div className="max-h-56 overflow-y-auto p-1.5 space-y-0.5 scrollbar-thin">
+                {slashFilteredPresets.length === 0 ? (
+                  <div className="px-3 py-3 text-center text-xs" style={{ color: 'var(--g-text-3)' }}>
+                    无匹配的快捷指令，按 Esc 继续自由输入
+                  </div>
+                ) : (
+                  slashFilteredPresets.map((preset, idx) => {
+                    const Icon = preset.icon;
+                    const isSelected = idx === Math.min(slashSelectedIndex, slashFilteredPresets.length - 1);
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-testid={`aichat-slash-item-${preset.id}`}
+                        onMouseEnter={() => setSlashSelectedIndex(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectSlashPreset(preset.label);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left text-xs transition cursor-pointer ${
+                          isSelected
+                            ? 'font-semibold'
+                            : isLight
+                            ? 'hover:bg-slate-100/80'
+                            : 'hover:bg-white/[0.06]'
+                        }`}
+                        style={
+                          isSelected
+                            ? { background: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                            : undefined
+                        }
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate">{preset.label}</span>
+                            {preset.isCustom && (
+                              <span
+                                className="px-1.5 py-0.2 rounded-full text-[9.5px] font-medium"
+                                style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                              >
+                                自定义
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="text-[10.5px] truncate opacity-70 font-normal"
+                            style={{ color: 'var(--g-text-3)' }}
+                          >
+                            {preset.promptPrefix.trim()}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setSlashMenuDismissed(false);
+            }}
             onKeyDown={(e) => {
+              if (isSlashMenuOpen) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  if (slashFilteredPresets.length > 0) {
+                    setSlashSelectedIndex((prev) => (prev + 1) % slashFilteredPresets.length);
+                  }
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  if (slashFilteredPresets.length > 0) {
+                    setSlashSelectedIndex(
+                      (prev) => (prev - 1 + slashFilteredPresets.length) % slashFilteredPresets.length
+                    );
+                  }
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSlashMenuDismissed(true);
+                  return;
+                }
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.keyCode !== 229 &&
+                  slashFilteredPresets.length > 0
+                ) {
+                  e.preventDefault();
+                  const safeIdx = Math.min(slashSelectedIndex, slashFilteredPresets.length - 1);
+                  handleSelectSlashPreset(slashFilteredPresets[safeIdx].label);
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 handleSend();
@@ -2042,7 +3039,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                   : `【已开启 AI 智能翻译模式 · 译为 ${AI_TRANSLATE_LANGUAGES.find((l) => l.code === translateTargetLang)?.shortName || translateTargetLang}】输入任意文本即可进行 AI 深度翻译 (Enter 发送)...`
                 : activePresetLabel
                 ? `【已激活 ${activePresetLabel}】输入内容直接发送 (Enter 发送，Shift+Enter 换行)...`
-                : '输入翻译需求、多语种润色或任意问题 (Enter 发送，Shift+Enter 换行)...'
+                : '输入翻译需求、多语种润色或任意问题，键入 / 唤出快捷指令 (Enter 发送，Shift+Enter 换行)...'
             }
             rows={1}
             className={`w-full bg-transparent border-0 focus:outline-none focus:ring-0 px-2 py-1 leading-relaxed resize-none scrollbar-thin max-h-[140px] min-h-[36px] transition-all ${
@@ -2102,13 +3099,49 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                 radiusClass="rounded-full"
                 testId="aichat-preset-slider"
               />
-              {PROMPT_PRESETS.map((preset) => {
+              {allPresets.map((preset) => {
                 const Icon = preset.icon;
                 const isActive = activePresetLabel === preset.label;
                 const selectedLang = AI_TRANSLATE_LANGUAGES.find((l) => l.code === translateTargetLang);
                 const pillLabel = preset.id === 'ai_translate' && isActive && translateTargetLang !== 'auto'
                   ? `AI 翻译 (${selectedLang?.shortName || translateTargetLang})`
                   : preset.label;
+                if (preset.isCustom) {
+                  return (
+                    <div
+                      key={preset.id}
+                      ref={presetSlider.registerItem(preset.label) as React.Ref<HTMLDivElement>}
+                      data-testid={`aichat-custom-preset-pill-${preset.id}`}
+                      className={`relative z-10 lg-btn !px-2 !py-1 !text-[11px] !rounded-full shrink-0 whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                        isActive
+                          ? presetSlider.isReady
+                            ? '!bg-transparent !border-transparent !text-white font-semibold'
+                            : 'lg-btn-primary font-semibold shadow-xs'
+                          : ''
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => applyPresetPrompt(preset.label)}
+                        className="inline-flex items-center gap-1 cursor-pointer focus:outline-none"
+                        title={preset.promptPrefix.trim()}
+                      >
+                        <Icon className="h-3 w-3" />
+                        <span>{pillLabel}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`aichat-custom-preset-delete-${preset.id}`}
+                        onClick={(e) => handleDeleteCustomPreset(preset.id, preset.label, e)}
+                        className="ml-0.5 rounded-full p-0.5 opacity-70 hover:opacity-100 hover:bg-black/15 transition cursor-pointer"
+                        title={`删除自定义指令「${preset.label}」`}
+                        aria-label={`删除自定义指令 ${preset.label}`}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  );
+                }
                 return (
                   <button
                     key={preset.id}
@@ -2129,6 +3162,23 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                   </button>
                 );
               })}
+              <button
+                type="button"
+                data-testid="aichat-custom-preset-btn"
+                onClick={() => {
+                  setIsCustomPresetFormOpen((prev) => !prev);
+                  setCustomPresetError('');
+                }}
+                className={`relative z-10 lg-btn !px-2.5 !py-1 !text-[11px] !rounded-full shrink-0 whitespace-nowrap border-dashed transition-colors cursor-pointer ${
+                  isCustomPresetFormOpen
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                    : ''
+                }`}
+                title="新建自定义 AI 角色指令预设"
+              >
+                <Plus className="h-3 w-3" />
+                <span>自定义指令</span>
+              </button>
             </div>
 
             <button

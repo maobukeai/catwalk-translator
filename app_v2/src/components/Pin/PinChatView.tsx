@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { cmdChatLlm, cmdChatLlmStream, cmdShowMainWindow } from "../../services/tauri";
+import { speakText } from "../../services/tts";
 import type { ChatMessage, LlmConfig } from "../../services/types";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useAppTheme } from "../../hooks/useAppTheme";
@@ -77,19 +78,43 @@ export interface PinChatViewProps {
   isLight?: boolean;
 }
 
-/**
- * 格式化简单 Markdown：
- * - 将 **粗体** 解析为高亮
- * - 将 `代码` 解析为行内代码块
- * - 保留换行符
- */
-function renderMarkdownContent(content: string, isLight?: boolean) {
+type PinContentSegment =
+  | { type: "text"; content: string }
+  | { type: "code"; lang: string; content: string };
+
+function splitPinCodeFences(text: string): PinContentSegment[] {
+  const segments: PinContentSegment[] = [];
+  const fenceRegex = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)(?:```|$)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = fenceRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ type: "text", content: text.slice(lastIndex, match.index) });
+    }
+    const rawCode = match[2].replace(/\r?\n$/, "");
+    segments.push({
+      type: "code",
+      lang: match[1] || "code",
+      content: rawCode,
+    });
+    lastIndex = match.index + match[0].length;
+    if (!match[0].endsWith("```")) break;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ type: "text", content: text.slice(lastIndex) });
+  }
+  return segments.length > 0 ? segments : [{ type: "text", content: text }];
+}
+
+function renderPinInlineTokens(content: string, isLight?: boolean) {
   if (!content) return null;
   const parts = content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return (
     <>
       {parts.map((part, index) => {
-        if (part.startsWith("**") && part.endsWith("**")) {
+        if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
           return (
             <strong
               key={index}
@@ -113,9 +138,282 @@ function renderMarkdownContent(content: string, isLight?: boolean) {
             </code>
           );
         }
-        return <span key={index}>{part}</span>;
+        return <React.Fragment key={index}>{part}</React.Fragment>;
       })}
     </>
+  );
+}
+
+function PinCodeBlockCard({
+  lang,
+  code,
+  isLight,
+}: {
+  lang: string;
+  code: string;
+  isLight?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopyCode = () => {
+    navigator.clipboard?.writeText?.(code)?.catch?.(() => {});
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div
+      data-testid="pin-chat-code-block"
+      className={`my-1.5 rounded-xl overflow-hidden font-mono text-[10.5px] border shadow-xs ${
+        isLight
+          ? "bg-[#1e293b] text-slate-100 border-slate-700/60"
+          : "bg-[#0b1220] text-slate-100 border-white/12"
+      }`}
+    >
+      <div className="flex items-center justify-between px-2.5 py-1 bg-white/[0.06] border-b border-white/[0.08] text-[9.5px] text-slate-300 select-none">
+        <span className="uppercase tracking-wider font-semibold">{lang || "code"}</span>
+        <button
+          type="button"
+          onClick={handleCopyCode}
+          data-testid="pin-chat-code-copy"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/10 transition cursor-pointer text-slate-200"
+          title="复制代码"
+        >
+          {copied ? (
+            <span className="text-emerald-300 font-semibold">✓ 已复制</span>
+          ) : (
+            <span>复制代码</span>
+          )}
+        </button>
+      </div>
+      <pre className="m-0 p-2.5 overflow-x-auto scrollbar-thin leading-relaxed select-text">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+type PinMarkdownBlock =
+  | { type: "heading"; level: 1 | 2 | 3; content: string }
+  | { type: "blockquote"; lines: string[] }
+  | { type: "hr" }
+  | { type: "ol"; start: number; items: Array<{ num: number; content: string }> }
+  | { type: "ul"; items: string[] }
+  | { type: "blank" }
+  | { type: "line"; content: string };
+
+function parsePinMarkdownBlocks(text: string): PinMarkdownBlock[] {
+  const lines = text.split(/\r?\n/);
+  const blocks: PinMarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed === "") {
+      blocks.push({ type: "blank" });
+      i++;
+      continue;
+    }
+
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({
+        type: "heading",
+        level: headingMatch[1].length as 1 | 2 | 3,
+        content: headingMatch[2].trim(),
+      });
+      i++;
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i++;
+      }
+      blocks.push({ type: "blockquote", lines: quoteLines });
+      continue;
+    }
+
+    const olMatch = /^(\d+)\.\s+(.*)$/.exec(trimmed);
+    if (olMatch) {
+      const items: Array<{ num: number; content: string }> = [];
+      const start = parseInt(olMatch[1], 10) || 1;
+      while (i < lines.length) {
+        const m = /^(\d+)\.\s+(.*)$/.exec(lines[i].trim());
+        if (!m) break;
+        items.push({ num: parseInt(m[1], 10) || items.length + 1, content: m[2] });
+        i++;
+      }
+      blocks.push({ type: "ol", start, items });
+      continue;
+    }
+
+    const ulMatch = /^[-*+]\s+(.*)$/.exec(trimmed);
+    if (ulMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = /^[-*+]\s+(.*)$/.exec(lines[i].trim());
+        if (!m) break;
+        items.push(m[1]);
+        i++;
+      }
+      blocks.push({ type: "ul", items });
+      continue;
+    }
+
+    blocks.push({ type: "line", content: line });
+    i++;
+  }
+
+  return blocks;
+}
+
+/**
+ * 富 Markdown 渲染器（悬浮对话版）：
+ * 支持围栏代码块（带复制按钮）、标题、无序/有序列表、引用块、分割线、粗体与行内代码。
+ */
+function PinMarkdownContent({
+  content,
+  isLight,
+  isStreaming,
+}: {
+  content: string;
+  isLight?: boolean;
+  isStreaming?: boolean;
+}) {
+  if (!content) {
+    return isStreaming ? (
+      <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-[var(--accent)] animate-pulse align-middle" />
+    ) : null;
+  }
+
+  const segments = splitPinCodeFences(content);
+  return (
+    <div className="space-y-1">
+      {segments.map((seg, sIdx) => {
+        if (seg.type === "code") {
+          return (
+            <PinCodeBlockCard
+              key={`code-${sIdx}`}
+              lang={seg.lang}
+              code={seg.content}
+              isLight={isLight}
+            />
+          );
+        }
+
+        const blocks = parsePinMarkdownBlocks(seg.content);
+        return (
+          <React.Fragment key={`txt-${sIdx}`}>
+            {blocks.map((block, bIdx) => {
+              if (block.type === "hr") {
+                return (
+                  <hr
+                    key={bIdx}
+                    className="my-1.5 border-0 h-px"
+                    style={{ background: "var(--g-hairline)" }}
+                  />
+                );
+              }
+              if (block.type === "heading") {
+                const nodes = renderPinInlineTokens(block.content, isLight);
+                if (block.level === 1) {
+                  return (
+                    <h1 key={bIdx} className="text-[1.22em] font-bold pt-1 pb-0.5 border-b border-[var(--g-hairline)]">
+                      {nodes}
+                    </h1>
+                  );
+                }
+                if (block.level === 2) {
+                  return (
+                    <h2 key={bIdx} className="text-[1.12em] font-bold pt-0.5">
+                      {nodes}
+                    </h2>
+                  );
+                }
+                return (
+                  <h3 key={bIdx} className="text-[1.04em] font-semibold pt-0.5 text-[var(--accent-text)]">
+                    {nodes}
+                  </h3>
+                );
+              }
+              if (block.type === "blockquote") {
+                return (
+                  <blockquote
+                    key={bIdx}
+                    className={`my-1 rounded-r-lg border-l-[3px] px-2.5 py-1 space-y-0.5 ${
+                      isLight
+                        ? "bg-sky-500/[0.06] text-slate-700"
+                        : "bg-sky-400/[0.08] text-zinc-200"
+                    }`}
+                    style={{ borderLeftColor: "var(--accent)" }}
+                  >
+                    {block.lines.map((qLine, qIdx) => (
+                      <div key={qIdx}>{renderPinInlineTokens(qLine, isLight)}</div>
+                    ))}
+                  </blockquote>
+                );
+              }
+              if (block.type === "ol") {
+                return (
+                  <ol key={bIdx} start={block.start} className="list-none pl-0.5 space-y-0.5 my-0.5">
+                    {block.items.map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span className="shrink-0 font-mono font-semibold text-[var(--accent-text)]">
+                          {item.num}.
+                        </span>
+                        <span className="flex-1">{renderPinInlineTokens(item.content, isLight)}</span>
+                      </li>
+                    ))}
+                  </ol>
+                );
+              }
+              if (block.type === "ul") {
+                return (
+                  <ul key={bIdx} className="list-none pl-0.5 space-y-0.5 my-0.5">
+                    {block.items.map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span className="shrink-0 text-[var(--accent-text)]">•</span>
+                        <span className="flex-1">{renderPinInlineTokens(item, isLight)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+              if (block.type === "blank") {
+                return <div key={bIdx} className="h-1" />;
+              }
+              return (
+                <div key={bIdx} className="whitespace-pre-wrap">
+                  {renderPinInlineTokens(block.content, isLight)}
+                </div>
+              );
+            })}
+          </React.Fragment>
+        );
+      })}
+      {isStreaming && (
+        <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-[var(--accent)] animate-pulse align-middle" />
+      )}
+    </div>
   );
 }
 
@@ -144,9 +442,11 @@ export function PinChatView({
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const pinPresetSlider = useSlidingIndicator<HTMLDivElement>(activePresetId);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [exportedToast, setExportedToast] = useState(false);
   const [collapsedReasoning, setCollapsedReasoning] = useState<Record<string, boolean>>({});
 
   const requestIdRef = useRef(0);
+  const exportedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -188,7 +488,13 @@ export function PinChatView({
 
   const isCurrentConfigured = activeLlm ? isModelConfigured(activeLlm) : false;
 
-  useEffect(() => () => { ++requestIdRef.current; }, []);
+  useEffect(
+    () => () => {
+      ++requestIdRef.current;
+      if (exportedTimerRef.current) clearTimeout(exportedTimerRef.current);
+    },
+    []
+  );
 
   // 消息变更时持久化至 localStorage
   useEffect(() => {
@@ -404,6 +710,34 @@ export function PinChatView({
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
   }, []);
 
+  // 导出对话为 Markdown 并复制到剪贴板
+  const handleExportMarkdown = useCallback(() => {
+    if (messages.length === 0) return;
+    let md = `# 悬浮 AI 对话记录\n\n`;
+    if (contextTerm) {
+      md += `> 关联术语: ${contextTerm}\n\n`;
+    }
+    md += `> 导出时间: ${new Date().toLocaleString()}${
+      activeLlm ? ` | 模型: ${activeLlm.provider} (${activeLlm.model || "默认"})` : ""
+    }\n\n---\n\n`;
+    for (const m of messages) {
+      if (m.role === "user") {
+        md += `### 👤 我 (${m.timestamp})\n\n${m.content}\n\n`;
+      } else {
+        md += `### 🤖 ${m.model || activeLlm?.model || "AI"} (${m.timestamp})\n\n`;
+        if (m.reasoning) {
+          md += `<details><summary>💭 深度思考</summary>\n\n\`\`\`\n${m.reasoning}\n\`\`\`\n\n</details>\n\n`;
+        }
+        md += `${m.content}\n\n`;
+      }
+      md += `---\n\n`;
+    }
+    navigator.clipboard?.writeText?.(md)?.catch?.(() => {});
+    setExportedToast(true);
+    if (exportedTimerRef.current) clearTimeout(exportedTimerRef.current);
+    exportedTimerRef.current = setTimeout(() => setExportedToast(false), 2000);
+  }, [messages, contextTerm, activeLlm]);
+
   // 切换思考过程折叠
   const toggleReasoning = useCallback((msgId: string) => {
     setCollapsedReasoning((prev) => ({
@@ -488,8 +822,24 @@ export function PinChatView({
           )}
         </div>
 
-        {/* 右侧工具栏：设置 + 清空 */}
+        {/* 右侧工具栏：导出 + 设置 + 清空 */}
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportMarkdown}
+            disabled={messages.length === 0}
+            className={`rounded-lg px-2 py-0.5 transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer text-[10.5px] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              exportedToast
+                ? "text-emerald-500 font-semibold"
+                : isLight
+                  ? "text-slate-500 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+                  : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+            }`}
+            title="将当前悬浮对话复制为 Markdown 格式"
+            data-testid="pin-chat-export-btn"
+          >
+            {exportedToast ? "✓ 已导出" : "📥 导出"}
+          </button>
           <button
             type="button"
             onClick={() => void cmdShowMainWindow()}
@@ -716,12 +1066,13 @@ export function PinChatView({
                     : `pin-vision-bubble-ai rounded-tl-xs ${isLight ? "text-slate-800" : "text-zinc-100"}`
                 }`}
               >
-                {/* 纯文本与粗体解析渲染 */}
-                <div className="whitespace-pre-wrap">
-                  {renderMarkdownContent(m.content, isLight)}
-                  {isStreamingMsg && (
-                    <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-[var(--accent)] animate-pulse align-middle" />
-                  )}
+                {/* 富 Markdown 渲染 */}
+                <div>
+                  <PinMarkdownContent
+                    content={m.content}
+                    isLight={isLight}
+                    isStreaming={isStreamingMsg}
+                  />
                 </div>
 
                 {/* 提示缺少 Key 时的直达按钮 */}
@@ -747,6 +1098,19 @@ export function PinChatView({
                       : "bg-slate-900/90 border-white/15 text-zinc-300 backdrop-blur"
                   }`}
                 >
+                  {!isUser && m.content && (
+                    <button
+                      type="button"
+                      onClick={() => speakText(m.content)}
+                      className={`cursor-pointer px-0.5 transition ${
+                        isLight ? "hover:text-slate-900" : "hover:text-white"
+                      }`}
+                      title="朗读回答"
+                      data-testid="pin-chat-speak-btn"
+                    >
+                      🔊
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleCopyMessage(m.content, m.id)}
