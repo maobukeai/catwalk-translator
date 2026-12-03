@@ -21,6 +21,8 @@ import {
   Globe,
   ZoomIn,
   ZoomOut,
+  Star,
+  Eye,
 } from "lucide-react";
 import {
   cmdClosePin,
@@ -30,9 +32,12 @@ import {
   cmdTranslatePhrasesStyled,
   cmdUniversalTranslate,
   fetchAiDeepTranslationAnalysis,
+  cmdGetHistory,
+  cmdAddHistory,
+  cmdToggleFavorite,
   isTauri,
 } from "../../services/tauri";
-import { PinBlock, PinPayload, PinEngineOption, LlmConfig } from "../../services/types";
+import { PinBlock, PinPayload, PinEngineOption, LlmConfig, HistoryItem } from "../../services/types";
 import { speakText } from "../../services/tts";
 import { isTranslationFailure } from "../../services/translationStatus";
 import { useSettingsStore } from "../../stores/useSettingsStore";
@@ -171,10 +176,25 @@ function PinEngineSwitcherRow({
   );
 }
 
+const PIN_OPACITY_LEVELS = [1, 0.8, 0.6] as const;
+const PIN_RACE_LRU_MAX = 50;
+
+function safeTauriFn<T extends (...args: any[]) => any>(getter: () => T): T | null {
+  try {
+    const fn = getter();
+    return typeof fn === "function" ? fn : null;
+  } catch {
+    return null;
+  }
+}
+
 export function PinWindowApp() {
   const { isLight } = useAppTheme();
   const [payload, setPayload] = useState<PinPayload | null>(null);
   const [fontScale, setFontScale] = useState(1);
+  const [opacityIdx, setOpacityIdx] = useState(0);
+  const currentOpacity = PIN_OPACITY_LEVELS[opacityIdx];
+  const [starredMap, setStarredMap] = useState<Record<string, { id?: string; isFavorite: boolean }>>({});
   const [copied, setCopied] = useState(false);
   const [copiedBlockIdx, setCopiedBlockIdx] = useState<number | null>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -208,6 +228,7 @@ export function PinWindowApp() {
   const wakeTimeRef = useRef<number>(Date.now());
   const historyQueriesRef = useRef<string[]>([]);
   const historyIndexRef = useRef<number>(-1);
+  const raceCacheRef = useRef<Map<string, PinBlock>>(new Map());
 
   // ── 屏幕边缘吸附与收纳状态 ──
   const [dockEdge, setDockEdge] = useState<"left" | "right" | null>(null);
@@ -253,20 +274,107 @@ export function PinWindowApp() {
     });
   }, []);
 
-  // ── 快慢双流竞赛翻译执行逻辑 ──
+  // ── 同步已有生词收藏状态（安全降级，兼容部分 mock 环境） ──
+  useEffect(() => {
+    const getHistoryFn = safeTauriFn(() => cmdGetHistory);
+    if (!payload?.blocks?.length || !getHistoryFn) return;
+    let cancelled = false;
+    getHistoryFn()
+      .then((list) => {
+        if (cancelled || !Array.isArray(list)) return;
+        const next: Record<string, { id?: string; isFavorite: boolean }> = {};
+        for (const item of list) {
+          const key = item.original?.trim().toLowerCase();
+          if (key) {
+            next[key] = { id: item.id, isFavorite: Boolean(item.isFavorite) };
+          }
+        }
+        setStarredMap((prev) => ({ ...prev, ...next }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [payload?.blocks?.length]);
+
+  const handleToggleStarBlock = useCallback(
+    async (block: PinBlock) => {
+      const orig = (block.original || "").trim();
+      if (!orig) return;
+      const key = orig.toLowerCase();
+      try {
+        const getHistoryFn = safeTauriFn(() => cmdGetHistory);
+        const toggleFavFn = safeTauriFn(() => cmdToggleFavorite);
+        const addHistoryFn = safeTauriFn(() => cmdAddHistory);
+        const historyList = getHistoryFn ? await getHistoryFn() : [];
+        const existed = Array.isArray(historyList)
+          ? historyList.find((item) => item.original?.trim().toLowerCase() === key)
+          : undefined;
+
+        if (existed && toggleFavFn) {
+          const fav = await toggleFavFn(existed.id);
+          setStarredMap((prev) => ({ ...prev, [key]: { id: existed.id, isFavorite: fav } }));
+        } else if (starredMap[key]?.id && toggleFavFn) {
+          const fav = await toggleFavFn(starredMap[key].id!);
+          setStarredMap((prev) => ({ ...prev, [key]: { id: prev[key]?.id, isFavorite: fav } }));
+        } else if (addHistoryFn) {
+          const newHist: HistoryItem = {
+            id: `hist_${crypto.randomUUID()}`,
+            original: orig,
+            translated: block.translated || orig,
+            sourceTier: block.sourceTier || "贴图翻译",
+            timestamp: new Date().toLocaleTimeString(),
+            isFavorite: true,
+          };
+          await addHistoryFn(newHist);
+          setStarredMap((prev) => ({ ...prev, [key]: { id: newHist.id, isFavorite: true } }));
+        }
+      } catch (err) {
+        console.error("PinWindow toggle favorite failed:", err);
+      }
+    },
+    [starredMap]
+  );
+
+  // ── 快慢双流竞赛翻译执行逻辑（带 50 条会话级 LRU 缓存） ──
   const executeRaceTranslation = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const seq = ++transSeqRef.current;
-      let hasFullResult = false;
-      let wroteBlock = false;
-      setIsTranslating(true);
-      setHasError(false);
 
       const curSettings = useSettingsStore.getState().settings;
       const preset = curSettings.defaultPreset || "blender";
       const style = curSettings.translationStyle || "free";
+      const cacheKey = `${trimmed.toLowerCase()}|${preset}|${style}`;
+
+      const cache = raceCacheRef.current;
+      const cachedBlock = cache.get(cacheKey);
+      if (cachedBlock) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, cachedBlock);
+        setIsTranslating(false);
+        setHasError(false);
+        setPayload((prev) => {
+          const prevBlocks = prev?.blocks || [];
+          const otherBlocks = prevBlocks.filter((b) => b.original !== trimmed);
+          return {
+            id: pinIdRef.current || (isQuick ? "quick" : `pin_${Date.now()}`),
+            title: "贴图",
+            blocks: [...otherBlocks, { ...cachedBlock, original: trimmed }],
+            x: prev?.x || 0,
+            y: prev?.y || 0,
+            width: prev?.width || 460,
+            height: prev?.height || 520,
+          };
+        });
+        return;
+      }
+
+      let hasFullResult = false;
+      let wroteBlock = false;
+      setIsTranslating(true);
+      setHasError(false);
 
       // 1. Stage 0: 闪电先锋快通道 (本地术语表 / 离线词库 / 极速在线秒出 100ms 呈现)
       cmdTranslatePhrasesStyled([trimmed], preset, null, style, "auto")
@@ -424,6 +532,12 @@ export function PinWindowApp() {
           };
 
           hasFullResult = true;
+          if (cache.has(cacheKey)) cache.delete(cacheKey);
+          cache.set(cacheKey, newBlock);
+          if (cache.size > PIN_RACE_LRU_MAX) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+          }
           setPayload((prev) => {
             const prevBlocks = prev?.blocks || [];
             const otherBlocks = prevBlocks.filter((b) => b.original !== trimmed);
@@ -441,11 +555,16 @@ export function PinWindowApp() {
 
           // 首页同款：异步请求 AI 重点词汇拆解与地道例句，平滑注入卡片
           const activeLlm = resolveActiveLlm();
-          if (activeLlm) {
-            fetchAiDeepTranslationAnalysis(trimmed, primaryGroup.translated, "auto", "auto", activeLlm, false)
+          const fetchDeepAnalysisFn = safeTauriFn(() => fetchAiDeepTranslationAnalysis);
+          if (activeLlm && fetchDeepAnalysisFn) {
+            fetchDeepAnalysisFn(trimmed, primaryGroup.translated, "auto", "auto", activeLlm, false)
               .then((analysis) => {
                 if (analysis && ((analysis.vocabulary && analysis.vocabulary.length > 0) || (analysis.examples && analysis.examples.length > 0))) {
                   if (seq !== transSeqRef.current) return;
+                  const existingCached = raceCacheRef.current.get(cacheKey);
+                  if (existingCached) {
+                    raceCacheRef.current.set(cacheKey, { ...existingCached, deepAnalysis: analysis });
+                  }
                   setPayload((curr) => {
                     if (!curr) return curr;
                     const updatedBlocks = curr.blocks.map((blk) =>
@@ -1115,7 +1234,8 @@ export function PinWindowApp() {
   return (
     <div
       ref={rootRef}
-      className={`pin-vision-shell relative flex h-full min-h-screen w-full flex-col overflow-hidden transition-colors duration-200 bg-clip-padding ${
+      style={{ opacity: currentOpacity }}
+      className={`pin-vision-shell relative flex h-full min-h-screen w-full flex-col overflow-hidden transition-[colors,opacity] duration-200 bg-clip-padding ${
         collapsed ? "rounded-full" : "rounded-[22px] min-h-[480px]"
       } ${isLight ? "text-slate-800" : "text-zinc-100"}`}
       onWheel={handleWheel}
@@ -1245,6 +1365,24 @@ export function PinWindowApp() {
 
         {/* 右侧微晶统一操作工具组 */}
         <div className="flex shrink-0 items-center gap-0.5">
+          {/* 透明度循环切换按钮（100% → 80% → 60% → 100%） */}
+          <button
+            type="button"
+            onClick={() => setOpacityIdx((prev) => (prev + 1) % PIN_OPACITY_LEVELS.length)}
+            className={`h-6.5 px-1.5 rounded-lg flex items-center justify-center gap-0.5 text-[10px] font-mono font-semibold transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              currentOpacity < 1
+                ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)]"
+                : isLight
+                  ? "text-slate-500 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+                  : "text-zinc-400 hover:bg-white/10 hover:text-white"
+            }`}
+            title={`贴图透明度 ${Math.round(currentOpacity * 100)}%（点击切换 100% / 80% / 60%）`}
+            data-testid="pin-opacity-cycle-btn"
+          >
+            <Eye className="w-3 h-3 shrink-0" />
+            <span>{Math.round(currentOpacity * 100)}%</span>
+          </button>
+
           {/* 折叠/展开 */}
           <button
             type="button"
@@ -1768,7 +1906,7 @@ export function PinWindowApp() {
                       </div>
                     )}
 
-                    {/* 快捷操作栏：复制、朗读、追问 */}
+                    {/* 快捷操作栏：复制、朗读、收藏、追问 */}
                     <div className="mt-2.5 pt-2 border-t border-[var(--g-hairline)] flex items-center justify-between text-[10.5px]">
                       <div className="flex items-center gap-1.5">
                         <button
@@ -1803,6 +1941,29 @@ export function PinWindowApp() {
                           <Volume2 className="w-3 h-3" />
                           <span>朗读</span>
                         </button>
+                        {(() => {
+                          const starKey = (b.original || "").trim().toLowerCase();
+                          const isStarred = Boolean(starredMap[starKey]?.isFavorite);
+                          return (
+                            <button
+                              type="button"
+                              data-testid={`pin-star-btn-${i}`}
+                              aria-pressed={isStarred}
+                              onClick={() => void handleToggleStarBlock(b)}
+                              className={`rounded-full px-2 py-0.5 transition cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                                isStarred
+                                  ? "text-amber-500 font-bold bg-amber-500/15"
+                                  : isLight
+                                    ? "text-slate-500 hover:bg-amber-500/10 hover:text-amber-600"
+                                    : "text-zinc-400 hover:bg-amber-500/15 hover:text-amber-400"
+                              }`}
+                              title={isStarred ? "已收藏入生词本（点击取消）" : "收藏入生词本"}
+                            >
+                              <Star className={`w-3 h-3 ${isStarred ? "fill-amber-400 text-amber-400" : ""}`} />
+                              <span>{isStarred ? "已收藏" : "收藏"}</span>
+                            </button>
+                          );
+                        })()}
                       </div>
                       <button
                         type="button"

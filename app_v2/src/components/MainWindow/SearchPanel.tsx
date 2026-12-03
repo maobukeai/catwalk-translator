@@ -19,6 +19,7 @@ import {
   ChevronRight,
   PanelRightClose,
   PanelRightOpen,
+  Pin,
 } from "lucide-react";
 import {
   cmdQueryText,
@@ -28,6 +29,7 @@ import {
   cmdTranslatePhrasesStyled,
   cmdUniversalTranslate,
   fetchAiWordContext,
+  cmdOpenPin,
 } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import { detectSpeechLang } from "../../services/langDetect";
@@ -113,6 +115,30 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
   const searchInputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
   const contextSeqRef = useRef(0);
+  const searchCacheRef = useRef<Map<string, TextQueryResponse>>(new Map());
+  const SEARCH_CACHE_MAX = 60;
+
+  const getSearchCacheKey = (q: string) =>
+    `${q.trim().toLowerCase()}|${settings.defaultPreset || ""}|${settings.translationStyle || ""}`;
+
+  const getCachedSearch = (key: string): TextQueryResponse | undefined => {
+    const cache = searchCacheRef.current;
+    const hit = cache.get(key);
+    if (!hit) return undefined;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+  };
+
+  const setCachedSearch = (key: string, value: TextQueryResponse): void => {
+    const cache = searchCacheRef.current;
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > SEARCH_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  };
 
   const { isLight } = useAppTheme();
 
@@ -220,6 +246,28 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
 
     const seq = ++querySeqRef.current;
     ++contextSeqRef.current;
+    const cacheKey = getSearchCacheKey(trimmed);
+    const cached = getCachedSearch(cacheKey);
+    if (cached) {
+      setLoading(false);
+      setQueryError(null);
+      setResult(cached);
+      setIsFavorite(false);
+      setAiContext(null);
+      setAiContextLoading(false);
+      if (cached.wordDetail) {
+        loadAiContext(cached.original, cached.wordDetail.definition, false);
+      }
+      cmdGetHistory()
+        .then((current) => {
+          if (seq !== querySeqRef.current) return;
+          const existed = current.find((i) => i.original === cached.original);
+          setIsFavorite(Boolean(existed?.isFavorite));
+        })
+        .catch(() => {});
+      return;
+    }
+
     let mainResolved = false;
     let hasFlashResult = false;
     setLoading(true);
@@ -282,6 +330,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       const bestResult = res.results.find(hasUsableTranslation);
       if (bestResult) {
         mainResolved = true;
+        setCachedSearch(cacheKey, res);
         setResult(res);
       } else if (!hasFlashResult) {
         setQueryError("没有找到可用释义，请检查翻译通道或换一个词条。");
@@ -353,10 +402,12 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                   !e.engineName.includes("深度翻译") &&
                   !e.engineName.includes("AI 深度")
               );
-              return {
+              const updated: TextQueryResponse = {
                 ...base,
                 results: [formattedAi, ...filtered],
               };
+              setCachedSearch(cacheKey, updated);
+              return updated;
             });
           })
           .catch(() => {});
@@ -421,6 +472,41 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       loadRecent();
     } catch (err) {
       console.error("Toggle favorite failed:", err);
+    }
+  };
+
+  const handlePinCard = async () => {
+    if (!result) return;
+    const topResult = result.results.find(hasUsableTranslation) || result.results[0];
+    const primaryTranslated = result.wordDetail?.definition || topResult?.translated || result.original;
+    const engineOptions = result.results
+      .filter(hasUsableTranslation)
+      .map((r) => ({
+        engineName: r.engineName,
+        translated: r.translated,
+        sourceTier: r.sourceTier,
+      }));
+    try {
+      await cmdOpenPin({
+        id: `pin_search_${Date.now()}`,
+        title: result.original,
+        blocks: [
+          {
+            original: result.original,
+            translated: primaryTranslated,
+            sourceTier: topResult?.sourceTier || "划词查词",
+            wordDetail: result.wordDetail || undefined,
+            engineOptions: engineOptions.length > 0 ? engineOptions : undefined,
+            selectedEngineName: topResult?.engineName,
+          },
+        ],
+        x: Math.max(8, (typeof window !== "undefined" ? window.screenX : 0) + 120),
+        y: Math.max(8, (typeof window !== "undefined" ? window.screenY : 0) + 160),
+        width: 460,
+        height: 520,
+      });
+    } catch (err) {
+      console.error("Pin search card failed:", err);
     }
   };
 
@@ -749,6 +835,21 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                       <Star className={`h-3.5 w-3.5 ${isFavorite ? "fill-amber-400 text-amber-400" : ""}`} />
                       <span>{isFavorite ? "已收藏" : "收藏"}</span>
                     </button>
+                    <button
+                      type="button"
+                      data-testid="search-pin-card-btn"
+                      onClick={() => void handlePinCard()}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                      style={{
+                        background: "var(--g-surface-2)",
+                        borderColor: "var(--g-hairline)",
+                        color: "var(--g-text-1)",
+                      }}
+                      title="将当前词卡与多源译文钉到桌面"
+                    >
+                      <Pin className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                      <span>贴图此词卡</span>
+                    </button>
                   </div>
                 </div>
 
@@ -793,6 +894,23 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                     <Layers className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
                     <span>多通道引擎对照结果 ({result.results.length})</span>
                   </span>
+                  {!result.wordDetail && (
+                    <button
+                      type="button"
+                      data-testid="search-pin-card-btn"
+                      onClick={() => void handlePinCard()}
+                      className="px-2.5 py-1 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                      style={{
+                        background: "var(--g-surface-2)",
+                        borderColor: "var(--g-hairline)",
+                        color: "var(--g-text-1)",
+                      }}
+                      title="将当前词卡与多源译文钉到桌面"
+                    >
+                      <Pin className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                      <span>贴图此词卡</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

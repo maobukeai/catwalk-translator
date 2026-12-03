@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
-import { Volume2, Star, Copy, X, Sparkles, Layers, Check, Clock, Search } from "lucide-react";
+import { Volume2, Star, Copy, X, Sparkles, Layers, Check, Clock, Search, Pin, ArrowUpRight, Clipboard } from "lucide-react";
 import {
   cmdQueryText,
   cmdGetHistory,
   cmdAddHistory,
   cmdToggleFavorite,
   cmdTranslatePhrasesStyled,
+  cmdOpenPin,
 } from "../services/tauri";
 import { speakText } from "../services/tts";
 import { detectSpeechLang } from "../services/langDetect";
@@ -25,6 +26,38 @@ const SPOTLIGHT_FALLBACK_TERMS = [
   "Lumen",
   "Roughness",
 ];
+
+const SPOTLIGHT_LRU_MAX = 60;
+const spotlightLookupCache = new Map<string, TextQueryResponse>();
+
+export function clearSpotlightLookupCache(): void {
+  spotlightLookupCache.clear();
+}
+
+function buildSpotlightCacheKey(q: string, preset?: string, style?: string): string {
+  return `${q.trim().toLowerCase()}|${preset || ""}|${style || ""}`;
+}
+
+function getSpotlightCache(key: string): TextQueryResponse | undefined {
+  const hit = spotlightLookupCache.get(key);
+  if (!hit) return undefined;
+  spotlightLookupCache.delete(key);
+  spotlightLookupCache.set(key, hit);
+  return hit;
+}
+
+function setSpotlightCache(key: string, value: TextQueryResponse): void {
+  if (spotlightLookupCache.has(key)) {
+    spotlightLookupCache.delete(key);
+  }
+  spotlightLookupCache.set(key, value);
+  if (spotlightLookupCache.size > SPOTLIGHT_LRU_MAX) {
+    const oldestKey = spotlightLookupCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      spotlightLookupCache.delete(oldestKey);
+    }
+  }
+}
 
 function resolveSpotlightLlm(settings: AppSettings): LlmConfig | null {
   const pool =
@@ -52,6 +85,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
   const [starAnimKey, setStarAnimKey] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [recentTerms, setRecentTerms] = useState<string[]>([]);
+  const [clipboardText, setClipboardText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
 
@@ -71,8 +105,22 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     setIsFavorite(false);
     setCopiedIndex(null);
     setIsSpeaking(false);
+    setClipboardText("");
 
     let cancelled = false;
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+      navigator.clipboard
+        .readText()
+        .then((raw) => {
+          if (cancelled) return;
+          const cleaned = (raw || "").trim();
+          if (cleaned && cleaned.length <= 120) {
+            setClipboardText(cleaned);
+          }
+        })
+        .catch(() => {});
+    }
+
     cmdGetHistory()
       .then((list) => {
         if (cancelled) return;
@@ -108,11 +156,19 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "c" && result) {
+        const firstDef = result.wordDetail?.definition || result.results[0]?.translated || "";
+        if (firstDef) {
+          e.preventDefault();
+          void handleCopy(firstDef, 0);
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, result]);
 
   const handleSearch = async (text?: string) => {
     const q = (text !== undefined ? text : query).trim();
@@ -120,6 +176,24 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     if (text !== undefined) setQuery(q);
 
     const seq = ++querySeqRef.current;
+    const cacheKey = buildSpotlightCacheKey(q, settings.defaultPreset, settings.translationStyle);
+    const cached = getSpotlightCache(cacheKey);
+    if (cached) {
+      setLoading(false);
+      setError("");
+      setResult(cached);
+      setIsFavorite(false);
+      setCopiedIndex(null);
+      cmdGetHistory()
+        .then((current) => {
+          if (seq !== querySeqRef.current) return;
+          const existed = current.find((i) => i.original === cached.original);
+          setIsFavorite(Boolean(existed?.isFavorite));
+        })
+        .catch(() => {});
+      return;
+    }
+
     let mainResolved = false;
     setLoading(true);
     setError("");
@@ -182,6 +256,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         return;
       }
       mainResolved = true;
+      setSpotlightCache(cacheKey, res);
       setResult(res);
 
       cmdGetHistory()
@@ -259,6 +334,51 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     } catch {
       if (seq === querySeqRef.current) setError("复制失败，请选择译文后手动复制。");
     }
+  };
+
+  const handlePinResult = async () => {
+    if (!result) return;
+    const top = result.results[0];
+    const primaryTranslated = result.wordDetail?.definition || top?.translated || result.original;
+    const engineOptions = result.results.map((r) => ({
+      engineName: r.engineName,
+      translated: r.translated,
+      sourceTier: r.sourceTier,
+    }));
+    try {
+      await cmdOpenPin({
+        id: `pin_spot_${Date.now()}`,
+        title: result.original,
+        blocks: [
+          {
+            original: result.original,
+            translated: primaryTranslated,
+            sourceTier: top?.sourceTier || "Spotlight",
+            wordDetail: result.wordDetail || undefined,
+            engineOptions: engineOptions.length > 0 ? engineOptions : undefined,
+            selectedEngineName: top?.engineName,
+          },
+        ],
+        x: Math.max(8, (typeof window !== "undefined" ? window.screenX : 0) + 120),
+        y: Math.max(8, (typeof window !== "undefined" ? window.screenY : 0) + 140),
+        width: 460,
+        height: 520,
+      });
+    } catch (err) {
+      console.error("Spotlight pin failed:", err);
+    } finally {
+      onClose();
+    }
+  };
+
+  const handleOpenInMain = () => {
+    if (!result) return;
+    window.dispatchEvent(
+      new CustomEvent("catwalk:open-in-translator", {
+        detail: { text: result.original },
+      })
+    );
+    onClose();
   };
 
   if (!isOpen) return null;
@@ -414,7 +534,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                         <button
                           type="button"
                           data-testid="spotlight-speak-btn"
@@ -456,6 +576,36 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
                         >
                           <Star className={`h-4 w-4 ${isFavorite ? "fill-amber-400 text-amber-400" : ""}`} />
                         </button>
+                        <button
+                          type="button"
+                          data-testid="spotlight-pin-btn"
+                          onClick={() => void handlePinResult()}
+                          className="px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                          style={{
+                            background: "var(--g-surface)",
+                            borderColor: "var(--g-hairline)",
+                            color: "var(--g-text-1)",
+                          }}
+                          title="钉到桌面贴图"
+                        >
+                          <Pin className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                          <span>贴图</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="spotlight-open-main-btn"
+                          onClick={handleOpenInMain}
+                          className="px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                          style={{
+                            background: "var(--g-surface)",
+                            borderColor: "var(--g-hairline)",
+                            color: "var(--accent-text)",
+                          }}
+                          title="在主窗口翻译台深度翻译"
+                        >
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                          <span>主窗深译</span>
+                        </button>
                       </div>
                     </div>
 
@@ -467,9 +617,59 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
 
                 {result.results.length > 0 && (
                   <div className="space-y-2">
-                    <div className="text-xs font-bold flex items-center space-x-1.5" style={{ color: "var(--g-text-2)" }}>
-                      <Layers className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
-                      <span>多源对照 ({result.results.length})</span>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="text-xs font-bold flex items-center space-x-1.5" style={{ color: "var(--g-text-2)" }}>
+                        <Layers className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                        <span>多源对照 ({result.results.length})</span>
+                      </div>
+                      {!result.wordDetail && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            data-testid="spotlight-speak-btn"
+                            onClick={() => handleSpeech(result.original)}
+                            className="p-1.5 rounded-lg border transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                            style={{ background: "var(--g-surface)", borderColor: "var(--g-hairline)", color: "var(--g-text-1)" }}
+                            title="朗读词条"
+                          >
+                            <Volume2 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="spotlight-fav-btn"
+                            onClick={handleToggleFavorite}
+                            className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                              isFavorite ? "bg-amber-500/20 border-amber-400/50 text-amber-500" : "hover:bg-[var(--g-surface-3)]"
+                            }`}
+                            style={!isFavorite ? { background: "var(--g-surface)", borderColor: "var(--g-hairline)", color: "var(--g-text-1)" } : undefined}
+                            title={isFavorite ? "已加入生词本" : "加入生词本"}
+                          >
+                            <Star className={`h-3.5 w-3.5 ${isFavorite ? "fill-amber-400 text-amber-400" : ""}`} />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="spotlight-pin-btn"
+                            onClick={() => void handlePinResult()}
+                            className="px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                            style={{ background: "var(--g-surface)", borderColor: "var(--g-hairline)", color: "var(--g-text-1)" }}
+                            title="钉到桌面贴图"
+                          >
+                            <Pin className="h-3 w-3" style={{ color: "var(--accent-text)" }} />
+                            <span>贴图</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="spotlight-open-main-btn"
+                            onClick={handleOpenInMain}
+                            className="px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                            style={{ background: "var(--g-surface)", borderColor: "var(--g-hairline)", color: "var(--accent-text)" }}
+                            title="在主窗口翻译台深度翻译"
+                          >
+                            <ArrowUpRight className="h-3 w-3" />
+                            <span>主窗深译</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {result.results.map((res, idx) => (
@@ -514,12 +714,38 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
               className="flex items-center justify-between text-[11px] pt-2 border-t font-mono"
               style={{ borderColor: "var(--g-hairline)", color: "var(--g-text-3)" }}
             >
-              <span>Enter 查词</span>
+              <span>Enter 查词 · Ctrl+Shift+C 复制首条释义</span>
               <span>Esc 关闭弹窗</span>
             </div>
           </div>
         )}
       </div>
+
+      {/* 剪贴板快捷查词胶囊（仅非空且 <= 120 字符时展示） */}
+      {!isExpanded && clipboardText && (
+        <div
+          className="mt-2.5 max-w-xl w-full flex justify-center animate-fade-in"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            data-testid="spotlight-clipboard-chip"
+            onClick={() => handleSearch(clipboardText)}
+            className="inline-flex items-center gap-1.5 max-w-full px-3 py-1 rounded-full text-xs font-medium border transition-all duration-150 cursor-pointer hover:-translate-y-0.5 active:scale-95 backdrop-blur-md shadow-sm"
+            style={{
+              background: isLight ? "rgba(239,246,255,0.92)" : "rgba(30,58,138,0.45)",
+              borderColor: "var(--accent-border)",
+              color: isLight ? "#1d4ed8" : "#bfdbfe",
+            }}
+            title={`一键粘贴并查询：${clipboardText}`}
+          >
+            <Clipboard className="h-3 w-3 shrink-0" />
+            <span className="truncate">
+              📋 粘贴查词: &quot;{clipboardText.length > 36 ? `${clipboardText.slice(0, 36)}…` : clipboardText}&quot;
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* 未展开时的轻量悬浮联想标签条（贴合单行胶囊下方，点按瞬查） */}
       {!isExpanded && (

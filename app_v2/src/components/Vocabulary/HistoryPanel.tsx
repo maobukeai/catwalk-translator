@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle } from "lucide-react";
+import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle, ArrowUpRight, Download, PenLine } from "lucide-react";
 import { cmdGetHistory, cmdToggleFavorite, cmdDeleteHistoryEntry, cmdDeleteHistoryEntries, cmdBatchSetFavorite, cmdClearHistory, cmdClearUnfavoritedHistory, cmdGetCaptureSessions, cmdClearCaptureSessions, cmdGetClipboardHistory, cmdClearClipboardHistory, type ClipboardHistoryEntry } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import { useSettingsStore } from "../../stores/useSettingsStore";
@@ -58,6 +58,39 @@ function nextDueText(progress: Record<string, ReviewProgress>, id: string): stri
   const nextAt = progress[id].lastReviewedAt + intervalDays * 86_400_000;
   const days = Math.max(1, Math.ceil((nextAt - Date.now()) / 86_400_000));
   return days <= 1 ? "明天到期" : `${days} 天后`;
+}
+
+interface DictationDiffSegment {
+  text: string;
+  ok: boolean;
+}
+
+function evaluateDictation(rawInput: string, rawTarget: string): {
+  isExact: boolean;
+  isWordLevel: boolean;
+  segments: DictationDiffSegment[];
+} {
+  const inputTrim = rawInput.trim();
+  const targetTrim = rawTarget.trim();
+  const isExact = inputTrim.length > 0 && inputTrim.toLowerCase() === targetTrim.toLowerCase();
+  const targetWords = targetTrim.split(/\s+/).filter(Boolean);
+  if (targetWords.length > 1) {
+    const inputWords = inputTrim.split(/\s+/).filter(Boolean);
+    const segments = targetWords.map((word, idx) => ({
+      text: word,
+      ok: (inputWords[idx] || "").toLowerCase() === word.toLowerCase(),
+    }));
+    return { isExact, isWordLevel: true, segments };
+  }
+  const segments = Array.from(targetTrim).map((ch, idx) => ({
+    text: ch,
+    ok: (inputTrim[idx] || "").toLowerCase() === ch.toLowerCase(),
+  }));
+  return { isExact, isWordLevel: false, segments };
+}
+
+function escapeMdCell(val: string): string {
+  return (val || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
 }
 
 export const HistoryPanel: React.FC = () => {
@@ -121,6 +154,10 @@ export const HistoryPanel: React.FC = () => {
   const [reviewRevealed, setReviewRevealed] = useState(false);
   const [reviewStats, setReviewStats] = useState({ known: 0, fuzzy: 0, forgot: 0 });
   const [reviewFinished, setReviewFinished] = useState(false);
+  const [dictationMode, setDictationMode] = useState(false);
+  const [dictationInput, setDictationInput] = useState("");
+  const [dictationSubmitted, setDictationSubmitted] = useState(false);
+  const dictationInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setReviewProgress(loadReviewProgress());
@@ -390,6 +427,8 @@ export const HistoryPanel: React.FC = () => {
     setReviewRevealed(false);
     setReviewStats({ known: 0, fuzzy: 0, forgot: 0 });
     setReviewFinished(false);
+    setDictationInput("");
+    setDictationSubmitted(false);
   };
 
   const gradeCurrent = (grade: "known" | "fuzzy" | "forgot") => {
@@ -410,6 +449,8 @@ export const HistoryPanel: React.FC = () => {
       forgot: s.forgot + (grade === "forgot" ? 1 : 0),
     }));
 
+    setDictationInput("");
+    setDictationSubmitted(false);
     if (reviewIndex + 1 >= reviewQueue.length) {
       setReviewFinished(true);
     } else {
@@ -423,18 +464,74 @@ export const HistoryPanel: React.FC = () => {
     setReviewIndex(0);
     setReviewRevealed(false);
     setReviewFinished(false);
+    setDictationInput("");
+    setDictationSubmitted(false);
+  };
+
+  const handleExportMarkdown = () => {
+    if (reviewPool.length === 0) return;
+    const now = new Date();
+    const dateTag = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+    const rows = reviewPool.map((item) => {
+      const dueLabel = nextDueText(reviewProgress, item.id);
+      const box = reviewProgress[item.id]?.box;
+      const status = box !== undefined ? `${dueLabel} (盒 ${box})` : dueLabel;
+      return `| ${escapeMdCell(item.original)} | ${escapeMdCell(item.translated)} | ${escapeMdCell(item.sourceTier)} | ${escapeMdCell(status)} | ${escapeMdCell(item.timestamp)} |`;
+    });
+    const content = [
+      "# 猫步翻译 · 生词学习笔记",
+      "",
+      `> 导出时间：${now.toLocaleString()} · 共 ${reviewPool.length} 条收藏生词`,
+      "",
+      "| 原词 / 术语 | 译文 / 释义 | 来源 | 复习状态 | 收藏时间 |",
+      "| :--- | :--- | :--- | :--- | :--- |",
+      ...rows,
+      "",
+    ].join("\n");
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `catwalk_vocab_notes_${dateTag}.md`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleOpenInTranslator = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    window.dispatchEvent(
+      new CustomEvent("catwalk:open-in-translator", {
+        detail: { text: trimmed },
+      })
+    );
   };
 
   const currentReviewItem = reviewQueue[reviewIndex];
 
-  // ── 复习键盘流：空格翻面 · 1/2/3 评分 · Esc 退出 ─────────────────────────
+  useEffect(() => {
+    if (dictationMode && reviewQueue.length > 0 && !reviewFinished && !dictationSubmitted) {
+      const timer = setTimeout(() => dictationInputRef.current?.focus(), 30);
+      return () => clearTimeout(timer);
+    }
+  }, [dictationMode, reviewIndex, reviewQueue.length, reviewFinished, dictationSubmitted]);
+
+  // ── 复习键盘流：空格翻面 · 1/2/3 评分 · Esc 退出（输入默写时屏蔽单键热键） ─
   useEffect(() => {
     if (reviewQueue.length === 0 || reviewFinished || confirmModal || showAnkiModal ||
         (activeSubTab !== "vocabulary" && activeSubTab !== "history")) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || target?.isContentEditable ||
-          target?.closest?.("input, textarea, select")) return;
+      const activeEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+      const isEditingInput = Boolean(
+        target?.isContentEditable ||
+        target?.closest?.("input, textarea, select") ||
+        activeEl?.isContentEditable ||
+        activeEl?.closest?.("input, textarea, select")
+      );
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || isEditingInput) return;
       if (e.code === "Space") {
         e.preventDefault();
         setReviewRevealed((v) => !v);
@@ -671,6 +768,22 @@ export const HistoryPanel: React.FC = () => {
               </span>
             </div>
 
+            {activeSubTab === "vocabulary" && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="vocab-export-md-btn"
+                  onClick={handleExportMarkdown}
+                  disabled={favoriteCount === 0}
+                  className="lg-btn lg-btn-ghost !px-2.5 !py-1 !text-[11px] !rounded-full cursor-pointer disabled:opacity-40"
+                  title="将当前生词本导出为结构化 Markdown 表格学习笔记"
+                >
+                  <Download className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                  <span>导出笔记 (.md)</span>
+                </button>
+              </div>
+            )}
+
             {activeSubTab === "history" && (
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -754,16 +867,38 @@ export const HistoryPanel: React.FC = () => {
                     {reviewFinished ? reviewQueue.length : reviewIndex + 1} / {reviewQueue.length}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   {!reviewFinished && (
-                    <button
-                      type="button"
-                      onClick={() => setReviewRevealed((v) => !v)}
-                      className="lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer"
-                    >
-                      {reviewRevealed ? <RotateCcw className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                      <span>{reviewRevealed ? "重新遮挡" : "显示答案"}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="review-dictation-toggle"
+                        aria-pressed={dictationMode}
+                        onClick={() => {
+                          setDictationMode((prev) => !prev);
+                          setDictationInput("");
+                          setDictationSubmitted(false);
+                          setReviewRevealed(false);
+                        }}
+                        className={`lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer transition ${
+                          dictationMode
+                            ? "bg-[var(--accent)] text-white shadow-sm"
+                            : ""
+                        }`}
+                        title="切换闪卡翻面 / 拼写默写模式"
+                      >
+                        <PenLine className="h-3.5 w-3.5" />
+                        <span>✍️ 拼写默写</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReviewRevealed((v) => !v)}
+                        className="lg-btn !py-1.5 !px-3 !text-[11px] !rounded-full cursor-pointer"
+                      >
+                        {reviewRevealed ? <RotateCcw className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        <span>{reviewRevealed ? "重新遮挡" : "显示答案"}</span>
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -813,45 +948,159 @@ export const HistoryPanel: React.FC = () => {
                 </div>
               ) : currentReviewItem && (
                 <div className="py-2 space-y-5 flex flex-col items-center">
-                  <div className="vocab-flip-scene w-full max-w-lg">
+                  {dictationMode ? (
                     <div
-                      data-testid="review-flip-card"
-                      onClick={() => setReviewRevealed((v) => !v)}
-                      className={`vocab-flip-card cursor-pointer select-none ${reviewRevealed ? "is-flipped" : ""}`}
+                      data-testid="review-dictation-card"
+                      className="w-full max-w-lg rounded-2xl border p-5 space-y-4 text-center"
+                      style={{
+                        background: "var(--g-surface-2)",
+                        borderColor: "var(--g-hairline)",
+                      }}
                     >
-                      {/* 正面：原文 */}
-                      <div className="vocab-flip-face space-y-3 text-center">
+                      <div className="flex items-center justify-center gap-2">
                         <span className="lg-pill font-mono">{currentReviewItem.sourceTier}</span>
-                        <p className="text-2xl font-bold tracking-tight break-words">{currentReviewItem.original}</p>
+                        <span className="text-[11px] font-medium" style={{ color: "var(--g-text-3)" }}>
+                          看译文默写英文原词
+                        </span>
+                      </div>
+
+                      <p
+                        className="text-xl font-bold break-words"
+                        style={{ color: isLight ? "#059669" : "#34d399" }}
+                      >
+                        {currentReviewItem.translated}
+                      </p>
+
+                      <div className="flex justify-center">
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleSpeech(currentReviewItem.original);
-                          }}
+                          onClick={() => handleSpeech(currentReviewItem.original)}
                           className="lg-btn lg-btn-ghost !px-3 !py-1.5 !rounded-full !text-xs cursor-pointer"
-                          title="朗读原词"
+                          title="听发音提示"
                         >
                           <Volume2 className="h-3.5 w-3.5" />
                           <span>朗读发音</span>
                         </button>
-                        <span className="text-[11px]" style={{ color: "var(--g-text-3)" }}>
-                          点击卡片或按空格键翻看释义
-                        </span>
                       </div>
 
-                      {/* 背面：译文 */}
-                      <div className="vocab-flip-face vocab-flip-face-back space-y-2.5 text-center">
-                        <span className="text-xs font-medium" style={{ color: "var(--g-text-3)" }}>
-                          {currentReviewItem.original}
-                        </span>
-                        <p className="text-xl font-bold break-words" style={{ color: isLight ? "#059669" : "#34d399" }}>
-                          {currentReviewItem.translated}
-                        </p>
-                        <span className="lg-pill font-mono">{currentReviewItem.sourceTier}</span>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          setDictationSubmitted(true);
+                          setReviewRevealed(true);
+                        }}
+                        className="flex items-center gap-2"
+                      >
+                        <input
+                          ref={dictationInputRef}
+                          type="text"
+                          data-testid="review-dictation-input"
+                          value={dictationInput}
+                          onChange={(e) => {
+                            setDictationInput(e.target.value);
+                            if (dictationSubmitted) setDictationSubmitted(false);
+                          }}
+                          placeholder="输入对应英文原词，按 Enter 自动核对..."
+                          className={`flex-1 rounded-xl border px-3.5 py-2 text-sm font-medium outline-none focus:ring-2 focus:ring-[var(--accent-border)] ${
+                            isLight
+                              ? "bg-white/90 text-slate-900 border-slate-200 placeholder:text-slate-400"
+                              : "bg-black/25 text-zinc-100 border-white/15 placeholder:text-zinc-500"
+                          }`}
+                        />
+                        <button
+                          type="submit"
+                          data-testid="review-dictation-check-btn"
+                          className="lg-btn lg-btn-primary !px-4 !py-2 !rounded-xl !text-xs cursor-pointer shrink-0"
+                        >
+                          核对
+                        </button>
+                      </form>
+
+                      {(dictationSubmitted || reviewRevealed) && (() => {
+                        const evalRes = evaluateDictation(dictationInput, currentReviewItem.original);
+                        return (
+                          <div
+                            data-testid="review-dictation-feedback"
+                            className={`rounded-xl border p-3 text-left space-y-2 animate-fade-in ${
+                              evalRes.isExact
+                                ? "bg-emerald-500/10 border-emerald-500/35"
+                                : "bg-amber-500/10 border-amber-500/35"
+                            }`}
+                          >
+                            {evalRes.isExact ? (
+                              <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                                <span>完全正确 ✅</span>
+                                <span className="font-mono">{currentReviewItem.original}</span>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                                  <span>拼写对照提示</span>
+                                  <span className="text-[11px]" style={{ color: "var(--g-text-2)" }}>
+                                    正确答案：<strong className="font-mono text-[var(--g-text-1)]">{currentReviewItem.original}</strong>
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1 font-mono text-xs">
+                                  {evalRes.segments.map((seg, segIdx) => (
+                                    <span
+                                      key={segIdx}
+                                      className={`rounded px-1 py-0.5 ${
+                                        seg.ok
+                                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-semibold"
+                                          : "bg-rose-500/15 text-rose-600 dark:text-rose-300 font-bold underline decoration-wavy"
+                                      }`}
+                                    >
+                                      {seg.text}
+                                    </span>
+                                  ))}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  ) : (
+                    <div className="vocab-flip-scene w-full max-w-lg">
+                      <div
+                        data-testid="review-flip-card"
+                        onClick={() => setReviewRevealed((v) => !v)}
+                        className={`vocab-flip-card cursor-pointer select-none ${reviewRevealed ? "is-flipped" : ""}`}
+                      >
+                        {/* 正面：原文 */}
+                        <div className="vocab-flip-face space-y-3 text-center">
+                          <span className="lg-pill font-mono">{currentReviewItem.sourceTier}</span>
+                          <p className="text-2xl font-bold tracking-tight break-words">{currentReviewItem.original}</p>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSpeech(currentReviewItem.original);
+                            }}
+                            className="lg-btn lg-btn-ghost !px-3 !py-1.5 !rounded-full !text-xs cursor-pointer"
+                            title="朗读原词"
+                          >
+                            <Volume2 className="h-3.5 w-3.5" />
+                            <span>朗读发音</span>
+                          </button>
+                          <span className="text-[11px]" style={{ color: "var(--g-text-3)" }}>
+                            点击卡片或按空格键翻看释义
+                          </span>
+                        </div>
+
+                        {/* 背面：译文 */}
+                        <div className="vocab-flip-face vocab-flip-face-back space-y-2.5 text-center">
+                          <span className="text-xs font-medium" style={{ color: "var(--g-text-3)" }}>
+                            {currentReviewItem.original}
+                          </span>
+                          <p className="text-xl font-bold break-words" style={{ color: isLight ? "#059669" : "#34d399" }}>
+                            {currentReviewItem.translated}
+                          </p>
+                          <span className="lg-pill font-mono">{currentReviewItem.sourceTier}</span>
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* 未翻面显示「显示答案」，翻面后显示三枚评分按钮 */}
                   {!reviewRevealed ? (
@@ -1107,6 +1356,21 @@ export const HistoryPanel: React.FC = () => {
                             <Clock className="h-3 w-3" />
                             <span>{item.timestamp}</span>
                           </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              if (isBatchMode) e.stopPropagation();
+                              handleOpenInTranslator(item.original);
+                            }}
+                            data-testid={`open-in-translator-${item.id}`}
+                            className="lg-btn lg-btn-ghost !px-2 !py-1 !rounded-full !text-[11px] cursor-pointer"
+                            style={{ color: "var(--accent-text)" }}
+                            title="送回翻译台深度翻译"
+                          >
+                            <ArrowUpRight className="h-3 w-3" />
+                            <span>送回翻译台</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={(e) => {
