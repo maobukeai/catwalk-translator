@@ -36,6 +36,7 @@ import {
   Type,
   Maximize2,
   FileText,
+  Download,
 } from "lucide-react";
 import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
@@ -70,6 +71,128 @@ function hasTranslatedMain(response: UniversalTranslationResponse) {
   const matching = response.engines.filter((e) => e.translated === response.mainTranslation);
   return Boolean(response.mainTranslation.trim()) &&
     (matching.length ? matching : response.engines).some(hasUsableTranslation);
+}
+
+export const SUPPORTED_DOC_EXTENSIONS = ['.txt', '.md', '.srt', '.vtt', '.csv', '.json'] as const;
+export const MAX_IMPORTED_DOC_CHARS = 20_000;
+
+export interface ParsedDocumentResult {
+  text: string;
+  truncated: boolean;
+  originalLength: number;
+  isSubtitle: boolean;
+}
+
+export function isSupportedDocFile(file: Pick<File, 'name'>): boolean {
+  const lower = (file.name || '').toLowerCase();
+  return SUPPORTED_DOC_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+/** 纯函数文档与字幕解析器：智能清洗 .srt/.vtt 时间轴与序号，并对超长文本做安全截断 */
+export function parseImportedDocumentContent(
+  filename: string,
+  rawContent: string,
+  maxChars: number = MAX_IMPORTED_DOC_CHARS
+): ParsedDocumentResult {
+  const lower = (filename || '').toLowerCase();
+  const isSubtitle = lower.endsWith('.srt') || lower.endsWith('.vtt');
+  const normalized = (rawContent || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+
+  let cleaned = normalized;
+  if (isSubtitle) {
+    const timestampLineRe =
+      /^\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(?:\s+.*)?$/;
+    const pureIndexRe = /^\s*\d+\s*$/;
+    const vttHeaderRe = /^\s*WEBVTT(?:\s+.*)?$/i;
+    const vttMetaRe = /^\s*(?:Kind|Language)\s*:.*$/i;
+
+    const rawLines = normalized.split('\n');
+    const keptLines: string[] = [];
+    let inHeaderBlock = lower.endsWith('.vtt');
+
+    for (const line of rawLines) {
+      if (vttHeaderRe.test(line)) {
+        inHeaderBlock = true;
+        continue;
+      }
+      if (inHeaderBlock) {
+        if (line.trim() === '') {
+          inHeaderBlock = false;
+          continue;
+        }
+        if (vttMetaRe.test(line)) {
+          continue;
+        }
+        inHeaderBlock = false;
+      }
+      if (timestampLineRe.test(line)) continue;
+      if (pureIndexRe.test(line)) continue;
+      keptLines.push(line.trimEnd());
+    }
+
+    cleaned = keptLines
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  } else {
+    cleaned = normalized.trim();
+  }
+
+  const originalLength = cleaned.length;
+  if (originalLength > maxChars) {
+    return {
+      text: cleaned.slice(0, maxChars),
+      truncated: true,
+      originalLength,
+      isSubtitle,
+    };
+  }
+  return {
+    text: cleaned,
+    truncated: false,
+    originalLength,
+    isSubtitle,
+  };
+}
+
+/** 生成双语对照 Markdown 导出文本 */
+export function buildBilingualMarkdown(params: {
+  sourceText: string;
+  translationText: string;
+  sourceLangLabel: string;
+  targetLangLabel: string;
+  timestamp?: Date;
+}): string {
+  const dt = params.timestamp || new Date();
+  const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
+  return [
+    '# 猫步翻译 · 双语对照',
+    '',
+    `- **源语言**：${params.sourceLangLabel}`,
+    `- **目标语言**：${params.targetLangLabel}`,
+    `- **导出时间**：${iso}`,
+    '',
+    '## 原文',
+    '',
+    params.sourceText.trim(),
+    '',
+    '## 译文',
+    '',
+    params.translationText.trim(),
+    '',
+  ].join('\n');
+}
+
+async function readFileAsText(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return await file.text();
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error || new Error('读取文档失败'));
+    reader.readAsText(file, 'utf-8');
+  });
 }
 
 /** 汉化与精简来源渠道标签，让用户对当前使用的具体模型一目了然 */
@@ -674,6 +797,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const [imageCopied, setImageCopied] = useState(false);
   const [exportingImage, setExportingImage] = useState(false);
   const imageFileInputRef = useRef<HTMLInputElement>(null);
+  const docFileInputRef = useRef<HTMLInputElement>(null);
+  const [importedDoc, setImportedDoc] = useState<{
+    name: string;
+    truncated: boolean;
+    originalLength: number;
+    isSubtitle: boolean;
+  } | null>(null);
+  const [exportedText, setExportedText] = useState(false);
+  const exportTextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 图片翻译通道列表：严格仅包含智能并发、已配置AI大模型与已开启在线通道，排除词库与词典
   const imageEngineChoices = React.useMemo(() => buildImageTranslateEngineChoices(settings), [settings]);
@@ -746,6 +878,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
+      if (exportTextTimerRef.current) clearTimeout(exportTextTimerRef.current);
     };
   }, []);
 
@@ -1537,6 +1670,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       const trimmed = text.trim();
       if (!trimmed) {
         prevDetectedLangRef.current = null;
+        setImportedDoc(null);
         return;
       }
 
@@ -1816,19 +1950,46 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     [enqueueImages]
   );
 
+  const handleImportDocFile = useCallback(
+    async (file: File) => {
+      try {
+        const raw = await readFileAsText(file);
+        const parsed = parseImportedDocumentContent(file.name, raw);
+        handleSourceTextChange(parsed.text);
+        setImportedDoc({
+          name: file.name,
+          truncated: parsed.truncated,
+          originalLength: parsed.originalLength,
+          isSubtitle: parsed.isSubtitle,
+        });
+      } catch (err) {
+        console.warn("导入文档失败:", err);
+      }
+    },
+    [handleSourceTextChange]
+  );
+
   const handleNativeDrop = useCallback(
     (e: React.DragEvent) => {
       setImageDragOver(false);
-      const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith("image/"));
-      if (files.length) {
+      const allFiles = Array.from(e.dataTransfer?.files || []);
+      if (!allFiles.length) return;
+      const imageFiles = allFiles.filter((f) => f.type.startsWith("image/"));
+      const docFiles = allFiles.filter((f) => !f.type.startsWith("image/") && isSupportedDocFile(f));
+      if (imageFiles.length || docFiles.length) {
         e.preventDefault();
-        void enqueueImages(files);
+      }
+      if (imageFiles.length) {
+        void enqueueImages(imageFiles);
+      }
+      if (docFiles.length) {
+        void handleImportDocFile(docFiles[0]);
       }
     },
-    [enqueueImages]
+    [enqueueImages, handleImportDocFile]
   );
 
-  const handleCopy = (textToCopy: string) => {
+  const handleCopy = useCallback((textToCopy: string) => {
     if (!textToCopy) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(textToCopy).catch(() => {});
@@ -1836,7 +1997,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     setCopied(true);
     setCopyAnimKey((k) => k + 1);
     setTimeout(() => setCopied(false), 2000);
-  };
+  }, []);
 
   const handleSelectEngineCard = (idx: number, text: string) => {
     setSelectedEngineIndex(idx);
@@ -1911,6 +2072,160 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const currentEngine = response?.engines[selectedEngineIndex];
   const currentTranslationText = customAppliedText || currentEngine?.translated || response?.mainTranslation || "";
   const isCurrentCgTerm = isCgTermSource(currentEngine?.sourceTier, currentEngine?.engineName);
+
+  /** 导出当前原文与译文为 Markdown 双语对照文件（无 Blob URL 时优雅回退剪贴板） */
+  const handleExportText = useCallback(() => {
+    if (!currentTranslationText) return;
+    const srcOption = SUPPORTED_LANGUAGES.find((l) => l.code === sourceLang);
+    const tgtOption = SUPPORTED_LANGUAGES.find((l) => l.code === targetLang);
+    const sourceLangLabel =
+      sourceLang === 'auto' && detectedLangName
+        ? `自动检测 (${detectedLangName})`
+        : srcOption?.name || sourceLang;
+    const targetLangLabel = tgtOption?.name || targetLang;
+
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const filename = `catwalk_translation_${ts}.md`;
+
+    const markdown = buildBilingualMarkdown({
+      sourceText,
+      translationText: currentTranslationText,
+      sourceLangLabel,
+      targetLangLabel,
+      timestamp: now,
+    });
+
+    let downloaded = false;
+    if (
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      try {
+        const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+        downloaded = true;
+      } catch {
+        downloaded = false;
+      }
+    }
+
+    if (!downloaded && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(markdown).catch(() => {});
+    }
+
+    setExportedText(true);
+    if (exportTextTimerRef.current) clearTimeout(exportTextTimerRef.current);
+    exportTextTimerRef.current = setTimeout(() => setExportedText(false), 2000);
+  }, [currentTranslationText, sourceLang, targetLang, detectedLangName, sourceText]);
+
+  /** 将当前原文与译文上下文送入 AI 对话助手深究 */
+  const handleAskAi = useCallback(() => {
+    if (!sourceText.trim() && !currentTranslationText) return;
+    window.dispatchEvent(
+      new CustomEvent('catwalk:ask-ai', {
+        detail: {
+          source: sourceText,
+          translation: currentTranslationText,
+        },
+      })
+    );
+  }, [sourceText, currentTranslationText]);
+
+  /** 监听外部模块（如快捷查词/划词/Spotlight）发来的转入翻译事件 */
+  useEffect(() => {
+    const handleOpenInTranslator = (event: Event) => {
+      const detail = (event as CustomEvent<{ text?: string }>).detail;
+      const incoming = typeof detail?.text === 'string' ? detail.text : '';
+      if (!incoming.trim()) return;
+      setImportedDoc(null);
+      if (incoming === sourceText) {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        void performTranslation(incoming, sourceLang, targetLang);
+      } else {
+        handleSourceTextChange(incoming);
+      }
+    };
+    window.addEventListener('catwalk:open-in-translator', handleOpenInTranslator);
+    return () => {
+      window.removeEventListener('catwalk:open-in-translator', handleOpenInTranslator);
+    };
+  }, [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange]);
+
+  /** 桌面效率快捷键：Ctrl+Enter 强制立即重译 / Ctrl+Shift+C 复制译文 / Ctrl+Shift+S 互换语言 */
+  useEffect(() => {
+    const handleShortcutKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod || e.altKey) return;
+
+      // Ctrl+Enter / Meta+Enter：跳过防抖立即强制重译
+      if (!e.shiftKey && e.key === 'Enter') {
+        if (sourceText.trim()) {
+          e.preventDefault();
+          if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          void performTranslation(sourceText, sourceLang, targetLang);
+        }
+        return;
+      }
+
+      // Ctrl+Shift+C：存在译文且未框选局部文本时，一键复制当前译文
+      if (e.shiftKey && e.key.toLowerCase() === 'c') {
+        const activeEl = document.activeElement;
+        const hasInputSelection =
+          (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) &&
+          activeEl.selectionStart !== null &&
+          activeEl.selectionEnd !== null &&
+          activeEl.selectionStart !== activeEl.selectionEnd;
+        const hasWindowSelection = Boolean(window.getSelection?.()?.toString());
+        if (currentTranslationText && !hasInputSelection && !hasWindowSelection) {
+          e.preventDefault();
+          handleCopy(currentTranslationText);
+        }
+        return;
+      }
+
+      // Ctrl+Shift+S：源语言非 auto 时互换源语言与目标语言，存在译文时同步切入原文
+      if (e.shiftKey && e.key.toLowerCase() === 's') {
+        if (sourceLang !== 'auto') {
+          e.preventDefault();
+          setIsSwappingLang(true);
+          if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
+          swapTimerRef.current = setTimeout(() => setIsSwappingLang(false), 380);
+
+          const prevSrc = sourceLang;
+          setSourceLang(targetLang);
+          setTargetLang(prevSrc);
+          prevDetectedLangRef.current = targetLang;
+          if (currentTranslationText) {
+            setCustomAppliedText(null);
+            setSourceText(currentTranslationText);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleShortcutKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleShortcutKeyDown);
+    };
+  }, [sourceText, sourceLang, targetLang, currentTranslationText, performTranslation, handleCopy]);
 
   const enabledPlaceholderTabs = React.useMemo(() => {
     const tabs: { name: string; icon: React.ElementType }[] = [];
@@ -2584,6 +2899,19 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   e.target.value = '';
                 }}
               />
+              <input
+                ref={docFileInputRef}
+                type="file"
+                accept=".txt,.md,.srt,.vtt,.csv,.json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void handleImportDocFile(file);
+                  }
+                  e.target.value = '';
+                }}
+              />
               <button
                 type="button"
                 onClick={() => imageFileInputRef.current?.click()}
@@ -2594,6 +2922,18 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               >
                 <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
                 <span>图片</span>
+              </button>
+              <button
+                type="button"
+                data-testid="import-doc-button"
+                onClick={() => docFileInputRef.current?.click()}
+                className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                  isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
+                }`}
+                title="导入本地文档或字幕翻译（支持 .txt/.md/.srt/.vtt/.csv/.json，亦支持直接拖入）"
+              >
+                <FileText className="h-3.5 w-3.5 text-emerald-500" />
+                <span>文档</span>
               </button>
               <button
                 type="button"
@@ -2609,7 +2949,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               {sourceText && (
                 <button
                   type="button"
-                  onClick={() => handleSourceTextChange("")}
+                  onClick={() => {
+                    setImportedDoc(null);
+                    handleSourceTextChange("");
+                  }}
                   className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
                     isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                   }`}
@@ -2622,11 +2965,54 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             </div>
           </div>
 
+          {importedDoc && (
+            <div
+              data-testid="imported-doc-badge"
+              className={`mt-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-xs ${
+                isLight
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-900'
+                  : 'bg-emerald-500/12 border-emerald-400/25 text-emerald-200'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <span className="font-medium truncate">📄 {importedDoc.name}</span>
+                {importedDoc.isSubtitle && (
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                    isLight ? 'bg-emerald-600/15 text-emerald-800' : 'bg-emerald-400/15 text-emerald-300'
+                  }`}>
+                    已清洗字幕时间轴
+                  </span>
+                )}
+                {importedDoc.truncated && (
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                    isLight ? 'bg-amber-500/20 text-amber-900' : 'bg-amber-400/20 text-amber-200'
+                  }`}>
+                    超长已安全截断至 {MAX_IMPORTED_DOC_CHARS.toLocaleString()} 字（原 {importedDoc.originalLength.toLocaleString()} 字）
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="清除已导入文档"
+                onClick={() => {
+                  setImportedDoc(null);
+                  handleSourceTextChange("");
+                }}
+                className={`p-0.5 rounded-md transition cursor-pointer shrink-0 ${
+                  isLight ? 'hover:bg-black/10 text-emerald-800' : 'hover:bg-white/15 text-emerald-200'
+                }`}
+                title="清除已导入文档与原文"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           <textarea
             aria-label="原文输入"
             value={sourceText}
             onChange={(e) => handleSourceTextChange(e.target.value)}
-            placeholder="输入或粘贴文本，或直接拖入图片、按 Ctrl+V 粘贴图片翻译..."
+            placeholder="输入或粘贴文本，或直接拖入图片、按 Ctrl+V 粘贴图片翻译，亦支持导入/拖入 .txt/.md/.srt 文档..."
             className={`flex-1 w-full bg-transparent resize-none py-3 text-base leading-relaxed focus:outline-none scrollbar-thin ${
               isLight
                 ? 'text-slate-900 placeholder:text-slate-400'
@@ -3128,7 +3514,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           <div className={`flex items-center justify-between gap-3 pt-2 border-t text-xs ${
             isLight ? 'border-black/5' : 'border-white/5'
           }`}>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center flex-wrap gap-2">
               {currentTranslationText && (
                 <>
                   <button
@@ -3184,6 +3570,40 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   >
                     <ImageIcon className={`h-3.5 w-3.5 ${exportingImage ? "animate-pulse" : ""}`} />
                     <span>{exportingImage ? "导出中…" : "导出图片"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportText}
+                    className="lg-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
+                    title="导出双语对照 Markdown 文档 (.md)"
+                    data-testid="export-text-button"
+                  >
+                    {exportedText ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        <span>已导出</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        <span>导出译文</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAskAi}
+                    className="lg-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
+                    style={{
+                      background: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }}
+                    title="将当前原文与译文一键送入 AI 对话助手深入追问"
+                    data-testid="ask-ai-button"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>AI 追问</span>
                   </button>
                 </>
               )}
