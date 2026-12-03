@@ -42,11 +42,18 @@ import {
   ZoomOut,
   Tag,
   Code2,
+  Bookmark,
+  Trash2,
+  Search,
+  Minimize2,
+  Plus,
+  ArrowUpRight,
 } from "lucide-react";
 import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
 import { composeTranslatedImageDataUrl, dataUrlToBlob } from "../../services/composeTranslatedImage";
+import { diffTokens } from "../../services/textDiffHighlight";
 import {
   parseSubtitleTimeline,
   extractAlignedSubtitleParagraphs,
@@ -250,6 +257,93 @@ export function cleanPdfLineBreaks(text: string): string {
   }
 
   return cleanedParagraphs.join('\n\n');
+}
+
+/**
+ * 纯函数空格与空行压缩器：
+ * - 收敛网页/PDF 复制产生的多余连续空行（>=3 个换行折叠为标准分段 \n\n）
+ * - 收敛行内连续半角/全角/不间断空格与制表符，并清理行首尾多余空白
+ */
+export function compactWhitespace(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[\t \u00A0\u3000]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export const TRANSLATOR_SNIPPETS_STORAGE_KEY = 'catwalk_translator_snippets_v1';
+
+export interface TranslatorSnippet {
+  id: string;
+  title: string;
+  content: string;
+  createdAt: number;
+}
+
+export const DEFAULT_TRANSLATOR_SNIPPETS: TranslatorSnippet[] = [
+  {
+    id: 'preset_cg_shader',
+    title: 'CG 材质节点说明',
+    content:
+      'Subsurface Scattering controls how light penetrates and diffuses beneath a translucent surface such as skin, wax, or marble.',
+    createdAt: 1700000001000,
+  },
+  {
+    id: 'preset_business_followup',
+    title: '商务邮件礼貌跟进',
+    content:
+      'Hi team,\n\nJust following up on our previous discussion. Could you please share the latest timeline and next steps?\n\nBest regards,',
+    createdAt: 1700000002000,
+  },
+  {
+    id: 'preset_code_review',
+    title: '代码评审意见模板',
+    content:
+      'This implementation looks clean overall. Could we add edge-case unit tests and clarify the error handling path before merging?',
+    createdAt: 1700000003000,
+  },
+];
+
+export function loadTranslatorSnippets(): TranslatorSnippet[] {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_TRANSLATOR_SNIPPETS;
+    const raw = localStorage.getItem(TRANSLATOR_SNIPPETS_STORAGE_KEY);
+    if (!raw) return DEFAULT_TRANSLATOR_SNIPPETS;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_TRANSLATOR_SNIPPETS;
+    const valid = parsed
+      .filter(
+        (item): item is TranslatorSnippet =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.title === 'string' &&
+          typeof item.content === 'string' &&
+          item.content.trim().length > 0
+      )
+      .map((item) => ({
+        id: item.id,
+        title: item.title.trim() || item.content.trim().slice(0, 18),
+        content: item.content,
+        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
+      }));
+    return valid;
+  } catch {
+    return DEFAULT_TRANSLATOR_SNIPPETS;
+  }
+}
+
+export function saveTranslatorSnippets(snippets: TranslatorSnippet[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(TRANSLATOR_SNIPPETS_STORAGE_KEY, JSON.stringify(snippets));
+  } catch (err) {
+    console.warn('保存常用短语失败:', err);
+  }
 }
 
 export interface BilingualPair {
@@ -1055,6 +1149,20 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const composedFeedbackTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [outputViewMode, setOutputViewMode] = useState<'translation' | 'bilingual'>('translation');
   const [copiedBilingualPairIdx, setCopiedBilingualPairIdx] = useState<number | null>(null);
+  const [copiedBilingualBothIdx, setCopiedBilingualBothIdx] = useState<number | null>(null);
+  const [hoveredBilingualPairIdx, setHoveredBilingualPairIdx] = useState<number | null>(null);
+  const [speakingBilingualPairIdx, setSpeakingBilingualPairIdx] = useState<number | null>(null);
+  const [isEngineDiffEnabled, setIsEngineDiffEnabled] = useState(false);
+  const [adoptedEngineIndex, setAdoptedEngineIndex] = useState<number | null>(null);
+  const adoptedEngineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [compactedNotice, setCompactedNotice] = useState(false);
+  const compactedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
+  const [snippets, setSnippets] = useState<TranslatorSnippet[]>(() => loadTranslatorSnippets());
+  const [snippetTitleDraft, setSnippetTitleDraft] = useState('');
+  const [snippetSavedNotice, setSnippetSavedNotice] = useState(false);
+  const snippetNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snippetsMenuRef = useRef<HTMLDivElement>(null);
 
   const openZoomModal = useCallback(
     (item: ImageQueueItem, mode: 'overlay' | 'original' | 'bilingual' | 'text') => {
@@ -1168,8 +1276,32 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (copiedGlossaryTimerRef.current) clearTimeout(copiedGlossaryTimerRef.current);
       if (quickTermNoticeTimerRef.current) clearTimeout(quickTermNoticeTimerRef.current);
       if (copiedCaseTimerRef.current) clearTimeout(copiedCaseTimerRef.current);
+      if (adoptedEngineTimerRef.current) clearTimeout(adoptedEngineTimerRef.current);
+      if (compactedTimerRef.current) clearTimeout(compactedTimerRef.current);
+      if (snippetNoticeTimerRef.current) clearTimeout(snippetNoticeTimerRef.current);
     };
   }, []);
+
+  // 常用短语浮层点击外部 / 按 Esc 自动收起
+  useEffect(() => {
+    if (!isSnippetsOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (snippetsMenuRef.current && !snippetsMenuRef.current.contains(event.target as Node)) {
+        setIsSnippetsOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSnippetsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [isSnippetsOpen]);
 
   const mergedGlossaryTerms = React.useMemo<NormalizedGlossaryTerm[]>(() => {
     const list: NormalizedGlossaryTerm[] = [];
@@ -2709,6 +2841,99 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     }
   };
 
+  /** 一键将备选引擎译文升为主译文（同步主译文视图、mainTranslation 与固定渠道） */
+  const handleAdoptEngine = useCallback(
+    (idx: number, engine: MultiEngineTranslation) => {
+      if (!engine || engine.sourceTier === 'LLM (Generating)' || !hasUsableTranslation(engine)) return;
+      setSelectedEngineIndex(idx);
+      setCustomAppliedText(null);
+      setResponse((prev) => (prev ? { ...prev, mainTranslation: engine.translated } : prev));
+      updatePreferredEngine(getShortEngineName(engine.engineName));
+      setAdoptedEngineIndex(idx);
+      if (adoptedEngineTimerRef.current) clearTimeout(adoptedEngineTimerRef.current);
+      adoptedEngineTimerRef.current = setTimeout(() => setAdoptedEngineIndex(null), 1800);
+      const targetBtn = engineTabRefs.current[`eng_${idx}`];
+      if (targetBtn) {
+        targetBtn.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "center" });
+      }
+    },
+    [updatePreferredEngine]
+  );
+
+  /** 一键压缩原文中的多余空行与行内多余空格 */
+  const handleCompactWhitespace = useCallback(() => {
+    if (!sourceText) return;
+    const compacted = compactWhitespace(sourceText);
+    if (compacted !== sourceText) {
+      immediateTranslateTextRef.current = compacted;
+      handleSourceTextChange(compacted);
+    }
+    setCompactedNotice(true);
+    if (compactedTimerRef.current) clearTimeout(compactedTimerRef.current);
+    compactedTimerRef.current = setTimeout(() => setCompactedNotice(false), 1500);
+  }, [sourceText, handleSourceTextChange]);
+
+  /** 将当前原文保存为常用短语模板并持久化至 localStorage */
+  const handleSaveCurrentAsSnippet = useCallback(() => {
+    const content = sourceText.trim();
+    if (!content) return;
+    const autoTitle = buildCompactTermDraft(content).slice(0, 18) || '常用短语';
+    const nextItem: TranslatorSnippet = {
+      id: `snippet_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: snippetTitleDraft.trim() || autoTitle,
+      content,
+      createdAt: Date.now(),
+    };
+    setSnippets((prev) => {
+      const deduped = prev.filter((item) => item.content.trim() !== content);
+      const next = [nextItem, ...deduped];
+      saveTranslatorSnippets(next);
+      return next;
+    });
+    setSnippetTitleDraft('');
+    setSnippetSavedNotice(true);
+    if (snippetNoticeTimerRef.current) clearTimeout(snippetNoticeTimerRef.current);
+    snippetNoticeTimerRef.current = setTimeout(() => setSnippetSavedNotice(false), 1800);
+  }, [sourceText, snippetTitleDraft]);
+
+  /** 点击常用短语一键填入原文框并立即触发翻译 */
+  const handleApplySnippet = useCallback(
+    (snippet: TranslatorSnippet) => {
+      setImportedDoc(null);
+      setSubtitleDoc(null);
+      setSubtitleExportState(null);
+      setIsSnippetsOpen(false);
+      if (snippet.content === sourceText) {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        if (snippet.content.trim()) {
+          void performTranslation(snippet.content, sourceLang, targetLang);
+        }
+      } else {
+        immediateTranslateTextRef.current = snippet.content;
+        handleSourceTextChange(snippet.content);
+      }
+    },
+    [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange]
+  );
+
+  /** 删除指定常用短语并持久化 */
+  const handleDeleteSnippet = useCallback((id: string) => {
+    setSnippets((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      saveTranslatorSnippets(next);
+      return next;
+    });
+  }, []);
+
+  /** 恢复内置 3 条常用短语模板 */
+  const handleResetDefaultSnippets = useCallback(() => {
+    setSnippets(DEFAULT_TRANSLATOR_SNIPPETS);
+    saveTranslatorSnippets(DEFAULT_TRANSLATOR_SNIPPETS);
+  }, []);
+
   const handleSelectAutoEngine = useCallback(() => {
     updatePreferredEngine('auto');
     setCustomAppliedText(null);
@@ -2758,7 +2983,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     setIsSpeaking(true);
     speakText(text, {
       lang: speechLang,
-      onEnd: () => setIsSpeaking(false),
+      onEnd: () => {
+        setIsSpeaking(false);
+        setSpeakingBilingualPairIdx(null);
+      },
     });
   };
 
@@ -3921,12 +4149,17 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         <div className="flex-1 min-w-0 flex flex-col gap-3">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {/* Left Pane: Source Input */}
-        <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 rounded-2xl">
-          <div className={`flex items-center justify-between pb-2 border-b text-xs ${
+        <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 rounded-2xl min-w-0">
+          <div className={`flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-2.5 border-b text-xs ${
             isLight ? 'border-black/5 text-slate-700' : 'border-white/5 text-zinc-300'
           }`}>
-            <span className={`font-semibold ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>原文输入 (实时防抖翻译)</span>
-            <div className="flex items-center space-x-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className={`font-semibold whitespace-nowrap ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>原文输入</span>
+              <span className={`hidden xl:inline text-[11px] font-normal whitespace-nowrap ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                (实时防抖翻译)
+              </span>
+            </div>
+            <div className="flex items-center flex-wrap gap-1">
               <input
                 ref={imageFileInputRef}
                 type="file"
@@ -3957,7 +4190,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={() => imageFileInputRef.current?.click()}
-                className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
                 title="选择本地图片翻译（亦支持直接 Ctrl+V 粘贴或拖入图片）"
@@ -3969,7 +4202,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 type="button"
                 data-testid="import-doc-button"
                 onClick={() => docFileInputRef.current?.click()}
-                className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
                 title="导入本地文档或字幕翻译（支持 .txt/.md/.srt/.vtt/.csv/.json，亦支持直接拖入）"
@@ -3980,7 +4213,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={handlePaste}
-                className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
                 title="粘贴剪贴板文本或图片"
@@ -3988,6 +4221,182 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <Clipboard className="h-3.5 w-3.5" />
                 <span>粘贴</span>
               </button>
+
+              {/* 常用短语 / 模板收藏夹浮层（默认不挂载 input，点击后按需挂载） */}
+              <div ref={snippetsMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  data-testid="translator-snippets-btn"
+                  aria-expanded={isSnippetsOpen}
+                  aria-haspopup="dialog"
+                  onClick={() => setIsSnippetsOpen((prev) => !prev)}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border whitespace-nowrap transition cursor-pointer ${
+                    isSnippetsOpen
+                      ? 'font-semibold shadow-xs'
+                      : isLight
+                      ? 'border-transparent hover:bg-black/5 text-slate-700 hover:text-slate-900'
+                      : 'border-transparent hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
+                  }`}
+                  style={
+                    isSnippetsOpen
+                      ? {
+                          background: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-text)',
+                        }
+                      : undefined
+                  }
+                  title="打开常用短语与高频场景模板收藏夹"
+                >
+                  <Bookmark className="h-3.5 w-3.5" style={isSnippetsOpen ? { color: 'var(--accent-text)' } : undefined} />
+                  <span>📌 常用短语</span>
+                </button>
+
+                {isSnippetsOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="常用短语与模板收藏夹"
+                    data-testid="translator-snippets-popover"
+                    className={`absolute right-0 top-[calc(100%+8px)] z-50 w-80 max-w-[calc(100vw-2rem)] p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
+                      isLight
+                        ? 'bg-white/95 border-slate-200/90 text-slate-800 shadow-slate-900/15'
+                        : 'bg-zinc-900/95 border-white/15 text-zinc-100 shadow-black/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Bookmark className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
+                        <span className="text-xs font-semibold truncate">常用短语与模板</span>
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                          isLight ? 'bg-slate-100 text-slate-600' : 'bg-white/10 text-zinc-300'
+                        }`}>
+                          {snippets.length}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="关闭常用短语浮层"
+                        onClick={() => setIsSnippetsOpen(false)}
+                        className={`p-1 rounded-md cursor-pointer transition ${
+                          isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
+                        }`}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* 保存当前原文为新短语 */}
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        aria-label="短语标题"
+                        data-testid="snippet-title-input"
+                        value={snippetTitleDraft}
+                        onChange={(e) => setSnippetTitleDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && sourceText.trim()) {
+                            e.preventDefault();
+                            handleSaveCurrentAsSnippet();
+                          }
+                        }}
+                        placeholder="短语标题（留空自动命名）"
+                        className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                          isLight
+                            ? 'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400'
+                            : 'bg-zinc-800/90 border-white/10 text-zinc-100 placeholder:text-zinc-500'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        data-testid="save-current-snippet-btn"
+                        disabled={!sourceText.trim()}
+                        onClick={handleSaveCurrentAsSnippet}
+                        className="lg-btn lg-btn-primary px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-45 cursor-pointer"
+                        title={sourceText.trim() ? '将当前原文保存至常用短语' : '请先在原文框输入内容'}
+                      >
+                        {snippetSavedNotice ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-300" />
+                            <span>已收藏</span>
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="h-3 w-3" />
+                            <span>存当前原文</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {/* 收藏短语列表 */}
+                    <div className="max-h-60 overflow-y-auto space-y-1.5 pr-0.5 scrollbar-thin">
+                      {snippets.length === 0 ? (
+                        <div className={`py-5 text-center space-y-2 rounded-xl border border-dashed ${
+                          isLight ? 'border-slate-200 text-slate-500' : 'border-white/10 text-zinc-400'
+                        }`}>
+                          <p className="text-[11px]">暂无收藏短语，可将常用原文保存至此</p>
+                          <button
+                            type="button"
+                            onClick={handleResetDefaultSnippets}
+                            className="text-[11px] font-semibold underline cursor-pointer"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            恢复 3 条内置模板
+                          </button>
+                        </div>
+                      ) : (
+                        snippets.map((snippet, idx) => (
+                          <div
+                            key={snippet.id}
+                            data-testid={`snippet-item-${idx}`}
+                            className={`group flex items-start justify-between gap-2 p-2 rounded-xl border transition ${
+                              isLight
+                                ? 'bg-slate-50/80 border-slate-200/80 hover:border-sky-300 hover:bg-sky-50/50'
+                                : 'bg-white/[0.04] border-white/10 hover:border-sky-400/40 hover:bg-white/[0.08]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleApplySnippet(snippet)}
+                              className="flex-1 min-w-0 text-left space-y-0.5 cursor-pointer"
+                              title="点击一键填入原文框并立即翻译"
+                            >
+                              <div className={`text-xs font-semibold truncate ${
+                                isLight ? 'text-slate-800 group-hover:text-sky-700' : 'text-zinc-100 group-hover:text-sky-300'
+                              }`}>
+                                {snippet.title}
+                              </div>
+                              <p className={`text-[11px] line-clamp-2 leading-relaxed break-words ${
+                                isLight ? 'text-slate-500' : 'text-zinc-400'
+                              }`}>
+                                {snippet.content}
+                              </p>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`delete-snippet-btn-${idx}`}
+                              aria-label={`删除短语 ${snippet.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteSnippet(snippet.id);
+                              }}
+                              className={`p-1 rounded-md shrink-0 transition cursor-pointer ${
+                                isLight
+                                  ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                                  : 'text-zinc-500 hover:text-rose-400 hover:bg-rose-500/15'
+                              }`}
+                              title="删除该短语"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {sourceText.includes('\n') && (
                 <button
                   type="button"
@@ -4007,7 +4416,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       handleSourceTextChange(cleaned);
                     }
                   }}
-                  className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
                     isLight
                       ? 'hover:bg-amber-500/10 text-amber-700 hover:text-amber-900'
                       : 'hover:bg-amber-500/15 text-amber-300 hover:text-amber-200'
@@ -4018,6 +4427,37 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   <span>去换行</span>
                 </button>
               )}
+
+              {sourceText && (
+                <button
+                  type="button"
+                  data-testid="compact-whitespace-btn"
+                  onClick={handleCompactWhitespace}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                    compactedNotice
+                      ? isLight
+                        ? 'bg-emerald-500/15 text-emerald-700 font-semibold'
+                        : 'bg-emerald-500/20 text-emerald-300 font-semibold'
+                      : isLight
+                      ? 'hover:bg-sky-500/10 text-sky-700 hover:text-sky-900'
+                      : 'hover:bg-sky-500/15 text-sky-300 hover:text-sky-200'
+                  }`}
+                  title="一键收敛网页/PDF 复制的多余连续空行与行内多余空格"
+                >
+                  {compactedNotice ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span>已压缩</span>
+                    </>
+                  ) : (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5 text-sky-500" />
+                      <span>压缩空行</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               {sourceText && (
                 <button
                   type="button"
@@ -4027,7 +4467,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     setSubtitleExportState(null);
                     handleSourceTextChange("");
                   }}
-                  className={`flex items-center space-x-1 px-2 py-1 rounded-md transition cursor-pointer ${
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
                     isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                   }`}
                   title="清空内容"
@@ -4164,15 +4604,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             }`}
           />
 
-          <div className={`flex items-center justify-between pt-2 border-t text-xs ${
+          <div className={`flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t text-xs ${
             isLight ? 'border-black/5 text-slate-700' : 'border-white/5 text-zinc-400'
           }`}>
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center flex-wrap gap-2 min-w-0">
               {sourceText && (
                 <button
                   type="button"
                   onClick={() => handleSpeech(sourceText, sourceLang)}
-                  className="hover:text-sky-500 transition"
+                  className="hover:text-sky-500 transition cursor-pointer shrink-0"
                   title="朗读原文"
                 >
                   <Volume2 className="h-4 w-4" />
@@ -4181,7 +4621,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               {sourceText.trim().length > 0 && (
                 <span
                   data-testid="translator-text-stats"
-                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium tabular-nums ${
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium tabular-nums whitespace-nowrap ${
                     isLight
                       ? 'bg-slate-900/[0.04] border-slate-900/10 text-slate-600'
                       : 'bg-white/[0.05] border-white/10 text-zinc-300'
@@ -4197,7 +4637,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             </div>
 
             {loading && (
-              <div className="flex items-center space-x-1.5 text-sky-500 font-mono">
+              <div className="flex items-center space-x-1.5 text-sky-500 font-mono shrink-0">
                 <span className="inline-block h-2 w-2 rounded-full bg-sky-500 animate-ping" />
                 <span>翻译中...</span>
               </div>
@@ -4206,8 +4646,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         </div>
 
         {/* Right Pane: Translation Output */}
-        <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 relative rounded-2xl">
-          <div className={`flex items-center justify-between pb-2 border-b text-xs ${
+        <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 relative rounded-2xl min-w-0">
+          <div className={`flex items-center justify-between gap-1.5 pb-2.5 border-b text-xs ${
             isLight ? 'border-black/5' : 'border-white/5'
           }`}>
             <div className="flex items-center flex-1 min-w-0 gap-1 pr-2">
@@ -4648,71 +5088,177 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       <div data-testid="bilingual-pairs-list" className="space-y-2.5">
                         {bilingualPairs.map((pair, idx) => {
                           const isPairCopied = copiedBilingualPairIdx === idx;
+                          const isBothCopied = copiedBilingualBothIdx === idx;
+                          const isHoveredPair = hoveredBilingualPairIdx === idx;
+                          const isPairSpeaking = isSpeaking && speakingBilingualPairIdx === idx;
                           return (
                             <div
                               key={idx}
-                              data-testid={`bilingual-pair-${idx}`}
+                              data-testid="bilingual-aligned-pair"
+                              data-hovered={isHoveredPair ? 'true' : 'false'}
+                              onMouseEnter={() => setHoveredBilingualPairIdx(idx)}
+                              onMouseLeave={() => setHoveredBilingualPairIdx((cur) => (cur === idx ? null : cur))}
                               className={`group rounded-xl border p-2.5 transition-all duration-150 ${
-                                isLight
-                                  ? 'bg-slate-50/75 border-slate-200/80 hover:border-sky-300 hover:bg-sky-50/60'
-                                  : 'bg-white/[0.03] border-white/[0.08] hover:border-sky-400/40 hover:bg-sky-500/[0.08]'
+                                isHoveredPair
+                                  ? 'shadow-sm'
+                                  : isLight
+                                  ? 'bg-slate-50/75 border-slate-200/80'
+                                  : 'bg-white/[0.03] border-white/[0.08]'
                               }`}
+                              style={
+                                isHoveredPair
+                                  ? {
+                                      background: 'var(--accent-soft)',
+                                      borderColor: 'var(--accent-border)',
+                                    }
+                                  : undefined
+                              }
                             >
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  {pair.source && (
-                                    <p
-                                      className={`text-xs leading-relaxed break-words select-text ${
-                                        isLight ? 'text-slate-500' : 'text-zinc-400'
-                                      }`}
-                                    >
-                                      {pair.source}
-                                    </p>
-                                  )}
-                                  {pair.translated && (
-                                    <p
-                                      className={`text-sm font-medium leading-relaxed break-words select-text ${
-                                        isLight ? 'text-slate-900' : 'text-zinc-100'
-                                      }`}
-                                    >
-                                      {pair.translated}
-                                    </p>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  data-testid={`copy-bilingual-pair-${idx}`}
-                                  onClick={() => {
-                                    const copyText = pair.translated || pair.source;
-                                    if (!copyText) return;
-                                    navigator.clipboard?.writeText?.(copyText);
-                                    setCopiedBilingualPairIdx(idx);
-                                    setTimeout(
-                                      () => setCopiedBilingualPairIdx((cur) => (cur === idx ? null : cur)),
-                                      1500
-                                    );
-                                  }}
-                                  className={`flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer shrink-0 ${
-                                    isPairCopied
-                                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                              <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono font-bold transition-colors ${
+                                    isHoveredPair
+                                      ? 'text-white'
                                       : isLight
-                                      ? 'bg-white/90 hover:bg-slate-100 border-slate-200 text-slate-600 opacity-75 group-hover:opacity-100'
-                                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300 opacity-75 group-hover:opacity-100'
+                                      ? 'bg-slate-200/80 text-slate-700'
+                                      : 'bg-white/10 text-zinc-300'
                                   }`}
-                                  title="复制该段译文"
+                                  style={isHoveredPair ? { background: 'var(--accent)' } : undefined}
                                 >
-                                  {isPairCopied ? (
-                                    <>
-                                      <Check className="h-3 w-3 text-emerald-500" />
-                                      <span>已复制</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="h-3 w-3" />
-                                      <span>复制</span>
-                                    </>
-                                  )}
-                                </button>
+                                  #{idx + 1}
+                                </span>
+
+                                <div className="flex items-center flex-wrap gap-1">
+                                  <button
+                                    type="button"
+                                    data-testid={`speak-bilingual-pair-${idx}`}
+                                    onClick={() => {
+                                      const speakContent = pair.translated || pair.source;
+                                      if (!speakContent) return;
+                                      setSpeakingBilingualPairIdx(idx);
+                                      handleSpeech(speakContent, pair.translated ? targetLang : sourceLang);
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer shrink-0 ${
+                                      isPairSpeaking
+                                        ? 'bg-sky-500/15 border-sky-400/50 text-sky-600 dark:text-sky-300'
+                                        : isLight
+                                        ? 'bg-white/90 hover:bg-slate-100 border-slate-200 text-slate-600'
+                                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                    }`}
+                                    title="朗读本段"
+                                  >
+                                    <Volume2 className={`h-3 w-3 ${isPairSpeaking ? 'animate-pulse text-sky-500' : ''}`} />
+                                    <span>🔊 朗读本段</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    data-testid={`copy-bilingual-both-${idx}`}
+                                    onClick={() => {
+                                      const combined = [pair.source, pair.translated].filter(Boolean).join('\n');
+                                      if (!combined) return;
+                                      navigator.clipboard?.writeText?.(combined);
+                                      setCopiedBilingualBothIdx(idx);
+                                      setTimeout(
+                                        () => setCopiedBilingualBothIdx((cur) => (cur === idx ? null : cur)),
+                                        1500
+                                      );
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer shrink-0 ${
+                                      isBothCopied
+                                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                                        : isLight
+                                        ? 'bg-white/90 hover:bg-slate-100 border-slate-200 text-slate-600'
+                                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                    }`}
+                                    title="复制该段原文与译文双语对照"
+                                  >
+                                    {isBothCopied ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-500" />
+                                        <span>已复制双语</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        <span>📋 复制双语段</span>
+                                      </>
+                                    )}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    data-testid={`copy-bilingual-pair-${idx}`}
+                                    onClick={() => {
+                                      const copyText = pair.translated || pair.source;
+                                      if (!copyText) return;
+                                      navigator.clipboard?.writeText?.(copyText);
+                                      setCopiedBilingualPairIdx(idx);
+                                      setTimeout(
+                                        () => setCopiedBilingualPairIdx((cur) => (cur === idx ? null : cur)),
+                                        1500
+                                      );
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer shrink-0 ${
+                                      isPairCopied
+                                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-600 dark:text-emerald-400'
+                                        : isLight
+                                        ? 'bg-white/90 hover:bg-slate-100 border-slate-200 text-slate-600'
+                                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-300'
+                                    }`}
+                                    title="仅复制该段译文"
+                                  >
+                                    {isPairCopied ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-500" />
+                                        <span>已复制</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        <span>复制译文</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div
+                                data-testid={`bilingual-pair-${idx}`}
+                                className="min-w-0 space-y-1.5"
+                              >
+                                {pair.source && (
+                                  <p
+                                    className={`text-xs leading-relaxed break-words select-text pl-2 border-l-2 transition-colors ${
+                                      isHoveredPair
+                                        ? isLight
+                                          ? 'text-slate-700'
+                                          : 'text-zinc-200'
+                                        : isLight
+                                        ? 'text-slate-500 border-slate-300/70'
+                                        : 'text-zinc-400 border-white/15'
+                                    }`}
+                                    style={isHoveredPair ? { borderLeftColor: 'var(--accent)' } : undefined}
+                                  >
+                                    {pair.source}
+                                  </p>
+                                )}
+                                {pair.translated && (
+                                  <p
+                                    className={`text-sm font-medium leading-relaxed break-words select-text pl-2 border-l-2 transition-colors ${
+                                      isHoveredPair
+                                        ? isLight
+                                          ? 'text-slate-950'
+                                          : 'text-white'
+                                        : isLight
+                                        ? 'text-slate-900 border-transparent'
+                                        : 'text-zinc-100 border-transparent'
+                                    }`}
+                                    style={isHoveredPair ? { borderLeftColor: 'var(--accent-border)' } : undefined}
+                                  >
+                                    {pair.translated}
+                                  </p>
+                                )}
                               </div>
                             </div>
                           );
@@ -4750,10 +5296,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           </div>
 
           {(currentTranslationText || (response?.engines && response.engines.length > 0)) && (
-          <div className={`flex items-center justify-between gap-3 pt-2 border-t text-xs ${
+          <div className={`flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t text-xs ${
             isLight ? 'border-black/5' : 'border-white/5'
           }`}>
-            <div className="flex items-center flex-wrap gap-2">
+            <div className="flex items-center flex-wrap gap-1.5">
               {currentTranslationText && (
                 <>
                   <button
@@ -4796,12 +5342,17 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       setOutputViewMode((prev) => (prev === 'bilingual' ? 'translation' : 'bilingual'))
                     }
                     className={`lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 ${
-                      outputViewMode === 'bilingual'
-                        ? isLight
-                          ? 'bg-sky-500/15 border-sky-400/50 text-sky-700 font-semibold'
-                          : 'bg-sky-500/20 border-sky-400/50 text-sky-300 font-semibold'
-                        : ''
+                      outputViewMode === 'bilingual' ? 'font-semibold' : ''
                     }`}
+                    style={
+                      outputViewMode === 'bilingual'
+                        ? {
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }
+                        : undefined
+                    }
                     title={outputViewMode === 'bilingual' ? '切换为纯译文视图' : '切换为逐段/逐句双语对照视图'}
                   >
                     <BookOpen className="h-3.5 w-3.5" />
@@ -4811,7 +5362,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   <button
                     type="button"
                     onClick={handlePinTranslation}
-                    className="lg-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
+                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
                     title="贴图到桌面（置顶小窗，可拖拽 / 滚轮缩放）"
                     data-testid="pin-translation-button"
                   >
@@ -4822,7 +5373,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     type="button"
                     onClick={() => void handleExportImage()}
                     disabled={exportingImage}
-                    className="lg-btn px-3 py-1.5 rounded-lg text-xs disabled:opacity-60 whitespace-nowrap shrink-0"
+                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs disabled:opacity-60 whitespace-nowrap shrink-0"
                     title="导出为分享图片（保存到 图片库/猫步翻译/exports）"
                     data-testid="export-image-button"
                   >
@@ -4832,7 +5383,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   <button
                     type="button"
                     onClick={handleExportText}
-                    className="lg-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
+                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
                     title="导出双语对照 Markdown 文档 (.md)"
                     data-testid="export-text-button"
                   >
@@ -5369,14 +5920,54 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           }`}
           style={{ background: 'var(--g-surface)' }}
         >
-          <div className={`flex items-center justify-between text-xs font-bold border-b pb-2 ${
+          <div className={`flex flex-wrap items-center justify-between gap-2 text-xs font-bold border-b pb-2.5 ${
             isLight ? 'text-slate-800 border-slate-200' : 'text-zinc-300 border-zinc-800'
           }`}>
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center flex-wrap gap-2">
               <div className="flex items-center space-x-1.5">
                 <Layers className="h-4 w-4 text-indigo-500" />
                 <span>多源引擎并行对照 (Multi-Engine Comparison)</span>
               </div>
+              <button
+                type="button"
+                data-testid="engine-diff-toggle"
+                aria-pressed={isEngineDiffEnabled}
+                onClick={() => setIsEngineDiffEnabled((prev) => !prev)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition cursor-pointer ${
+                  isEngineDiffEnabled
+                    ? 'shadow-xs'
+                    : isLight
+                    ? 'bg-white/80 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    : 'bg-white/[0.06] border-white/12 text-zinc-200 hover:bg-white/10'
+                }`}
+                style={
+                  isEngineDiffEnabled
+                    ? {
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }
+                    : undefined
+                }
+                title="开启词级差异高亮，与当前主译文对比措辞变化及相似度"
+              >
+                <Search className="h-3 w-3" />
+                <span>🔍 差异高亮</span>
+              </button>
+              {isEngineDiffEnabled && (
+                <div className="inline-flex items-center gap-1.5 text-[10px] font-medium">
+                  <span className={`px-1.5 py-0.5 rounded ${
+                    isLight ? 'bg-emerald-500/15 text-emerald-800' : 'bg-emerald-500/20 text-emerald-200'
+                  }`}>
+                    + 备选增改
+                  </span>
+                  <span className={`px-1.5 py-0.5 rounded line-through ${
+                    isLight ? 'bg-amber-500/15 text-amber-800' : 'bg-amber-500/20 text-amber-200'
+                  }`}>
+                    - 主译删改
+                  </span>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => setIsComparisonCollapsed(p => !p)}
@@ -5386,219 +5977,331 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 {isComparisonCollapsed ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
               </button>
             </div>
-            <span className={`font-medium text-[11px] ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>点击任意卡片即可直接切换主视图并复制</span>
+            <span className={`font-medium text-[11px] ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+              点击卡片复制，或点击「设为当前译文」一键采纳
+            </span>
           </div>
 
           {!isComparisonCollapsed && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {response.engines.map((engine, idx) => {
-              const isSelected = selectedEngineIndex === idx;
-              const isCg = isCgTermSource(engine.sourceTier, engine.engineName);
-              const isHovered = hoveredCgCardIndex === idx;
-              const isConfigRequired = /config required|unconfigured/i.test(engine.sourceTier);
-              const isAuthError = /auth error/i.test(engine.sourceTier);
-              const isQuotaError = /quota error/i.test(engine.sourceTier);
-              const isRetry = engine.sourceTier === 'Online (Retry)';
-              const isGenerating = engine.sourceTier === 'LLM (Generating)';
-              const isRetrying = !!retryingEngines[engine.engineName];
+            {(() => {
+              let alternativeBtnOrder = 0;
+              return response.engines.map((engine, idx) => {
+                const isSelected = selectedEngineIndex === idx;
+                const isCg = isCgTermSource(engine.sourceTier, engine.engineName);
+                const isHovered = hoveredCgCardIndex === idx;
+                const isConfigRequired = /config required|unconfigured/i.test(engine.sourceTier);
+                const isAuthError = /auth error/i.test(engine.sourceTier);
+                const isQuotaError = /quota error/i.test(engine.sourceTier);
+                const isRetry = engine.sourceTier === 'Online (Retry)';
+                const isGenerating = engine.sourceTier === 'LLM (Generating)';
+                const isRetrying = !!retryingEngines[engine.engineName];
+                const isUsable =
+                  !isGenerating &&
+                  !isConfigRequired &&
+                  !isAuthError &&
+                  !isQuotaError &&
+                  !isRetry &&
+                  hasUsableTranslation(engine);
+                const altBtnIndex = !isSelected && isUsable ? alternativeBtnOrder++ : -1;
+                const diffResult =
+                  isEngineDiffEnabled && !isSelected && isUsable && currentTranslationText.trim()
+                    ? diffTokens(currentTranslationText, engine.translated)
+                    : null;
 
-              return (
-                <div
-                  key={idx}
-                  onClick={() => !isGenerating && handleSelectEngineCard(idx, engine.translated)}
-                  onMouseEnter={() => setHoveredCgCardIndex(idx)}
-                  onMouseLeave={() => setHoveredCgCardIndex(null)}
-                  className={`animate-card-in p-3.5 rounded-xl border transition-all duration-200 hover:-translate-y-0.5 cursor-pointer group flex flex-col justify-between relative ${
-                    isSelected
-                      ? (isLight
-                          ? (isGenerating
-                              ? 'bg-purple-50/90 border-purple-400 shadow-md ring-2 ring-purple-400/40'
-                              : isConfigRequired
-                              ? 'bg-blue-50/90 border-blue-500 shadow-md ring-2 ring-blue-500/40'
-                              : isAuthError
-                              ? 'bg-rose-50/90 border-rose-500 shadow-md ring-2 ring-rose-500/40'
-                              : isRetry || isQuotaError
-                              ? 'bg-amber-50/90 border-amber-500 shadow-md ring-2 ring-amber-500/40'
-                              : 'bg-blue-50/90 border-blue-500 shadow-md ring-2 ring-blue-500/40')
-                          : (isGenerating
-                              ? 'bg-purple-950/40 border-purple-400 shadow-md ring-2 ring-purple-400/40'
-                              : isConfigRequired
-                              ? 'bg-blue-950/40 border-blue-400 shadow-md ring-2 ring-blue-400/40'
-                              : isAuthError
-                              ? 'bg-rose-950/40 border-rose-400 shadow-md ring-2 ring-rose-400/40'
-                              : isRetry || isQuotaError
-                              ? 'bg-amber-950/50 border-amber-500 shadow-md ring-2 ring-amber-500/40'
-                              : 'bg-blue-950/40 border-blue-400 shadow-md ring-2 ring-blue-400/40'))
-                      : (isLight
-                          ? (isGenerating
-                              ? 'bg-purple-50/40 border-purple-200/80 hover:bg-purple-50 hover:border-purple-300 shadow-xs'
-                              : isConfigRequired
-                              ? 'bg-blue-50/40 border-blue-200/80 hover:bg-blue-50 hover:border-blue-300 shadow-xs'
-                              : isAuthError
-                              ? 'bg-rose-50/40 border-rose-200/80 hover:bg-rose-50 hover:border-rose-300 shadow-xs'
-                              : isRetry || isQuotaError
-                              ? 'bg-amber-50/40 border-amber-200/80 hover:bg-amber-50 hover:border-amber-300 shadow-xs'
-                              : 'bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-300 shadow-xs')
-                          : (isGenerating
-                              ? 'bg-purple-950/20 border-purple-900/40 hover:border-purple-700/60 hover:bg-purple-950/30'
-                              : isConfigRequired
-                              ? 'bg-blue-950/20 border-blue-900/40 hover:border-blue-700/60 hover:bg-blue-950/30'
-                              : isAuthError
-                              ? 'bg-rose-950/20 border-rose-900/40 hover:border-rose-700/60 hover:bg-rose-950/30'
-                              : isRetry || isQuotaError
-                              ? 'bg-amber-950/20 border-amber-900/40 hover:border-amber-700/60 hover:bg-amber-950/30'
-                              : 'bg-zinc-900/80 border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800/80'))
-                  }`}
-                >
-                  {isCg && isHovered && renderCgPopoverTooltip(
-                    response.original,
-                    engine.translated,
-                    engine.sourceTier,
-                    response.wordDetail?.cgDomainNote
-                  )}
+                return (
+                  <div
+                    key={idx}
+                    onClick={() => !isGenerating && handleSelectEngineCard(idx, engine.translated)}
+                    onMouseEnter={() => setHoveredCgCardIndex(idx)}
+                    onMouseLeave={() => setHoveredCgCardIndex(null)}
+                    className={`animate-card-in p-3.5 rounded-xl border transition-all duration-200 hover:-translate-y-0.5 cursor-pointer group flex flex-col justify-between relative ${
+                      isSelected
+                        ? (isLight
+                            ? (isGenerating
+                                ? 'bg-purple-50/90 border-purple-400 shadow-md ring-2 ring-purple-400/40'
+                                : isConfigRequired
+                                ? 'bg-blue-50/90 border-blue-500 shadow-md ring-2 ring-blue-500/40'
+                                : isAuthError
+                                ? 'bg-rose-50/90 border-rose-500 shadow-md ring-2 ring-rose-500/40'
+                                : isRetry || isQuotaError
+                                ? 'bg-amber-50/90 border-amber-500 shadow-md ring-2 ring-amber-500/40'
+                                : 'bg-blue-50/90 border-blue-500 shadow-md ring-2 ring-blue-500/40')
+                            : (isGenerating
+                                ? 'bg-purple-950/40 border-purple-400 shadow-md ring-2 ring-purple-400/40'
+                                : isConfigRequired
+                                ? 'bg-blue-950/40 border-blue-400 shadow-md ring-2 ring-blue-400/40'
+                                : isAuthError
+                                ? 'bg-rose-950/40 border-rose-400 shadow-md ring-2 ring-rose-400/40'
+                                : isRetry || isQuotaError
+                                ? 'bg-amber-950/50 border-amber-500 shadow-md ring-2 ring-amber-500/40'
+                                : 'bg-blue-950/40 border-blue-400 shadow-md ring-2 ring-blue-400/40'))
+                        : (isLight
+                            ? (isGenerating
+                                ? 'bg-purple-50/40 border-purple-200/80 hover:bg-purple-50 hover:border-purple-300 shadow-xs'
+                                : isConfigRequired
+                                ? 'bg-blue-50/40 border-blue-200/80 hover:bg-blue-50 hover:border-blue-300 shadow-xs'
+                                : isAuthError
+                                ? 'bg-rose-50/40 border-rose-200/80 hover:bg-rose-50 hover:border-rose-300 shadow-xs'
+                                : isRetry || isQuotaError
+                                ? 'bg-amber-50/40 border-amber-200/80 hover:bg-amber-50 hover:border-amber-300 shadow-xs'
+                                : 'bg-slate-50 border-slate-200 hover:bg-slate-100 hover:border-blue-300 shadow-xs')
+                            : (isGenerating
+                                ? 'bg-purple-950/20 border-purple-900/40 hover:border-purple-700/60 hover:bg-purple-950/30'
+                                : isConfigRequired
+                                ? 'bg-blue-950/20 border-blue-900/40 hover:border-blue-700/60 hover:bg-blue-950/30'
+                                : isAuthError
+                                ? 'bg-rose-950/20 border-rose-900/40 hover:border-rose-700/60 hover:bg-rose-950/30'
+                                : isRetry || isQuotaError
+                                ? 'bg-amber-950/20 border-amber-900/40 hover:border-amber-700/60 hover:bg-amber-950/30'
+                                : 'bg-zinc-900/80 border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800/80'))
+                    }`}
+                  >
+                    {isCg && isHovered && renderCgPopoverTooltip(
+                      response.original,
+                      engine.translated,
+                      engine.sourceTier,
+                      response.wordDetail?.cgDomainNote
+                    )}
 
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-1 flex-wrap">
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded border flex items-center space-x-1 ${
-                        isSelected
-                          ? (isGenerating
-                              ? 'bg-purple-600 text-white border-purple-500'
-                              : isConfigRequired
-                              ? 'bg-blue-600 text-white border-blue-500'
-                              : isAuthError
-                              ? 'bg-rose-600 text-white border-rose-500'
-                              : isRetry || isQuotaError
-                              ? 'bg-amber-600 text-white border-amber-500'
-                              : 'bg-blue-600 text-white border-blue-500')
-                          : (isGenerating
-                              ? (isLight ? 'bg-purple-100 text-purple-900 border-purple-200' : 'bg-purple-500/20 text-purple-300 border-purple-500/30')
-                              : isConfigRequired
-                              ? (isLight ? 'bg-blue-100 text-blue-900 border-blue-200' : 'bg-blue-500/20 text-blue-300 border-blue-500/30')
-                              : isAuthError
-                              ? (isLight ? 'bg-rose-100 text-rose-900 border-rose-200' : 'bg-rose-500/20 text-rose-300 border-rose-500/30')
-                              : isRetry || isQuotaError
-                              ? (isLight ? 'bg-amber-100 text-amber-900 border-amber-200' : 'bg-amber-500/20 text-amber-300 border-amber-500/30')
-                              : (isLight ? 'bg-blue-100 text-blue-900 border-blue-200' : 'bg-blue-500/20 text-blue-300 border-blue-500/30'))
-                      }`}>
-                        {isCg && <Snowflake className="h-3 w-3 text-cyan-300" />}
-                        <span>{engine.engineName}</span>
-                      </span>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-1 flex-wrap">
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded border flex items-center space-x-1 ${
+                          isSelected
+                            ? (isGenerating
+                                ? 'bg-purple-600 text-white border-purple-500'
+                                : isConfigRequired
+                                ? 'bg-blue-600 text-white border-blue-500'
+                                : isAuthError
+                                ? 'bg-rose-600 text-white border-rose-500'
+                                : isRetry || isQuotaError
+                                ? 'bg-amber-600 text-white border-amber-500'
+                                : 'bg-blue-600 text-white border-blue-500')
+                            : (isGenerating
+                                ? (isLight ? 'bg-purple-100 text-purple-900 border-purple-200' : 'bg-purple-500/20 text-purple-300 border-purple-500/30')
+                                : isConfigRequired
+                                ? (isLight ? 'bg-blue-100 text-blue-900 border-blue-200' : 'bg-blue-500/20 text-blue-300 border-blue-500/30')
+                                : isAuthError
+                                ? (isLight ? 'bg-rose-100 text-rose-900 border-rose-200' : 'bg-rose-500/20 text-rose-300 border-rose-500/30')
+                                : isRetry || isQuotaError
+                                ? (isLight ? 'bg-amber-100 text-amber-900 border-amber-200' : 'bg-amber-500/20 text-amber-300 border-amber-500/30')
+                                : (isLight ? 'bg-blue-100 text-blue-900 border-blue-200' : 'bg-blue-500/20 text-blue-300 border-blue-500/30'))
+                        }`}>
+                          {isCg && <Snowflake className="h-3 w-3 text-cyan-300" />}
+                          <span>{engine.engineName}</span>
+                        </span>
+
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {isEngineDiffEnabled && isSelected && isUsable && (
+                            <span
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full border"
+                              style={{
+                                background: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-border)',
+                                color: 'var(--accent-text)',
+                              }}
+                            >
+                              当前基准
+                            </span>
+                          )}
+                          {diffResult && (
+                            <span
+                              data-testid={`engine-similarity-badge-${idx}`}
+                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full border ${
+                                diffResult.similarity >= 80
+                                  ? isLight
+                                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-800'
+                                    : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                                  : diffResult.similarity >= 50
+                                  ? isLight
+                                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-800'
+                                    : 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                                  : isLight
+                                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-800'
+                                  : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                              }`}
+                            >
+                              相似度 {diffResult.similarity}%
+                            </span>
+                          )}
+
+                          {isGenerating ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 border border-purple-400/30 flex items-center space-x-1 animate-pulse">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>[精翻中]</span>
+                            </span>
+                          ) : isConfigRequired ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-400/30 flex items-center space-x-1">
+                              <span>[需配置]</span>
+                            </span>
+                          ) : isAuthError ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-400 border border-rose-400/30 flex items-center space-x-1">
+                              <span>[鉴权失败]</span>
+                            </span>
+                          ) : isQuotaError ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-400 border border-orange-400/30 flex items-center space-x-1">
+                              <span>[配额超限]</span>
+                            </span>
+                          ) : isRetry ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-500 border border-amber-400/30 flex items-center space-x-1">
+                              <span>[连接超时]</span>
+                            </span>
+                          ) : isCg ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 shadow-2xs flex items-center space-x-1">
+                              <span className="inline-flex items-center gap-1"><Snowflake className="h-3 w-3" />CG 术语</span>
+                            </span>
+                          ) : (
+                            <span className={`text-[10px] font-mono ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>{engine.sourceTier}</span>
+                          )}
+                        </div>
+                      </div>
 
                       {isGenerating ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 border border-purple-400/30 flex items-center space-x-1 animate-pulse">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>[精翻中]</span>
-                        </span>
-                      ) : isConfigRequired ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-400/30 flex items-center space-x-1">
-                          <span>[需配置]</span>
-                        </span>
-                      ) : isAuthError ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-400 border border-rose-400/30 flex items-center space-x-1">
-                          <span>[鉴权失败]</span>
-                        </span>
-                      ) : isQuotaError ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-400 border border-orange-400/30 flex items-center space-x-1">
-                          <span>[配额超限]</span>
-                        </span>
-                      ) : isRetry ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-500 border border-amber-400/30 flex items-center space-x-1">
-                          <span>[连接超时]</span>
-                        </span>
-                      ) : isCg ? (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 shadow-2xs flex items-center space-x-1">
-                          <span className="inline-flex items-center gap-1"><Snowflake className="h-3 w-3" />CG 术语</span>
-                        </span>
+                        <p className="text-xs text-purple-600 dark:text-purple-300 italic flex items-center gap-1.5 py-1">
+                          <span className="inline-block w-2 h-2 rounded-full bg-purple-400 animate-ping" />
+                          <span>大模型深度精翻中，正在组织专业术语与语境...</span>
+                        </p>
+                      ) : diffResult ? (
+                        <p
+                          data-testid={`engine-diff-body-${idx}`}
+                          className={`text-xs font-medium leading-relaxed break-words ${
+                            isLight ? 'text-slate-800' : 'text-zinc-200'
+                          }`}
+                        >
+                          {diffResult.tokens.map((tok, ti) => {
+                            if (tok.type === 'added') {
+                              return (
+                                <mark
+                                  key={ti}
+                                  data-diff-type="added"
+                                  className={`rounded px-0.5 font-semibold ${
+                                    isLight
+                                      ? 'bg-emerald-500/20 text-emerald-900'
+                                      : 'bg-emerald-500/25 text-emerald-200'
+                                  }`}
+                                >
+                                  {tok.text}
+                                </mark>
+                              );
+                            }
+                            if (tok.type === 'removed') {
+                              return (
+                                <del
+                                  key={ti}
+                                  data-diff-type="removed"
+                                  className={`rounded px-0.5 line-through decoration-amber-500/75 ${
+                                    isLight
+                                      ? 'bg-amber-500/20 text-amber-900'
+                                      : 'bg-amber-500/20 text-amber-200'
+                                  }`}
+                                >
+                                  {tok.text}
+                                </del>
+                              );
+                            }
+                            return <span key={ti}>{tok.text}</span>;
+                          })}
+                        </p>
                       ) : (
-                        <span className={`text-[10px] font-mono ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>{engine.sourceTier}</span>
+                        <p className={`text-xs font-semibold line-clamp-4 leading-relaxed transition ${
+                          isConfigRequired
+                            ? (isLight ? 'text-blue-800' : 'text-blue-400/90')
+                            : isAuthError
+                            ? (isLight ? 'text-rose-800' : 'text-rose-400/90')
+                            : isRetry || isQuotaError
+                            ? (isLight ? 'text-amber-800' : 'text-amber-400/90')
+                            : isSelected
+                              ? (isLight ? 'text-blue-950 font-bold' : 'text-white font-bold')
+                              : (isLight ? 'text-slate-800 group-hover:text-blue-600' : 'text-zinc-200 group-hover:text-white')
+                        } ${
+                          isCg ? 'border-b-2 border-dashed border-sky-400 drop-shadow-[0_0_6px_rgba(56,189,248,0.6)] pb-0.5' : ''
+                        }`}>
+                          {engine.translated}
+                        </p>
                       )}
                     </div>
 
-                    {isGenerating ? (
-                      <p className="text-xs text-purple-600 dark:text-purple-300 italic flex items-center gap-1.5 py-1">
-                        <span className="inline-block w-2 h-2 rounded-full bg-purple-400 animate-ping" />
-                        <span>大模型深度精翻中，正在组织专业术语与语境...</span>
-                      </p>
-                    ) : (
-                      <p className={`text-xs font-semibold line-clamp-4 leading-relaxed transition ${
-                        isConfigRequired
-                          ? (isLight ? 'text-blue-800' : 'text-blue-400/90')
-                          : isAuthError
-                          ? (isLight ? 'text-rose-800' : 'text-rose-400/90')
-                          : isRetry || isQuotaError
-                          ? (isLight ? 'text-amber-800' : 'text-amber-400/90')
-                          : isSelected
-                            ? (isLight ? 'text-blue-950 font-bold' : 'text-white font-bold')
-                            : (isLight ? 'text-slate-800 group-hover:text-blue-600' : 'text-zinc-200 group-hover:text-white')
-                      } ${
-                        isCg ? 'border-b-2 border-dashed border-sky-400 drop-shadow-[0_0_6px_rgba(56,189,248,0.6)] pb-0.5' : ''
-                      }`}>
-                        {engine.translated}
-                      </p>
-                    )}
-                  </div>
+                    <div className={`flex items-center justify-between gap-2 pt-2 mt-2 border-t text-[10px] transition ${
+                      isLight ? 'border-slate-200/80' : 'border-zinc-800/80'
+                    }`}>
+                      {isGenerating ? (
+                        <span className="text-purple-600 dark:text-purple-400 text-[10px] font-medium flex items-center gap-1">
+                          <Sparkles className="h-3 w-3 animate-pulse" />
+                          <span>精翻完毕后将自动升级</span>
+                        </span>
+                      ) : isConfigRequired || isAuthError ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenSettings?.();
+                          }}
+                          className={`flex items-center space-x-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold transition cursor-pointer active:scale-95 ${
+                            isLight
+                              ? 'bg-blue-100 hover:bg-blue-200 text-blue-900 border-blue-300'
+                              : 'bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border-blue-500/30'
+                          }`}
+                          title="点击前往系统设置配置 API Key"
+                        >
+                          <Settings className="h-3 w-3" />
+                          <span>⚙️ 前往配置</span>
+                        </button>
+                      ) : isRetry || isQuotaError ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRetrySingleEngine(engine.engineName);
+                          }}
+                          disabled={isRetrying}
+                          className={`flex items-center space-x-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold transition cursor-pointer active:scale-95 ${
+                            isLight
+                              ? 'bg-amber-100/80 hover:bg-amber-200 text-amber-900 border-amber-300'
+                              : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/30'
+                          }`}
+                          title="单独重新请求该引擎"
+                        >
+                          <RotateCcw className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`} />
+                          <span>{isRetrying ? '重试中...' : '🔄 重试'}</span>
+                        </button>
+                      ) : isSelected ? (
+                        <span className="text-blue-600 dark:text-blue-400 font-bold flex items-center space-x-1">
+                          <Check className="h-3 w-3" />
+                          <span>{adoptedEngineIndex === idx ? '已采纳为主译文' : '已置顶为主显示'}</span>
+                        </span>
+                      ) : altBtnIndex >= 0 ? (
+                        <button
+                          type="button"
+                          data-testid={`adopt-engine-btn-${altBtnIndex}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAdoptEngine(idx, engine);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold transition cursor-pointer active:scale-95"
+                          style={{
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }}
+                          title="一键将该备选译文升为当前主译文"
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                          <span>设为当前译文</span>
+                        </button>
+                      ) : (
+                        <span className={isLight ? 'text-slate-600 group-hover:text-blue-600' : 'text-zinc-400 group-hover:text-zinc-200'}>
+                          切换至该渠道 ➔
+                        </span>
+                      )}
 
-                  <div className={`flex items-center justify-between pt-2 mt-2 border-t text-[10px] transition ${
-                    isLight ? 'border-slate-200/80' : 'border-zinc-800/80'
-                  }`}>
-                    {isGenerating ? (
-                      <span className="text-purple-600 dark:text-purple-400 text-[10px] font-medium flex items-center gap-1">
-                        <Sparkles className="h-3 w-3 animate-pulse" />
-                        <span>精翻完毕后将自动升级</span>
+                      <span className={`font-medium shrink-0 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                        {isGenerating ? '请稍候' : isConfigRequired || isAuthError ? '前往设置' : isRetry || isQuotaError ? '点击重试' : '点击复制'}
                       </span>
-                    ) : isConfigRequired || isAuthError ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenSettings?.();
-                        }}
-                        className={`flex items-center space-x-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold transition cursor-pointer active:scale-95 ${
-                          isLight
-                            ? 'bg-blue-100 hover:bg-blue-200 text-blue-900 border-blue-300'
-                            : 'bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border-blue-500/30'
-                        }`}
-                        title="点击前往系统设置配置 API Key"
-                      >
-                        <Settings className="h-3 w-3" />
-                        <span>⚙️ 前往配置</span>
-                      </button>
-                    ) : isRetry || isQuotaError ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleRetrySingleEngine(engine.engineName);
-                        }}
-                        disabled={isRetrying}
-                        className={`flex items-center space-x-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold transition cursor-pointer active:scale-95 ${
-                          isLight
-                            ? 'bg-amber-100/80 hover:bg-amber-200 text-amber-900 border-amber-300'
-                            : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/30'
-                        }`}
-                        title="单独重新请求该引擎"
-                      >
-                        <RotateCcw className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`} />
-                        <span>{isRetrying ? '重试中...' : '🔄 重试'}</span>
-                      </button>
-                    ) : isSelected ? (
-                      <span className="text-blue-600 dark:text-blue-400 font-bold flex items-center space-x-1">
-                        <Check className="h-3 w-3" />
-                        <span>已置顶为主显示</span>
-                      </span>
-                    ) : (
-                      <span className={isLight ? 'text-slate-600 group-hover:text-blue-600' : 'text-zinc-400 group-hover:text-zinc-200'}>
-                        切换至该渠道 ➔
-                      </span>
-                    )}
-
-                    <span className={`font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                      {isGenerating ? '请稍候' : isConfigRequired || isAuthError ? '前往设置' : isRetry || isQuotaError ? '点击重试' : '点击复制'}
-                    </span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              });
+            })()}
           </div>
           )}
         </div>
