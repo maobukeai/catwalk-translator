@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
 import { ChevronDown, Check, Sparkles } from "lucide-react";
-import { useAppTheme } from "../../hooks/useAppTheme";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { SlidingHighlight } from "../Common/SlidingHighlight";
 
@@ -44,7 +43,6 @@ export const TranslationStyleDropdown: React.FC<TranslationStyleDropdownProps> =
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const { isLight } = useAppTheme();
   const segSlider = useSlidingIndicator<HTMLDivElement>(variant === "segmented" ? value : null, [variant]);
 
   const selectedOption =
@@ -106,11 +104,15 @@ export const TranslationStyleDropdown: React.FC<TranslationStyleDropdownProps> =
               className={`relative z-10 px-2.5 py-1 rounded-full text-[11.5px] transition-colors cursor-pointer whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                 isSelected
                   ? "text-white font-semibold"
-                  : isLight
-                  ? "text-slate-600 hover:text-slate-900 font-medium"
-                  : "text-zinc-300 hover:text-white font-medium"
+                  : "font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
               }`}
-              style={isSelected && !segSlider.isReady ? { background: "var(--accent)" } : undefined}
+              style={
+                isSelected
+                  ? !segSlider.isReady
+                    ? { background: "var(--accent)", color: "#ffffff" }
+                    : undefined
+                  : { color: "var(--g-text-2)" }
+              }
             >
               {opt.label}
             </button>
@@ -131,7 +133,7 @@ export const TranslationStyleDropdown: React.FC<TranslationStyleDropdownProps> =
         }`}
         title="AI 译文风格：直译贴近原文 · 流畅意译通顺 · 术语优先保持行业定名一致"
       >
-        <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+        <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
         <span>{selectedOption.label}</span>
         <ChevronDown
           className={`h-3.5 w-3.5 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`}
@@ -156,16 +158,28 @@ export const TranslationStyleDropdown: React.FC<TranslationStyleDropdownProps> =
                 <button
                   key={opt.value}
                   type="button"
+                  data-selected={isSelected ? "true" : "false"}
                   onClick={() => {
                     onChange(opt.value);
                     setIsOpen(false);
                   }}
-                  className={`vision-select-option ${isSelected ? "is-selected" : ""}`}
+                  className={`vision-select-option hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] ${
+                    isSelected ? "is-selected" : ""
+                  }`}
+                  style={
+                    isSelected
+                      ? {
+                          background: "var(--accent-soft)",
+                          borderColor: "var(--accent-border)",
+                          color: "var(--accent-text)",
+                        }
+                      : undefined
+                  }
                 >
-                  <div className="flex flex-col">
+                  <div className="flex flex-col text-left">
                     <span className="font-semibold">{opt.label}</span>
                     <span
-                      className="text-[10px] opacity-75"
+                      className="text-[10px] opacity-80"
                       style={{ color: isSelected ? "var(--accent-text)" : "var(--g-text-3)" }}
                     >
                       {opt.desc}

@@ -1,7 +1,38 @@
-import React, { useState, useRef, useEffect } from "react";
-import { ChevronDown, Check, Globe, Search, X } from "lucide-react";
+import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { ChevronDown, Check, Globe, Search, X, Clock } from "lucide-react";
 import type { LanguageCode, LanguageOption } from "../../services/types";
-import { useAppTheme } from "../../hooks/useAppTheme";
+
+export const RECENT_LANGS_STORAGE_KEY = "catwalk_recent_langs_v1";
+export const MAX_RECENT_LANGS = 4;
+
+export function loadRecentLangs(): LanguageCode[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(RECENT_LANGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((code): code is LanguageCode => typeof code === "string" && code.trim().length > 0 && code !== "auto")
+      .slice(0, MAX_RECENT_LANGS);
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentLang(code: LanguageCode): LanguageCode[] {
+  if (!code || code === "auto") return loadRecentLangs();
+  const prev = loadRecentLangs();
+  const next = [code, ...prev.filter((item) => item !== code)].slice(0, MAX_RECENT_LANGS);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(RECENT_LANGS_STORAGE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // 忽略受限环境写入失败
+  }
+  return next;
+}
 
 interface LanguageDropdownProps {
   label: string;
@@ -29,22 +60,67 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [recentLangs, setRecentLangs] = useState<LanguageCode[]>(() => loadRecentLangs());
+  const [activeIndex, setActiveIndex] = useState<number>(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-
-  const { isLight } = useAppTheme();
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const selectedOption = options.find((opt) => opt.code === value) || options[0];
 
-  // Auto focus search input when opening
+  const filteredOptions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      (opt) =>
+        opt.name.toLowerCase().includes(q) ||
+        opt.code.toLowerCase().includes(q)
+    );
+  }, [options, searchQuery]);
+
+  const recentOptions = useMemo(() => {
+    return recentLangs
+      .map((code) => options.find((opt) => opt.code === code))
+      .filter((opt): opt is LanguageOption => Boolean(opt));
+  }, [recentLangs, options]);
+
+  const handleSelectLanguage = useCallback(
+    (code: LanguageCode) => {
+      const updated = recordRecentLang(code);
+      setRecentLangs(updated);
+      onChange(code);
+      setIsOpen(false);
+    },
+    [onChange]
+  );
+
+  // Auto focus search input & sync recent languages when opening
   useEffect(() => {
     if (isOpen) {
       setSearchQuery("");
+      setRecentLangs(loadRecentLangs());
+      const currentIdx = options.findIndex((opt) => opt.code === value);
+      setActiveIndex(currentIdx >= 0 ? currentIdx : 0);
       setTimeout(() => searchInputRef.current?.focus(), 50);
     }
-  }, [isOpen]);
+  }, [isOpen, options, value]);
 
-  // Close dropdown on outside click or Escape
+  // Reset active highlight index when search query filters options
+  useEffect(() => {
+    if (!isOpen) return;
+    setActiveIndex(0);
+  }, [searchQuery, isOpen]);
+
+  // Keep keyboard-focused option scrolled into view
+  useEffect(() => {
+    if (!isOpen) return;
+    const el = optionRefs.current[activeIndex];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeIndex, isOpen]);
+
+  // Close dropdown on outside click and support Escape / ArrowUp / ArrowDown / Enter keyboard navigation
   useEffect(() => {
     if (!isOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
@@ -56,6 +132,28 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
       if (e.key === "Escape") {
         e.preventDefault();
         setIsOpen(false);
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (filteredOptions.length > 0) {
+          setActiveIndex((prev) => (prev + 1) % filteredOptions.length);
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (filteredOptions.length > 0) {
+          setActiveIndex((prev) => (prev - 1 + filteredOptions.length) % filteredOptions.length);
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        const targetOpt = filteredOptions[activeIndex];
+        if (targetOpt) {
+          e.preventDefault();
+          handleSelectLanguage(targetOpt.code);
+        }
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
@@ -64,28 +162,30 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
       document.removeEventListener("mousedown", handleClickOutside);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isOpen]);
-
-  const filteredOptions = searchQuery.trim()
-    ? options.filter(
-        (opt) =>
-          opt.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          opt.code.toLowerCase().includes(searchQuery.toLowerCase())
-      )
-    : options;
+  }, [isOpen, filteredOptions, activeIndex, handleSelectLanguage]);
 
   // Quick pills (optional)
   const availableQuickPills = options.filter((opt) => quickCodes.includes(opt.code));
 
   return (
     <div ref={containerRef} className={`relative inline-flex items-center ${compact ? 'space-x-1' : 'space-x-2'} font-sans`}>
-      <span className={compact ? 'sr-only' : `text-xs font-semibold pl-1 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>{label}：</span>
+      <span
+        className={compact ? 'sr-only' : 'text-xs font-semibold pl-1'}
+        style={compact ? undefined : { color: "var(--g-text-2)" }}
+      >
+        {label}：
+      </span>
 
       {/* Quick Language Pills (only if enabled) */}
       {showQuickPills && (
-        <div className={`hidden sm:flex items-center space-x-1 p-1 rounded-xl border ${
-          isLight ? 'bg-slate-200/80 border-slate-300' : 'bg-zinc-900/90 border-zinc-800/80'
-        }`}>
+        <div
+          className="hidden sm:flex items-center space-x-1 p-1 rounded-xl border"
+          style={{
+            background: "var(--g-surface-2)",
+            borderColor: "var(--g-hairline)",
+            boxShadow: "var(--g-inset-top)",
+          }}
+        >
           {availableQuickPills.map((opt) => {
             const isSelected = value === opt.code;
             const displayName = opt.code === "auto" ? "自动检测" : opt.name.split(" ")[0];
@@ -93,15 +193,17 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
               <button
                 key={opt.code}
                 type="button"
-                onClick={() => {
-                  onChange(opt.code);
-                  setIsOpen(false);
-                }}
+                onClick={() => handleSelectLanguage(opt.code)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
                   isSelected
-                    ? "bg-blue-600 text-white shadow-sm"
-                    : (isLight ? "text-slate-700 hover:text-slate-900 hover:bg-slate-300/80" : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/80")
+                    ? "text-white shadow-sm"
+                    : "hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                 }`}
+                style={
+                  isSelected
+                    ? { background: "var(--accent)", color: "#ffffff" }
+                    : { color: "var(--g-text-2)" }
+                }
               >
                 {displayName}
               </button>
@@ -114,6 +216,8 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
       <button
         type="button"
         title={label}
+        aria-expanded={isOpen}
+        aria-haspopup="listbox"
         onClick={() => setIsOpen((prev) => !prev)}
         className={`vision-select-trigger flex items-center space-x-1.5 ${compact ? 'rounded-full px-2.5 py-1' : 'rounded-xl px-3 py-1.5'} text-xs font-medium cursor-pointer ${
           isOpen ? "is-open" : ""
@@ -129,11 +233,14 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
 
       {/* Auto Detected Tag */}
       {detectedName && (
-        <span className={`text-[11px] px-2 py-0.5 rounded-md font-mono animate-pulse border ${
-          isLight
-            ? "bg-blue-50 border-blue-200 text-blue-700"
-            : "bg-blue-500/10 border-blue-500/30 text-blue-400"
-        }`}>
+        <span
+          className="text-[11px] px-2 py-0.5 rounded-md font-mono animate-pulse border"
+          style={{
+            background: "var(--accent-soft)",
+            borderColor: "var(--accent-border)",
+            color: "var(--accent-text)",
+          }}
+        >
           检测到: {detectedName}
         </span>
       )}
@@ -152,6 +259,54 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
             <span>选择语言 / Language</span>
             <span className="font-mono opacity-80">({options.length} 种)</span>
           </div>
+
+          {/* 最近使用语种快捷胶囊（最多 4 门，仅未输入检索词时展示） */}
+          {!searchQuery.trim() && recentOptions.length > 0 && (
+            <div
+              data-testid="lang-recent-chips"
+              className="mb-1.5 pb-1.5 border-b"
+              style={{ borderColor: "var(--g-hairline)" }}
+            >
+              <div
+                className="flex items-center gap-1 text-[10px] font-semibold mb-1 px-0.5"
+                style={{ color: "var(--g-text-3)" }}
+              >
+                <Clock className="h-2.5 w-2.5" style={{ color: "var(--accent-text)" }} />
+                <span>最近使用</span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {recentOptions.map((opt) => {
+                  const isSelected = value === opt.code;
+                  const shortLabel = opt.name.split(" ")[0];
+                  return (
+                    <button
+                      key={`recent-${opt.code}`}
+                      type="button"
+                      data-testid={`lang-recent-chip-${opt.code}`}
+                      onClick={() => handleSelectLanguage(opt.code)}
+                      className="px-2 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                      style={
+                        isSelected
+                          ? {
+                              background: "var(--accent-soft)",
+                              borderColor: "var(--accent-border)",
+                              color: "var(--accent-text)",
+                            }
+                          : {
+                              background: "var(--g-surface-2)",
+                              borderColor: "var(--g-hairline)",
+                              color: "var(--g-text-2)",
+                            }
+                      }
+                      title={opt.name}
+                    >
+                      {shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Quick Search Input */}
           <div className="px-0.5 mb-1.5">
@@ -181,17 +336,30 @@ export const LanguageDropdown: React.FC<LanguageDropdownProps> = ({
 
           <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
             {filteredOptions.length > 0 ? (
-              filteredOptions.map((opt) => {
+              filteredOptions.map((opt, idx) => {
                 const isSelected = value === opt.code;
+                const isActive = idx === activeIndex;
                 return (
                   <button
                     key={opt.code}
-                    type="button"
-                    onClick={() => {
-                      onChange(opt.code);
-                      setIsOpen(false);
+                    ref={(el) => {
+                      optionRefs.current[idx] = el;
                     }}
+                    type="button"
+                    aria-pressed={isSelected}
+                    data-active={isActive ? "true" : "false"}
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={() => handleSelectLanguage(opt.code)}
                     className={`vision-select-option ${isSelected ? "is-selected" : ""}`}
+                    style={
+                      isSelected || isActive
+                        ? {
+                            background: "var(--accent-soft)",
+                            borderColor: "var(--accent-border)",
+                            color: "var(--accent-text)",
+                          }
+                        : undefined
+                    }
                   >
                     <span className="truncate pr-2">{opt.name}</span>
                     {isSelected && <Check className="h-3.5 w-3.5 shrink-0 ml-1" style={{ color: "var(--accent-text)" }} />}
