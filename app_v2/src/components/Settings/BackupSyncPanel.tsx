@@ -22,6 +22,9 @@ import {
   ListChecks,
   Eye,
   EyeOff,
+  ShieldCheck,
+  Copy,
+  Server,
 } from 'lucide-react';
 import { useAppTheme } from '../../hooks/useAppTheme';
 import { useSettingsStore } from '../../stores/useSettingsStore';
@@ -142,6 +145,60 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 const CLOUD_DAYS_OPTIONS = [7, 15, 30, 90].map((d) => ({ value: d, label: `${d} 天` }));
 
+export interface WebdavProviderPreset {
+  id: 'jianguoyun' | 'nextcloud' | 'alist' | 'synology';
+  label: string;
+  url: string;
+  hint: string;
+}
+
+export const WEBDAV_PROVIDER_PRESETS: WebdavProviderPreset[] = [
+  {
+    id: 'jianguoyun',
+    label: '坚果云 Jianguoyun',
+    url: 'https://dav.jiangguoyun.com/dav/',
+    hint: '坚果云需在网页端「账户安全」生成独立应用密码，默认目录 MaobuTranslator 即可直接同步。',
+  },
+  {
+    id: 'nextcloud',
+    label: 'Nextcloud',
+    url: 'https://your-domain/remote.php/dav/files/USER/',
+    hint: '请将 your-domain 替换为您的 Nextcloud 域名，并将 USER 替换为实际用户名（推荐创建应用专用密码）。',
+  },
+  {
+    id: 'alist',
+    label: 'Alist / OpenList',
+    url: 'http://127.0.0.1:5244/dav/',
+    hint: 'Alist / OpenList 默认端口为 5244，请确认账号已授予 WebDAV 读取与管理写入权限。',
+  },
+  {
+    id: 'synology',
+    label: '群晖 Synology',
+    url: 'https://nas-ip:5006/',
+    hint: '请在 DSM 套件中心启用 WebDAV Server（默认 HTTPS 端口 5006），并将 nas-ip 替换为实际内网或 DDNS 地址。',
+  },
+];
+
+const SENSITIVE_KEY_PATTERN = /(api[-_]?key|secret|password|token|access[-_]?key)/i;
+
+/** 递归剔除配置对象中所有敏感密钥、密码与令牌字段，用于安全复制/诊断分享 */
+export function sanitizeSettingsForExport<T>(input: T): T {
+  if (Array.isArray(input)) {
+    return input.map((item) => sanitizeSettingsForExport(item)) as unknown as T;
+  }
+  if (input && typeof input === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) {
+        continue;
+      }
+      out[k] = sanitizeSettingsForExport(v);
+    }
+    return out as T;
+  }
+  return input;
+}
+
 interface ConfirmState {
   title: string;
   body: string;
@@ -183,6 +240,8 @@ export const BackupSyncPanel: React.FC = () => {
   const [wdDays, setWdDays] = useState(15);
   const [wdHasSavedPass, setWdHasSavedPass] = useState(false);
   const [webdavReady, setWebdavReady] = useState(false);
+  const [selectedProviderId, setSelectedProviderId] = useState<WebdavProviderPreset['id'] | null>(null);
+  const [copiedSanitized, setCopiedSanitized] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -494,6 +553,39 @@ export const BackupSyncPanel: React.FC = () => {
     });
   };
 
+  const handleApplyWebdavPreset = (preset: WebdavProviderPreset) => {
+    setWdUrl(preset.url);
+    setSelectedProviderId(preset.id);
+    notify('ok', `已套用「${preset.label}」WebDAV 模板`);
+  };
+
+  const handleCopySanitizedConfig = async () => {
+    try {
+      const sanitized = sanitizeSettingsForExport(settings);
+      const payload = {
+        _sanitized: true,
+        _note: 'Sensitive keys (apiKey/secret/password/token) have been stripped automatically.',
+        backupScope: currentIncludedItems,
+        settings: sanitized,
+      };
+      const text = JSON.stringify(payload, null, 2);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('当前环境不支持剪贴板写入');
+      }
+      await navigator.clipboard.writeText(text);
+      setCopiedSanitized(true);
+      window.setTimeout(() => setCopiedSanitized(false), 2200);
+      notify('ok', '已复制脱敏配置 JSON（已自动剔除全部密钥与密码）');
+    } catch (err) {
+      notify('err', errText(err));
+    }
+  };
+
+  const activeProviderPreset =
+    WEBDAV_PROVIDER_PRESETS.find((p) => p.id === selectedProviderId) ||
+    WEBDAV_PROVIDER_PRESETS.find((p) => wdUrl.trim() === p.url) ||
+    null;
+
   // ── 样式工具 ──
   const cardCls = `settings-glass-card p-5 space-y-4 ${
     isLight ? 'text-slate-800' : 'text-zinc-100'
@@ -555,6 +647,94 @@ export const BackupSyncPanel: React.FC = () => {
           <span className="font-medium max-w-md">{notice.text}</span>
         </div>
       )}
+
+      {/* ── 数据备份健康度总览条 ── */}
+      <div
+        data-testid="backup-health-card"
+        className={`settings-glass-card p-4 sm:p-4.5 border ${
+          isLight
+            ? 'text-slate-800 border-cyan-200/70 bg-gradient-to-r from-cyan-50/75 via-white/80 to-indigo-50/60'
+            : 'text-zinc-100 border-cyan-500/20 bg-gradient-to-r from-cyan-950/35 via-zinc-900/50 to-indigo-950/30'
+        }`}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                isLight
+                  ? 'bg-cyan-500/12 border-cyan-300/70 text-cyan-700'
+                  : 'bg-cyan-500/15 border-cyan-400/30 text-cyan-300'
+              }`}
+            >
+              <ShieldCheck className="h-4.5 w-4.5" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold">🛡️ 数据备份健康度总览</span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    isLight
+                      ? 'bg-white/90 border-slate-200 text-slate-700'
+                      : 'bg-white/[0.06] border-white/10 text-zinc-200'
+                  }`}
+                >
+                  已选范围：{currentIncludedItems.length} / 5 模块
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    webdavReady
+                      ? isLight
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                      : isLight
+                        ? 'bg-amber-50 border-amber-200 text-amber-700'
+                        : 'bg-amber-500/15 border-amber-400/30 text-amber-300'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      webdavReady ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  {webdavReady ? 'WebDAV 云端就绪' : 'WebDAV 待配置'}
+                </span>
+              </div>
+              <p className={`text-[11px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                {currentIncludedItems.includes('api_keys')
+                  ? '当前清单含敏感引擎密钥，分享配置或排查问题时建议使用右侧脱敏快拷。'
+                  : '当前清单已排除引擎密钥，支持安全迁移或快速导出脱敏配置 JSON。'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            data-testid="copy-sanitized-config-btn"
+            onClick={() => void handleCopySanitizedConfig()}
+            className={`shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer active:scale-97 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              copiedSanitized
+                ? isLight
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                  : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                : isLight
+                  ? 'bg-white hover:bg-slate-50 border-slate-300/90 text-slate-700 shadow-2xs'
+                  : 'bg-white/[0.08] hover:bg-white/[0.14] border-white/15 text-zinc-100'
+            }`}
+          >
+            {copiedSanitized ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                <span>已复制脱敏 JSON</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                <span>复制脱敏配置 JSON</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
 
       {/* ── 卡片 1：备份内容清单（细粒度勾选） ── */}
       <fieldset className={cardCls} disabled={busy !== null}>
@@ -755,6 +935,61 @@ export const BackupSyncPanel: React.FC = () => {
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
               云端就绪
             </span>
+          )}
+        </div>
+
+        {/* WebDAV 服务商一键预设模板胶囊 */}
+        <div
+          data-testid="webdav-provider-presets"
+          className={`rounded-xl border p-3 space-y-2 ${
+            isLight ? 'bg-slate-50/85 border-slate-200/80' : 'bg-zinc-950/50 border-white/[0.06]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+              <Server className="h-3.5 w-3.5 text-sky-500 shrink-0" />
+              <span className={isLight ? 'text-slate-700' : 'text-zinc-200'}>☁️ WebDAV 服务商模板</span>
+            </div>
+            <span className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+              点击一键填入推荐服务地址
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {WEBDAV_PROVIDER_PRESETS.map((preset) => {
+              const isActive = activeProviderPreset?.id === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`webdav-preset-${preset.id}`}
+                  disabled={busy !== null}
+                  onClick={() => handleApplyWebdavPreset(preset)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                    isActive
+                      ? isLight
+                        ? 'bg-sky-100 border-sky-400 text-sky-800 shadow-2xs'
+                        : 'bg-sky-500/20 border-sky-400/50 text-sky-200 shadow-2xs'
+                      : isLight
+                        ? 'bg-white border-slate-200 text-slate-700 hover:border-sky-300 hover:text-sky-700'
+                        : 'bg-white/[0.05] border-white/10 text-zinc-300 hover:bg-white/[0.1] hover:border-sky-400/40'
+                  }`}
+                >
+                  <span>{preset.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          {activeProviderPreset && (
+            <p
+              data-testid="webdav-provider-hint"
+              className={`text-[10.5px] leading-relaxed rounded-lg px-2.5 py-1.5 border ${
+                isLight
+                  ? 'bg-sky-50/75 border-sky-200/80 text-sky-800'
+                  : 'bg-sky-500/10 border-sky-400/25 text-sky-200'
+              }`}
+            >
+              💡 {activeProviderPreset.hint}
+            </p>
           )}
         </div>
 
