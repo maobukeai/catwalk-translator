@@ -32,11 +32,107 @@ mod window_state;
 use commands::AppState;
 use std::str::FromStr;
 use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder},
+    menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::TrayIconBuilder,
     Emitter, Manager,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+/// 将主窗口安全唤起至前台并聚焦。
+/// 当截图覆盖层处于激活态时跳过尺寸/显隐干预，避免干扰全屏划词覆盖层。
+pub fn bring_window_to_front(window: &tauri::WebviewWindow) {
+    if commands::is_overlay_active() {
+        return;
+    }
+    commands::set_was_main_window_visible(true);
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            let h = HWND(hwnd.0 as _);
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, SW_SHOW);
+            }
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+fn wake_window_and_dispatch(app_h: tauri::AppHandle, event_name: &'static str) {
+    if let Some(window) = app_h.get_webview_window("main") {
+        bring_window_to_front(&window);
+        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+        let _ = window.eval(&eval_js);
+    }
+    let app_clone = app_h.clone();
+    tauri::async_runtime::spawn(async move {
+        // Pulse 1: 0ms
+        let _ = app_clone.emit(event_name, ());
+        // Pulse 2: 50ms
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = app_clone.emit(event_name, ());
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        }
+        // Pulse 3: 150ms (50ms + 100ms)
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = app_clone.emit(event_name, ());
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        }
+    });
+}
+
+fn dispatch_overlay_event(app_h: tauri::AppHandle, event_name: &'static str) {
+    if let Some(window) = app_h.get_webview_window("main") {
+        if !commands::is_overlay_active() {
+            let was_vis =
+                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+            commands::set_was_main_window_visible(was_vis);
+        }
+        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+        let _ = window.eval(&eval_js);
+    }
+    let app_clone = app_h.clone();
+    tauri::async_runtime::spawn(async move {
+        // Pulse 1: 0ms
+        let _ = app_clone.emit(event_name, ());
+        // Pulse 2: 50ms
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = app_clone.emit(event_name, ());
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        }
+        // Pulse 3: 150ms (50ms + 100ms)
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = app_clone.emit(event_name, ());
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        }
+    });
+}
+
+pub fn effective_capture_hotkey(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "F4"
+    } else {
+        trimmed
+    }
+}
 
 fn parse_code_string(s: &str) -> Option<Code> {
     let trimmed = s.trim();
@@ -151,13 +247,9 @@ pub fn register_all_user_shortcuts(
 ) -> Result<(), String> {
     let _ = app_handle.global_shortcut().unregister_all();
 
-    // 1. Capture hotkey
+    // 1. Capture hotkey (only falls back to "F4" when settings.hotkey is empty)
     if settings.capture_hotkey_enabled.unwrap_or(true) {
-        let hk = if settings.hotkey.trim().is_empty() {
-            "F4"
-        } else {
-            &settings.hotkey
-        };
+        let hk = effective_capture_hotkey(&settings.hotkey);
         match parse_hotkey(hk) {
             Ok(s) => {
                 if let Err(err) = app_handle.global_shortcut().register(s) {
@@ -169,13 +261,6 @@ pub fn register_all_user_shortcuts(
             }
             Err(err) => {
                 eprintln!("[Hotkeys] Could not parse capture hotkey '{}': {}", hk, err);
-            }
-        }
-
-        // Dual-insurance registration: if settings.hotkey is not "F4", also attempt to register "F4" as fallback capture hotkey
-        if !hk.eq_ignore_ascii_case("F4") {
-            if let Ok(f4_s) = parse_hotkey("F4") {
-                let _ = app_handle.global_shortcut().register(f4_s);
             }
         }
     }
@@ -299,23 +384,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-                #[cfg(target_os = "windows")]
-                if let Ok(hwnd) = window.hwnd() {
-                    unsafe {
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                        };
-                        use windows::Win32::Foundation::HWND;
-                        let h = HWND(hwnd.0 as _);
-                        let _ = ShowWindow(h, SW_RESTORE);
-                        let _ = ShowWindow(h, SW_SHOW);
-                        let _ = BringWindowToTop(h);
-                        let _ = SetForegroundWindow(h);
-                    }
-                }
+                bring_window_to_front(&window);
             }
         }))
         .plugin(
@@ -331,77 +400,11 @@ pub fn run() {
                         };
 
                         if let Some(settings) = settings_opt {
-                            let wake_window_and_dispatch = |app_h: tauri::AppHandle, event_name: &'static str| {
-                                if let Some(window) = app_h.get_webview_window("main") {
-                                    let _ = window.unminimize();
-                                    let _ = window.show();
-                                    let _ = window.set_focus();
-                                    let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                    let _ = window.eval(&eval_js);
-                                }
-                                let app_clone = app_h.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    // Pulse 1: 0ms
-                                    let _ = app_clone.emit(event_name, ());
-                                    // Pulse 2: 50ms
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                    let _ = app_clone.emit(event_name, ());
-                                    if let Some(window) = app_clone.get_webview_window("main") {
-                                        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                        let _ = window.eval(&eval_js);
-                                    }
-                                    // Pulse 3: 150ms (50ms + 100ms)
-                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                                    let _ = app_clone.emit(event_name, ());
-                                    if let Some(window) = app_clone.get_webview_window("main") {
-                                        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                        let _ = window.eval(&eval_js);
-                                    }
-                                });
-                            };
-
-                            let dispatch_overlay_event = |app_h: tauri::AppHandle, event_name: &'static str| {
-                                if let Some(window) = app_h.get_webview_window("main") {
-                                    if !commands::is_overlay_active() {
-                                        let was_vis = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
-                                        commands::set_was_main_window_visible(was_vis);
-                                    }
-                                    let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                    let _ = window.eval(&eval_js);
-                                }
-                                let app_clone = app_h.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    // Pulse 1: 0ms
-                                    let _ = app_clone.emit(event_name, ());
-                                    // Pulse 2: 50ms
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                    let _ = app_clone.emit(event_name, ());
-                                    if let Some(window) = app_clone.get_webview_window("main") {
-                                        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                        let _ = window.eval(&eval_js);
-                                    }
-                                    // Pulse 3: 150ms (50ms + 100ms)
-                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                                    let _ = app_clone.emit(event_name, ());
-                                    if let Some(window) = app_clone.get_webview_window("main") {
-                                        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-                                        let _ = window.eval(&eval_js);
-                                    }
-                                });
-                            };
-
-                            // Match capture hotkey (matches configured hotkey AND F4 fallback)
+                            // Match capture hotkey (only matches configured hotkey; defaults to F4 when empty)
                             if settings.capture_hotkey_enabled.unwrap_or(true) {
-                                let hk = if settings.hotkey.trim().is_empty() {
-                                    "F4"
-                                } else {
-                                    &settings.hotkey
-                                };
+                                let hk = effective_capture_hotkey(&settings.hotkey);
                                 let is_capture_match = match parse_hotkey(hk) {
                                     Ok(s) => s == *shortcut,
-                                    Err(_) => false,
-                                } || match parse_hotkey("F4") {
-                                    Ok(f4_s) => f4_s == *shortcut,
                                     Err(_) => false,
                                 };
 
@@ -501,8 +504,36 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    commands::set_was_main_window_visible(false);
-                    let _ = window.hide();
+                    let app = window.app_handle();
+                    if !commands::is_overlay_active() {
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            window_state::save_main_window_geometry(app, &main_win);
+                        }
+                    }
+                    let close_action = app
+                        .try_state::<AppState>()
+                        .and_then(|st| st.settings.lock().ok().map(|s| s.close_action.clone()))
+                        .flatten()
+                        .unwrap_or_else(|| "ask".to_string());
+                    match close_action.as_str() {
+                        "exit" => {
+                            crate::translator::shared_pipeline().cache.save_to_disk();
+                            app.exit(0);
+                        }
+                        "minimize" => {
+                            commands::set_was_main_window_visible(false);
+                            let _ = window.hide();
+                        }
+                        _ => {
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                bring_window_to_front(&main_win);
+                                let _ = main_win.eval(
+                                    "window.dispatchEvent(new CustomEvent('request-close-confirm'))",
+                                );
+                            }
+                            let _ = app.emit("request-close-confirm", ());
+                        }
+                    }
                 } else if window.label() == pin::PIN_QUICK_LABEL {
                     api.prevent_close();
                     let _ = window.hide();
@@ -600,12 +631,28 @@ pub fn run() {
             }
 
             // System Tray setup
-            let show_item = MenuItemBuilder::with_id("show_settings", "显示界面").build(app)?;
+            let show_item = MenuItemBuilder::with_id("show_settings", "显示主界面").build(app)?;
+            let capture_item = MenuItemBuilder::with_id("tray_capture", "截图划词翻译").build(app)?;
+            let quick_pin_item = MenuItemBuilder::with_id("tray_quick_pin", "桌面贴图查词").build(app)?;
+            let spotlight_item = MenuItemBuilder::with_id("tray_spotlight", "Spotlight 快速查词").build(app)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let settings_item = MenuItemBuilder::with_id("tray_settings", "系统偏好设置").build(app)?;
             let reset_size_item = MenuItemBuilder::with_id("reset_size", "重置默认窗口大小 (960×720)").build(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "退出").build(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "退出猫步翻译").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
-                .items(&[&show_item, &reset_size_item, &quit_item])
+                .items(&[
+                    &show_item,
+                    &capture_item,
+                    &quick_pin_item,
+                    &spotlight_item,
+                    &sep1,
+                    &settings_item,
+                    &reset_size_item,
+                    &sep2,
+                    &quit_item,
+                ])
                 .build()?;
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -633,19 +680,33 @@ pub fn run() {
                     {
                         let app_handle = tray.app_handle();
                         if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
+                            bring_window_to_front(&window);
                         }
                     }
                 })
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "show_settings" => {
                         if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
+                            bring_window_to_front(&window);
                         }
+                    }
+                    "tray_capture" => {
+                        dispatch_overlay_event(app_handle.clone(), "trigger-capture");
+                    }
+                    "tray_quick_pin" => {
+                        let _ = pin::open_or_show_quick_window(app_handle);
+                    }
+                    "tray_spotlight" => {
+                        wake_window_and_dispatch(app_handle.clone(), "trigger-spotlight");
+                    }
+                    "tray_settings" => {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            bring_window_to_front(&window);
+                            let _ = window.eval(
+                                "window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'settings' }))",
+                            );
+                        }
+                        let _ = app_handle.emit("navigate-tab", "settings");
                     }
                     "reset_size" => {
                         if let Some(window) = app_handle.get_webview_window("main") {
@@ -655,6 +716,9 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            window_state::save_main_window_geometry(app_handle, &window);
+                        }
                         crate::translator::shared_pipeline().cache.save_to_disk();
                         app_handle.exit(0);
                     }
@@ -675,28 +739,16 @@ pub fn run() {
                     commands::is_dark_for_settings(&current_settings),
                 );
                 let is_silent_launch = std::env::args().any(|arg| autostart::is_silent_launch_arg(&arg));
+                window_state::restore_main_window_geometry(
+                    app.handle(),
+                    &main_win,
+                    !is_silent_launch,
+                );
                 if is_silent_launch {
                     eprintln!("[Startup] Launched with autostart/silent flag: window will stay hidden in background tray.");
                     commands::set_was_main_window_visible(false);
                 } else {
-                    let _ = main_win.center();
-                    let _ = main_win.show();
-                    let _ = main_win.unminimize();
-                    let _ = main_win.set_focus();
-                    #[cfg(target_os = "windows")]
-                    if let Ok(hwnd) = main_win.hwnd() {
-                        unsafe {
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                            };
-                            use windows::Win32::Foundation::HWND;
-                            let h = HWND(hwnd.0 as _);
-                            let _ = ShowWindow(h, SW_RESTORE);
-                            let _ = ShowWindow(h, SW_SHOW);
-                            let _ = BringWindowToTop(h);
-                            let _ = SetForegroundWindow(h);
-                        }
-                    }
+                    bring_window_to_front(&main_win);
                 }
             }
 
@@ -970,6 +1022,18 @@ mod tests {
         assert!(parse_hotkey("Ctrl+Alt+D").is_ok());
         assert!(parse_hotkey("Ctrl+Shift+K").is_ok());
         assert!(parse_hotkey("Alt+F11").is_ok());
+    }
+
+    #[test]
+    fn test_effective_capture_hotkey_respects_rebind_without_forcing_f4() {
+        assert_eq!(effective_capture_hotkey(""), "F4");
+        assert_eq!(effective_capture_hotkey("   "), "F4");
+        assert_eq!(effective_capture_hotkey("F4"), "F4");
+        assert_eq!(effective_capture_hotkey("Ctrl+Alt+A"), "Ctrl+Alt+A");
+        assert_ne!(
+            parse_hotkey(effective_capture_hotkey("Ctrl+Alt+A")).unwrap(),
+            parse_hotkey("F4").unwrap()
+        );
     }
 
     #[tokio::test]

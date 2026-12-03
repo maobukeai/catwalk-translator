@@ -610,6 +610,9 @@ impl EnvironmentChecker {
 
 #[tauri::command]
 pub fn cmd_exit_app(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        crate::window_state::save_main_window_geometry(&app, &win);
+    }
     crate::translator::shared_pipeline().cache.save_to_disk();
     app.exit(0);
 }
@@ -617,6 +620,10 @@ pub fn cmd_exit_app(app: tauri::AppHandle) {
 #[tauri::command]
 pub fn cmd_hide_main_window(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        if !crate::commands::is_overlay_active() {
+            crate::window_state::save_main_window_geometry(&app, &win);
+        }
+        crate::commands::set_was_main_window_visible(false);
         let _ = win.hide();
     }
 }
@@ -624,9 +631,7 @@ pub fn cmd_hide_main_window(app: tauri::AppHandle) {
 #[tauri::command]
 pub fn cmd_show_main_window(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+        crate::bring_window_to_front(&win);
     }
 }
 

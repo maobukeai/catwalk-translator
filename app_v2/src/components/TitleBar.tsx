@@ -16,7 +16,14 @@ interface TitleBarProps {
   quickWindowHotkey?: string;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
+  alwaysOnTop?: boolean;
+  onToggleAlwaysOnTop?: () => void;
+  ocrEngineSetting?: 'auto' | 'onnx' | 'winrt';
+  onClickOcrStatus?: () => void;
 }
+
+const INTERACTIVE_DRAG_EXCLUDE =
+  'button, input, textarea, a, select, [data-tauri-drag-region="false"]';
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   onQuickSearch,
@@ -26,14 +33,19 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   quickWindowHotkey = "Alt+W",
   isMaximized: isMaximizedProp,
   onToggleMaximize,
+  alwaysOnTop = false,
+  onToggleAlwaysOnTop,
+  ocrEngineSetting,
+  onClickOcrStatus,
 }) => {
   const [internalMaximized, setInternalMaximized] = useState(false);
   const isMaximized = isMaximizedProp !== undefined ? isMaximizedProp : internalMaximized;
 
-  // 原生窗口拖拽处理（同步无延迟调用）
+  // 原生窗口拖拽处理（同步无延迟调用，双击让位给最大化/还原）
   const handleStartDrag = (e: React.MouseEvent) => {
+    if (e.detail >= 2) return;
     // 仅在鼠标左键按下，并且未点击在交互控件上时触发拖拽
-    if (e.button === 0 && !(e.target as HTMLElement).closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) {
+    if (e.button === 0 && !(e.target as HTMLElement).closest(INTERACTIVE_DRAG_EXCLUDE)) {
       if (isTauri()) {
         try {
           getCurrentWindow().startDragging();
@@ -127,6 +139,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     }
   };
 
+  const handleHeaderDoubleClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest(INTERACTIVE_DRAG_EXCLUDE)) return;
+    void handleMaximize(e);
+  };
+
   const { isLight } = useAppTheme();
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   const { status, detail } = useOcrStatus();
@@ -137,18 +154,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     status === 'failed' ? 'var(--danger)' :
     'var(--g-text-3)';
 
+  const isWinRtActive =
+    status === 'ready' &&
+    (ocrEngineSetting === 'winrt' ||
+      (Boolean(detail) && detail.includes('WinRT') && detail.includes('ONNX 引擎待命')));
+
   const ocrStatusLabel =
-    status === 'ready' ? 'ONNX 就绪' :
+    status === 'ready' ? (isWinRtActive ? 'WinRT 就绪' : 'ONNX 就绪') :
     status === 'warming' ? '预热中' :
     status === 'failed' ? 'OCR 异常' :
     'OCR 待机';
 
-  const hasUtilityPill = Boolean(onOpenQuickWindow || onQuickSearch || onOpenAbout);
+  const hasUtilityPill = Boolean(onToggleAlwaysOnTop || onOpenQuickWindow || onQuickSearch || onOpenAbout);
 
   return (
     <header
       data-tauri-drag-region
       onMouseDown={handleStartDrag}
+      onDoubleClick={handleHeaderDoubleClick}
       className="flex h-11 w-full shrink-0 items-center justify-between px-3 border-b select-none z-50 sticky top-0 cursor-default"
       style={{ borderColor: 'var(--g-hairline)' }}
     >
@@ -175,14 +198,28 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </span>
         </button>
 
-        {/* 唯一化 OCR 引擎真实状态胶囊 */}
-        <div
-          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border select-none"
+        {/* 唯一化 OCR 引擎真实状态胶囊（可点击直达 OCR 模型设置） */}
+        <button
+          type="button"
+          data-tauri-drag-region={false}
+          onClick={onClickOcrStatus}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border select-none transition ${
+            onClickOcrStatus
+              ? (isLight
+                  ? 'cursor-pointer hover:bg-black/5 active:scale-95'
+                  : 'cursor-pointer hover:bg-white/10 active:scale-95')
+              : 'pointer-events-none'
+          }`}
           style={{
             background: 'var(--g-surface)',
             borderColor: 'var(--g-hairline)',
           }}
-          title={`OCR 引擎：${detail || status || '未知'}`}
+          title={
+            onClickOcrStatus
+              ? `OCR 引擎：${detail || status || '未知'}（点击管理 OCR 模型）`
+              : `OCR 引擎：${detail || status || '未知'}`
+          }
+          data-testid="titlebar-ocr-status"
         >
           <span
             className={`h-1.5 w-1.5 rounded-full shrink-0 ${status === 'warming' ? 'ocr-dot-warming' : ''}`}
@@ -191,13 +228,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <span className={`text-[11px] font-medium tabular-nums ${isLight ? 'text-slate-600' : 'text-white/75'}`}>
             {ocrStatusLabel}
           </span>
-        </div>
+        </button>
       </div>
 
       {/* 中间：原生窗口可拖拽区域 */}
       <div data-tauri-drag-region className="flex-1 h-full min-w-8" />
 
-      {/* 右侧：统一轻磨砂功能胶囊（贴图 + ⌘K + 关于） + Windows 11 Fluent 窗口控制三件套 */}
+      {/* 右侧：统一轻磨砂功能胶囊（置顶 + 贴图 + ⌘K + 关于） + Windows 11 Fluent 窗口控制三件套 */}
       <div className="flex items-center gap-2" data-tauri-drag-region={false}>
         {hasUtilityPill && (
           <div
@@ -208,6 +245,34 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               boxShadow: 'var(--g-inset-top)',
             }}
           >
+            {/* 主窗口置顶一键开关 */}
+            {onToggleAlwaysOnTop && (
+              <button
+                type="button"
+                data-tauri-drag-region={false}
+                onClick={onToggleAlwaysOnTop}
+                aria-label={alwaysOnTop ? "取消窗口置顶" : "置顶主窗口"}
+                aria-pressed={alwaysOnTop}
+                data-active={alwaysOnTop ? "true" : "false"}
+                title={alwaysOnTop ? "取消窗口置顶" : "置顶主窗口"}
+                className={`group flex items-center justify-center rounded-full px-2 py-1 text-[11px] font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                  alwaysOnTop
+                    ? isLight
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-border)]'
+                      : 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/40'
+                    : isLight
+                      ? 'text-slate-600 hover:text-slate-900 hover:bg-black/5'
+                      : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Pin
+                  className={`h-3 w-3 shrink-0 transition-transform duration-150 ${
+                    alwaysOnTop ? 'rotate-45 fill-current' : ''
+                  }`}
+                />
+              </button>
+            )}
+
             {/* 贴图 顶部快捷入口 */}
             {onOpenQuickWindow && (
               <button

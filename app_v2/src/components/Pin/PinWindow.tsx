@@ -39,6 +39,7 @@ import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useAppTheme } from "../../hooks/useAppTheme";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { SlidingHighlight } from "../Common/SlidingHighlight";
+import { WindowResizeHandles } from "../Common/WindowResizeHandles";
 import { PinChatView } from "./PinChatView";
 
 const QUICK_SCENARIOS = [
@@ -1133,6 +1134,9 @@ export function PinWindowApp() {
         }
       }}
     >
+      {/* 无边框贴图浮窗 8 向缩放热区 */}
+      <WindowResizeHandles enabled={!collapsed && !dockEdge} />
+
       {/* 标题栏：拖拽区 + Vision 状态指示 + 控制按钮 */}
       <div
         className={`pin-vision-header flex shrink-0 items-center justify-between gap-2 px-3 py-2 cursor-move select-none transition-colors ${
