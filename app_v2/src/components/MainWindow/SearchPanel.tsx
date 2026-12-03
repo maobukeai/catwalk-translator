@@ -20,6 +20,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pin,
+  BookPlus,
 } from "lucide-react";
 import {
   cmdQueryText,
@@ -30,6 +31,7 @@ import {
   cmdUniversalTranslate,
   fetchAiWordContext,
   cmdOpenPin,
+  cmdUpsertCustomGlossaryEntry,
 } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import { detectSpeechLang } from "../../services/langDetect";
@@ -40,6 +42,7 @@ import type {
   HistoryItem,
   AiWordContext,
   LlmConfig,
+  UserGlossaryEntry,
 } from "../../services/types";
 import { useAppTheme } from "../../hooks/useAppTheme";
 
@@ -59,6 +62,43 @@ const CG_QUICK_TERMS = [
   "Topology",
   "Roughness",
 ];
+
+const RECENT_SEARCHES_KEY = "catwalk_recent_searches_v1";
+const MAX_RECENT_SEARCHES = 10;
+
+function loadRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+      if (out.length >= MAX_RECENT_SEARCHES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentSearches(terms: string[]): void {
+  try {
+    localStorage.setItem(
+      RECENT_SEARCHES_KEY,
+      JSON.stringify(terms.slice(0, MAX_RECENT_SEARCHES))
+    );
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 function isReadyLlm(cfg?: LlmConfig | null): cfg is LlmConfig {
   if (!cfg || cfg.enabled === false) return false;
@@ -108,6 +148,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
   const [starAnimKey, setStarAnimKey] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [recent, setRecent] = useState<HistoryItem[]>([]);
+  const [recentTerms, setRecentTerms] = useState<string[]>(() => loadRecentSearches());
+  const [glossarySavedTerm, setGlossarySavedTerm] = useState<string | null>(null);
+  const [isSavingGlossary, setIsSavingGlossary] = useState(false);
   const [aiContext, setAiContext] = useState<AiWordContext | null>(null);
   const [aiContextLoading, setAiContextLoading] = useState(false);
   const [copiedAiKey, setCopiedAiKey] = useState<string | null>(null);
@@ -239,10 +282,34 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     setTimeout(() => setCopiedAiKey(null), 2000);
   };
 
+  const recordRecentSearch = (term: string) => {
+    const cleaned = term.trim();
+    if (!cleaned) return;
+    setRecentTerms((prev) => {
+      const lower = cleaned.toLowerCase();
+      const next = [cleaned, ...prev.filter((t) => t.toLowerCase() !== lower)].slice(
+        0,
+        MAX_RECENT_SEARCHES
+      );
+      persistRecentSearches(next);
+      return next;
+    });
+  };
+
+  const handleClearRecentSearches = () => {
+    setRecentTerms([]);
+    try {
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+    } catch {
+      /* ignore storage errors */
+    }
+  };
+
   const handleSearch = async (textToSearch?: string) => {
     const trimmed = (textToSearch !== undefined ? textToSearch : query).trim();
     if (!trimmed) return;
     if (textToSearch !== undefined) setQuery(trimmed);
+    recordRecentSearch(trimmed);
 
     const seq = ++querySeqRef.current;
     ++contextSeqRef.current;
@@ -510,6 +577,47 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     }
   };
 
+  const isAddedToGlossary = Boolean(result && glossarySavedTerm === result.original);
+
+  const handleAddToGlossary = async () => {
+    if (!result || isSavingGlossary) return;
+    const topResult = result.results.find(hasUsableTranslation) || result.results[0];
+    const target = (result.wordDetail?.definition || topResult?.translated || "").trim();
+    const source = result.original.trim();
+    if (!source || !target) return;
+    setIsSavingGlossary(true);
+    try {
+      const entry: UserGlossaryEntry = {
+        id: `search_glossary_${Date.now()}`,
+        source,
+        target,
+        category: (settings.defaultPreset || "通用").toUpperCase(),
+        note: result.wordDetail?.cgDomainNote || topResult?.engineName || undefined,
+        createdAt: Date.now(),
+      };
+      await cmdUpsertCustomGlossaryEntry(entry);
+      setGlossarySavedTerm(result.original);
+    } catch (err) {
+      console.error("Add to custom glossary failed:", err);
+    } finally {
+      setIsSavingGlossary(false);
+    }
+  };
+
+  const handleAskAi = () => {
+    if (!result) return;
+    const topResult = result.results.find(hasUsableTranslation) || result.results[0];
+    const translation = (result.wordDetail?.definition || topResult?.translated || "").trim();
+    window.dispatchEvent(
+      new CustomEvent("catwalk:ask-ai", {
+        detail: {
+          source: result.original,
+          translation,
+        },
+      })
+    );
+  };
+
   // 空状态无感查词提示（依据设置动态生成）
   const hoverModLabel =
     settings.hoverLookupModifier === "alt" ? "Alt" : settings.hoverLookupModifier === "shift" ? "Shift" : "Ctrl";
@@ -624,6 +732,52 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
           </button>
         )}
       </div>
+
+      {/* 紧凑「最近查词」历史胶囊栏（持久化 localStorage，0ms 一键重查） */}
+      {recentTerms.length > 0 && (
+        <div
+          data-testid="search-recent-bar"
+          className="flex items-center justify-between gap-2 flex-wrap px-1"
+        >
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            <span
+              className="inline-flex items-center gap-1 text-[11px] font-semibold shrink-0"
+              style={{ color: "var(--g-text-3)" }}
+            >
+              <Clock className="h-3 w-3" style={{ color: "var(--accent-text)" }} />
+              <span>最近查词</span>
+            </span>
+            {recentTerms.map((term) => (
+              <button
+                key={term}
+                type="button"
+                aria-label={`最近查询: ${term}`}
+                onClick={() => handleSearch(term)}
+                className="px-2.5 py-1 rounded-full border text-[11px] font-medium transition cursor-pointer hover:bg-[var(--g-surface-3)] active:scale-95 max-w-[180px] truncate"
+                style={{
+                  background: "var(--g-surface-2)",
+                  borderColor: "var(--g-hairline)",
+                  color: "var(--g-text-1)",
+                }}
+                title={`点击重查: ${term}`}
+              >
+                {term}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            data-testid="search-recent-clear"
+            aria-label="清空最近查词"
+            title="清空最近查词"
+            onClick={handleClearRecentSearches}
+            className="text-[11px] font-medium px-2 py-0.5 rounded-full hover:bg-[var(--g-surface-3)] transition cursor-pointer shrink-0"
+            style={{ color: "var(--g-text-3)" }}
+          >
+            清空历史
+          </button>
+        </div>
+      )}
 
       {queryError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{queryError}</p>}
 
@@ -788,7 +942,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                     )}
                   </div>
 
-                  <div className="flex items-center space-x-2 shrink-0">
+                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
                     <button
                       type="button"
                       onClick={() => handleSpeech(result.original)}
@@ -834,6 +988,54 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                     >
                       <Star className={`h-3.5 w-3.5 ${isFavorite ? "fill-amber-400 text-amber-400" : ""}`} />
                       <span>{isFavorite ? "已收藏" : "收藏"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="search-add-glossary-btn"
+                      onClick={() => void handleAddToGlossary()}
+                      disabled={isSavingGlossary || !(result.wordDetail?.definition || result.results.some(hasUsableTranslation))}
+                      className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 ${
+                        isAddedToGlossary
+                          ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+                          : "hover:bg-[var(--g-surface-3)]"
+                      }`}
+                      style={
+                        !isAddedToGlossary
+                          ? {
+                              background: "var(--g-surface-2)",
+                              borderColor: "var(--g-hairline)",
+                              color: "var(--g-text-1)",
+                            }
+                          : undefined
+                      }
+                      title={isAddedToGlossary ? "已记入个人术语库" : "将当前词条一键记入个人术语库"}
+                    >
+                      {isAddedToGlossary ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          <span>已记入术语库</span>
+                        </>
+                      ) : (
+                        <>
+                          <BookPlus className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                          <span>+ 记入术语库</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="search-ask-ai-btn"
+                      onClick={handleAskAi}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                      style={{
+                        background: "var(--g-surface-2)",
+                        borderColor: "var(--g-hairline)",
+                        color: "var(--g-text-1)",
+                      }}
+                      title="携带当前词条与主释义前往 AI 对话深度追问"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                      <span>✨ AI 深度追问</span>
                     </button>
                     <button
                       type="button"
@@ -895,21 +1097,71 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                     <span>多通道引擎对照结果 ({result.results.length})</span>
                   </span>
                   {!result.wordDetail && (
-                    <button
-                      type="button"
-                      data-testid="search-pin-card-btn"
-                      onClick={() => void handlePinCard()}
-                      className="px-2.5 py-1 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
-                      style={{
-                        background: "var(--g-surface-2)",
-                        borderColor: "var(--g-hairline)",
-                        color: "var(--g-text-1)",
-                      }}
-                      title="将当前词卡与多源译文钉到桌面"
-                    >
-                      <Pin className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
-                      <span>贴图此词卡</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        data-testid="search-add-glossary-btn"
+                        onClick={() => void handleAddToGlossary()}
+                        disabled={isSavingGlossary || !result.results.some(hasUsableTranslation)}
+                        className={`px-2.5 py-1 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer disabled:opacity-45 ${
+                          isAddedToGlossary
+                            ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+                            : "hover:bg-[var(--g-surface-3)]"
+                        }`}
+                        style={
+                          !isAddedToGlossary
+                            ? {
+                                background: "var(--g-surface-2)",
+                                borderColor: "var(--g-hairline)",
+                                color: "var(--g-text-1)",
+                              }
+                            : undefined
+                        }
+                        title={isAddedToGlossary ? "已记入个人术语库" : "将当前词条一键记入个人术语库"}
+                      >
+                        {isAddedToGlossary ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            <span>已记入术语库</span>
+                          </>
+                        ) : (
+                          <>
+                            <BookPlus className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                            <span>+ 记入术语库</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="search-ask-ai-btn"
+                        onClick={handleAskAi}
+                        className="px-2.5 py-1 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                        style={{
+                          background: "var(--g-surface-2)",
+                          borderColor: "var(--g-hairline)",
+                          color: "var(--g-text-1)",
+                        }}
+                        title="携带当前词条与主释义前往 AI 对话深度追问"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                        <span>✨ AI 深度追问</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="search-pin-card-btn"
+                        onClick={() => void handlePinCard()}
+                        className="px-2.5 py-1 rounded-xl border text-xs font-medium flex items-center gap-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                        style={{
+                          background: "var(--g-surface-2)",
+                          borderColor: "var(--g-hairline)",
+                          color: "var(--g-text-1)",
+                        }}
+                        title="将当前词卡与多源译文钉到桌面"
+                      >
+                        <Pin className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                        <span>贴图此词卡</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 

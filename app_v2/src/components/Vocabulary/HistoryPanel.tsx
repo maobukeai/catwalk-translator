@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle, ArrowUpRight, Download, PenLine } from "lucide-react";
-import { cmdGetHistory, cmdToggleFavorite, cmdDeleteHistoryEntry, cmdDeleteHistoryEntries, cmdBatchSetFavorite, cmdClearHistory, cmdClearUnfavoritedHistory, cmdGetCaptureSessions, cmdClearCaptureSessions, cmdGetClipboardHistory, cmdClearClipboardHistory, type ClipboardHistoryEntry } from "../../services/tauri";
+import { Star, Search, Clock, Volume2, Trash2, Trash, Inbox, Play, X, Copy, Check, Camera, FileText, GraduationCap, Eye, RotateCcw, ClipboardList, CheckSquare, AlertCircle, ArrowUpRight, Download, PenLine, BarChart3, Sparkles } from "lucide-react";
+import { cmdGetHistory, cmdAddHistory, cmdToggleFavorite, cmdDeleteHistoryEntry, cmdDeleteHistoryEntries, cmdBatchSetFavorite, cmdClearHistory, cmdClearUnfavoritedHistory, cmdGetCaptureSessions, cmdClearCaptureSessions, cmdGetClipboardHistory, cmdClearClipboardHistory, type ClipboardHistoryEntry } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useAppTheme } from "../../hooks/useAppTheme";
@@ -99,6 +99,10 @@ export const HistoryPanel: React.FC = () => {
 
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [leitnerBoxFilter, setLeitnerBoxFilter] = useState<"all" | 0 | 1 | 2 | 3 | 4 | 5>("all");
+  const [clipSearchQuery, setClipSearchQuery] = useState("");
+  const [replaySearchQuery, setReplaySearchQuery] = useState("");
+  const [favoritedClipKeys, setFavoritedClipKeys] = useState<Set<string>>(new Set());
   const [visibleCount, setVisibleCount] = useState(30);
   const [visibleClipCount, setVisibleClipCount] = useState(20);
   const [visibleSessionCount, setVisibleSessionCount] = useState(10);
@@ -124,7 +128,7 @@ export const HistoryPanel: React.FC = () => {
   useEffect(() => {
     setSelectedIds(new Set());
     setVisibleCount(30);
-  }, [searchQuery, activeSubTab]);
+  }, [searchQuery, activeSubTab, leitnerBoxFilter]);
 
   // ── 划词回放：整场截图翻译会话 ────────────────────────────────────────────
   const [sessions, setSessions] = useState<CaptureSession[]>([]);
@@ -189,6 +193,54 @@ export const HistoryPanel: React.FC = () => {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportReplayMarkdown = (session: CaptureSession) => {
+    const rows = session.blocks.map(
+      (b, idx) =>
+        `| ${idx + 1} | ${escapeMdCell(b.original)} | ${escapeMdCell(b.translated || "（未翻译）")} | ${escapeMdCell(b.sourceTier || session.engine)} |`
+    );
+    const content = [
+      "# 猫步翻译 · 划词回放笔记",
+      "",
+      `> 回放时间：${session.timestamp} · 引擎：${session.engine} → ${session.targetLang} · 共 ${session.blocks.length} 个文本块`,
+      "",
+      "| # | 原文 | 译文 | 来源 |",
+      "| :--- | :--- | :--- | :--- |",
+      ...rows,
+      "",
+    ].join("\n");
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `capture_replay_${session.id}.md`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleAskAiReplay = (session: CaptureSession) => {
+    if (!session.blocks || session.blocks.length === 0) return;
+    const source = session.blocks
+      .map((b) => b.original.trim())
+      .filter(Boolean)
+      .join("\n");
+    const translation = session.blocks
+      .map((b) => (b.translated || "").trim())
+      .filter(Boolean)
+      .join("\n");
+    if (!source && !translation) return;
+    window.dispatchEvent(
+      new CustomEvent("catwalk:ask-ai", {
+        detail: {
+          source,
+          translation,
+        },
+      })
+    );
+    setReplay(null);
   };
 
   const handleCopyReplay = (session: CaptureSession) => {
@@ -317,15 +369,87 @@ export const HistoryPanel: React.FC = () => {
     clipCopyTimerRef.current = setTimeout(() => setCopiedClipIdx(null), 1600);
   };
 
+  const getClipEntryKey = (entry: ClipboardHistoryEntry) =>
+    `${entry.original.trim().toLowerCase()}|${entry.atMs}`;
+
+  const isClipEntryFavorited = (entry: ClipboardHistoryEntry) => {
+    const key = getClipEntryKey(entry);
+    if (favoritedClipKeys.has(key)) return true;
+    const normOrig = entry.original.trim().toLowerCase();
+    return history.some((h) => h.isFavorite && h.original.trim().toLowerCase() === normOrig);
+  };
+
+  const handleFavoriteClipboardEntry = async (entry: ClipboardHistoryEntry) => {
+    const key = getClipEntryKey(entry);
+    const newHist: HistoryItem = {
+      id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      original: entry.original,
+      translated: entry.translated,
+      sourceTier: entry.sourceTier || "剪贴板",
+      timestamp: new Date(entry.atMs || Date.now()).toLocaleString(),
+      isFavorite: true,
+    };
+    try {
+      await cmdAddHistory(newHist);
+      setFavoritedClipKeys((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      setHistory((prev) => {
+        const normOrig = entry.original.trim().toLowerCase();
+        const existsIdx = prev.findIndex((h) => h.original.trim().toLowerCase() === normOrig);
+        if (existsIdx >= 0) {
+          return prev.map((h, i) => (i === existsIdx ? { ...h, isFavorite: true } : h));
+        }
+        return [newHist, ...prev];
+      });
+    } catch (err) {
+      console.error("Failed to favorite clipboard entry:", err);
+    }
+  };
+
   const query = searchQuery.trim().toLowerCase();
   const filteredItems = history.filter((item) => {
     // 生词本视图：100% 严格仅展示用户主动点亮 ⭐ 收藏的生词
-    if (activeSubTab === "vocabulary" && !item.isFavorite) return false;
+    if (activeSubTab === "vocabulary") {
+      if (!item.isFavorite) return false;
+      if (leitnerBoxFilter !== "all") {
+        const itemBox = Math.min(Math.max(reviewProgress[item.id]?.box ?? 0, 0), 5);
+        if (itemBox !== leitnerBoxFilter) return false;
+      }
+    }
     if (query) {
       return item.original.toLowerCase().includes(query) || item.translated.toLowerCase().includes(query);
     }
     return true;
   });
+
+  const clipQuery = clipSearchQuery.trim().toLowerCase();
+  const filteredClipHistory = clipQuery
+    ? clipHistory.filter(
+        (e) =>
+          e.original.toLowerCase().includes(clipQuery) ||
+          e.translated.toLowerCase().includes(clipQuery) ||
+          (e.sourceTier || "").toLowerCase().includes(clipQuery)
+      )
+    : clipHistory;
+
+  const replayQuery = replaySearchQuery.trim().toLowerCase();
+  const filteredSessions = replayQuery
+    ? sessions.filter(
+        (s) =>
+          (s.engine || "").toLowerCase().includes(replayQuery) ||
+          (s.targetLang || "").toLowerCase().includes(replayQuery) ||
+          (s.timestamp || "").toLowerCase().includes(replayQuery) ||
+          s.blocks.some(
+            (b) =>
+              b.original.toLowerCase().includes(replayQuery) ||
+              (b.translated || "").toLowerCase().includes(replayQuery) ||
+              (b.sourceTier || "").toLowerCase().includes(replayQuery)
+          )
+      )
+    : sessions;
 
   /* ── 批量操作逻辑 ────────────────────────────────────────────────────────── */
   const handleToggleSelect = (id: string) => {
@@ -555,6 +679,18 @@ export const HistoryPanel: React.FC = () => {
 
   const masteredCount = Math.max(0, favoriteCount - dueCount);
   const masteredPct = favoriteCount > 0 ? Math.round((masteredCount / favoriteCount) * 100) : 0;
+
+  // Leitner 5 盒分布统计（0=新词 / 1-2=巩固中 / 3-4=熟悉 / 5=已掌握）
+  const boxCounts = [0, 0, 0, 0, 0, 0];
+  for (const item of reviewPool) {
+    const b = Math.min(Math.max(reviewProgress[item.id]?.box ?? 0, 0), 5);
+    boxCounts[b] += 1;
+  }
+  const newWordsCount = boxCounts[0];
+  const consolidatingCount = boxCounts[1] + boxCounts[2];
+  const familiarCount = boxCounts[3] + boxCounts[4];
+  const masteredBoxCount = boxCounts[5];
+  const totalForBar = Math.max(favoriteCount, 1);
 
   return (
     <div className="flex flex-col min-[720px]:flex-row items-start gap-3.5 max-w-6xl mx-auto pb-4">
@@ -809,6 +945,135 @@ export const HistoryPanel: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* 📊 Leitner 5 盒记忆掌握度看板（生词本专属） */}
+          {activeSubTab === "vocabulary" && (
+            <div
+              data-testid="vocab-mastery-dashboard"
+              className="translator-pane rounded-2xl p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <BarChart3 className="h-4 w-4" style={{ color: "var(--accent-text)" }} />
+                  <span className="text-xs font-bold">Leitner 5 盒记忆掌握度矩阵</span>
+                </div>
+                <div className="flex items-center gap-2 text-[11px] flex-wrap">
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--g-text-2)" }}>
+                    <span className="h-2 w-2 rounded-full bg-rose-400" />
+                    盒 0 新词 <strong className="tabular-nums">{newWordsCount}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--g-text-2)" }}>
+                    <span className="h-2 w-2 rounded-full bg-amber-400" />
+                    盒 1–2 巩固中 <strong className="tabular-nums">{consolidatingCount}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--g-text-2)" }}>
+                    <span className="h-2 w-2 rounded-full bg-sky-500" />
+                    盒 3–4 熟悉 <strong className="tabular-nums">{familiarCount}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--g-text-2)" }}>
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    盒 5 已掌握 <strong className="tabular-nums">{masteredBoxCount}</strong>
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold tabular-nums"
+                    style={{
+                      color: dueCount > 0 ? (isLight ? "#dc2626" : "#ff8a80") : "var(--ok)",
+                      background: dueCount > 0 ? "rgba(239, 68, 68, 0.1)" : "rgba(16, 185, 129, 0.1)",
+                    }}
+                  >
+                    今日待复习 {dueCount}
+                  </span>
+                </div>
+              </div>
+
+              {/* 可视化分段进度条 */}
+              <div
+                className="h-2 w-full rounded-full overflow-hidden flex"
+                style={{ background: "var(--g-surface-3)" }}
+                aria-label="Leitner 记忆分布进度条"
+              >
+                {favoriteCount > 0 && (
+                  <>
+                    {newWordsCount > 0 && (
+                      <div
+                        className="h-full bg-rose-400 transition-all duration-300"
+                        style={{ width: `${(newWordsCount / totalForBar) * 100}%` }}
+                        title={`盒 0 新词：${newWordsCount}`}
+                      />
+                    )}
+                    {consolidatingCount > 0 && (
+                      <div
+                        className="h-full bg-amber-400 transition-all duration-300"
+                        style={{ width: `${(consolidatingCount / totalForBar) * 100}%` }}
+                        title={`盒 1–2 巩固中：${consolidatingCount}`}
+                      />
+                    )}
+                    {familiarCount > 0 && (
+                      <div
+                        className="h-full bg-sky-500 transition-all duration-300"
+                        style={{ width: `${(familiarCount / totalForBar) * 100}%` }}
+                        title={`盒 3–4 熟悉：${familiarCount}`}
+                      />
+                    )}
+                    {masteredBoxCount > 0 && (
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-300"
+                        style={{ width: `${(masteredBoxCount / totalForBar) * 100}%` }}
+                        title={`盒 5 已掌握：${masteredBoxCount}`}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* 可点击的盒级筛选胶囊 */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="leitner-box-filter-all"
+                  aria-pressed={leitnerBoxFilter === "all"}
+                  onClick={() => setLeitnerBoxFilter("all")}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer ${
+                    leitnerBoxFilter === "all"
+                      ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs"
+                      : "hover:bg-[var(--g-surface-3)]"
+                  }`}
+                  style={
+                    leitnerBoxFilter !== "all"
+                      ? { background: "var(--g-surface-2)", borderColor: "var(--g-hairline)", color: "var(--g-text-2)" }
+                      : undefined
+                  }
+                >
+                  全部 ({favoriteCount})
+                </button>
+                {([0, 1, 2, 3, 4, 5] as const).map((boxNum) => {
+                  const active = leitnerBoxFilter === boxNum;
+                  return (
+                    <button
+                      key={boxNum}
+                      type="button"
+                      data-testid={`leitner-box-filter-${boxNum}`}
+                      aria-pressed={active}
+                      onClick={() => setLeitnerBoxFilter(boxNum)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer tabular-nums ${
+                        active
+                          ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs"
+                          : "hover:bg-[var(--g-surface-3)]"
+                      }`}
+                      style={
+                        !active
+                          ? { background: "var(--g-surface-2)", borderColor: "var(--g-hairline)", color: "var(--g-text-2)" }
+                          : undefined
+                      }
+                      title={`筛选 Leitner 盒 ${boxNum}（间隔 ${REVIEW_INTERVAL_DAYS[boxNum]} 天）`}
+                    >
+                      盒 {boxNum} ({boxCounts[boxNum]})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 圆角搜索框 + 批量管理切换 */}
           <div className="flex items-center gap-2">
@@ -1260,11 +1525,22 @@ export const HistoryPanel: React.FC = () => {
                   {activeSubTab === "vocabulary"
                     ? (favoriteCount === 0
                         ? "生词本暂无收藏。在首页翻译或查询历史中点击 ⭐ 即可加入生词本"
-                        : "生词本中未找到匹配的词条")
+                        : leitnerBoxFilter !== "all"
+                          ? `Leitner 盒 ${leitnerBoxFilter} 中暂无匹配词条`
+                          : "生词本中未找到匹配的词条")
                     : (history.length === 0
                         ? "暂无任何历史记录，去「翻译」或「查词」页进行首次翻译吧"
                         : "查询历史中未找到匹配的记录")}
                 </p>
+                {activeSubTab === "vocabulary" && leitnerBoxFilter !== "all" && favoriteCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setLeitnerBoxFilter("all")}
+                    className="lg-btn lg-btn-ghost !text-xs !px-3.5 !py-1.5 !rounded-full cursor-pointer"
+                  >
+                    查看全部生词
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -1428,7 +1704,7 @@ export const HistoryPanel: React.FC = () => {
               <ClipboardList className="h-4 w-4" style={{ color: "var(--accent-text)" }} />
               剪贴板翻译历史
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full border" style={{ color: "var(--g-text-3)", borderColor: "var(--g-border)" }}>
-                {clipHistory.length}
+                {clipQuery ? `${filteredClipHistory.length} / ${clipHistory.length}` : clipHistory.length}
               </span>
             </h3>
             {clipHistory.length > 0 && (
@@ -1444,39 +1720,102 @@ export const HistoryPanel: React.FC = () => {
             )}
           </div>
 
+          <div className="search-hero-shell relative rounded-full mb-3">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5" style={{ color: "var(--g-text-3)" }} />
+            <input
+              type="text"
+              data-testid="clipboard-history-search"
+              placeholder="搜索剪贴板原文、译文或来源..."
+              value={clipSearchQuery}
+              onChange={(e) => {
+                setClipSearchQuery(e.target.value);
+                setVisibleClipCount(20);
+              }}
+              className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 pl-9 pr-8 py-2 text-xs"
+              style={{ color: "var(--g-text-1)" }}
+            />
+            {clipSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setClipSearchQuery("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full hover:bg-[var(--g-surface-3)] cursor-pointer"
+                style={{ color: "var(--g-text-3)" }}
+                aria-label="清除搜索词"
+                title="清除搜索词"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
           {clipHistory.length === 0 ? (
             <p className="text-xs py-6 text-center" style={{ color: "var(--g-text-3)" }}>
               在设置中开启「剪贴板静默翻译」后，复制的外文会自动翻译并记录在这里
             </p>
+          ) : filteredClipHistory.length === 0 ? (
+            <p className="text-xs py-6 text-center" style={{ color: "var(--g-text-3)" }}>
+              未找到匹配「{clipSearchQuery}」的剪贴板记录
+            </p>
           ) : (
             <div className="max-h-[62vh] space-y-2 overflow-y-auto pr-1 scrollbar-thin">
-              {clipHistory.slice(0, visibleClipCount).map((entry, idx) => (
-                <div
-                  key={`${entry.atMs}_${idx}`}
-                  className="vocab-card-glass rounded-xl px-3.5 py-2.5 text-xs"
-                  data-testid="clipboard-history-item"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono truncate" style={{ color: "var(--g-text-3)" }}>{entry.original}</span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="lg-pill font-mono">
-                        {entry.sourceTier}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyClipboardEntry(idx, entry.translated)}
-                        className="rounded-full p-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
-                        style={{ color: copiedClipIdx === idx ? "var(--ok)" : "var(--g-text-3)" }}
-                        title="复制译文"
-                      >
-                        {copiedClipIdx === idx ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      </button>
+              {filteredClipHistory.slice(0, visibleClipCount).map((entry, idx) => {
+                const favAdded = isClipEntryFavorited(entry);
+                return (
+                  <div
+                    key={`${entry.atMs}_${idx}`}
+                    className="vocab-card-glass rounded-xl px-3.5 py-2.5 text-xs"
+                    data-testid="clipboard-history-item"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-mono truncate min-w-0 flex-1" style={{ color: "var(--g-text-3)" }}>{entry.original}</span>
+                      <div className="flex shrink-0 items-center gap-1.5 flex-wrap">
+                        <span className="lg-pill font-mono">
+                          {entry.sourceTier}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid={`clip-fav-btn-${idx}`}
+                          onClick={() => void handleFavoriteClipboardEntry(entry)}
+                          className={`lg-btn lg-btn-ghost !px-2 !py-0.5 !rounded-full !text-[11px] cursor-pointer ${
+                            favAdded ? "animate-star-bounce" : ""
+                          }`}
+                          style={
+                            favAdded
+                              ? { color: "var(--warn)", background: "color-mix(in srgb, var(--warn) 14%, transparent)" }
+                              : { color: "var(--g-text-2)" }
+                          }
+                          title={favAdded ? "已加入生词本" : "加入生词本"}
+                        >
+                          <Star className={`h-3 w-3 ${favAdded ? "fill-current" : ""}`} />
+                          <span>{favAdded ? "已加入" : "加入生词本"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`clip-open-translator-btn-${idx}`}
+                          onClick={() => handleOpenInTranslator(entry.original)}
+                          className="lg-btn lg-btn-ghost !px-2 !py-0.5 !rounded-full !text-[11px] cursor-pointer"
+                          style={{ color: "var(--accent-text)" }}
+                          title="送回翻译台深度翻译"
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                          <span>送回翻译台</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyClipboardEntry(idx, entry.translated)}
+                          className="rounded-full p-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
+                          style={{ color: copiedClipIdx === idx ? "var(--ok)" : "var(--g-text-3)" }}
+                          title="复制译文"
+                        >
+                          {copiedClipIdx === idx ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        </button>
+                      </div>
                     </div>
+                    <div className="mt-1 font-bold text-[13px] truncate" style={{ color: isLight ? "#059669" : "#34d399" }}>{entry.translated}</div>
                   </div>
-                  <div className="mt-1 font-bold text-[13px] truncate" style={{ color: isLight ? "#059669" : "#34d399" }}>{entry.translated}</div>
-                </div>
-              ))}
-              {clipHistory.length > visibleClipCount && (
+                );
+              })}
+              {filteredClipHistory.length > visibleClipCount && (
                 <div className="text-center pt-1">
                   <button
                     type="button"
@@ -1484,7 +1823,7 @@ export const HistoryPanel: React.FC = () => {
                     className="text-[11px] font-medium px-3 py-1 rounded-full hover:bg-[var(--g-surface-2)] transition cursor-pointer"
                     style={{ color: "var(--g-text-3)" }}
                   >
-                    查看更多剪贴板记录 (还有 {clipHistory.length - visibleClipCount} 条)
+                    查看更多剪贴板记录 (还有 {filteredClipHistory.length - visibleClipCount} 条)
                   </button>
                 </div>
               )}
@@ -1501,7 +1840,11 @@ export const HistoryPanel: React.FC = () => {
               <Camera className="h-5 w-5" style={{ color: "var(--accent-text)" }} />
               <h3 className="text-sm font-bold">划词回放</h3>
               <span className="text-[11px]" style={{ color: "var(--g-text-2)" }}>
-                {sessions.length > 0 ? `${sessions.length} 场截图翻译可重看` : "使用划词翻译后会自动保存整场会话"}
+                {sessions.length > 0
+                  ? replayQuery
+                    ? `匹配 ${filteredSessions.length} / ${sessions.length} 场截图翻译`
+                    : `${sessions.length} 场截图翻译可重看`
+                  : "使用划词翻译后会自动保存整场会话"}
               </span>
             </div>
             {sessions.length > 0 && (
@@ -1512,16 +1855,50 @@ export const HistoryPanel: React.FC = () => {
             )}
           </div>
 
+          <div className="search-hero-shell relative rounded-full mt-3">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5" style={{ color: "var(--g-text-3)" }} />
+            <input
+              type="text"
+              data-testid="replay-session-search"
+              placeholder="搜索回放原文、译文或引擎..."
+              value={replaySearchQuery}
+              onChange={(e) => {
+                setReplaySearchQuery(e.target.value);
+                setVisibleSessionCount(10);
+              }}
+              className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 pl-9 pr-8 py-2 text-xs"
+              style={{ color: "var(--g-text-1)" }}
+            />
+            {replaySearchQuery && (
+              <button
+                type="button"
+                onClick={() => setReplaySearchQuery("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full hover:bg-[var(--g-surface-3)] cursor-pointer"
+                style={{ color: "var(--g-text-3)" }}
+                aria-label="清除搜索词"
+                title="清除搜索词"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
           {sessions.length === 0 ? (
             <div className="flex flex-col items-center py-8 text-xs space-y-2" style={{ color: "var(--g-text-3)" }}>
               <Play className="h-8 w-8 opacity-50" />
               <p>按 {settings.hotkey || "F4"} 截图划词后，这里会出现可回放的翻译现场</p>
             </div>
+          ) : filteredSessions.length === 0 ? (
+            <div className="flex flex-col items-center py-8 text-xs space-y-2" style={{ color: "var(--g-text-3)" }}>
+              <Inbox className="h-8 w-8 opacity-50" />
+              <p>未找到匹配「{replaySearchQuery}」的截图回放会话</p>
+            </div>
           ) : (
             <div className="space-y-2 pt-3">
-              {sessions.slice(0, visibleSessionCount).map((session) => (
+              {filteredSessions.slice(0, visibleSessionCount).map((session) => (
                 <div
                   key={session.id}
+                  data-testid={`replay-session-card-${session.id}`}
                   className="vocab-card-glass rounded-2xl flex items-center justify-between gap-3 p-3 cursor-pointer transition group"
                   onClick={() => setReplay(session)}
                 >
@@ -1549,7 +1926,7 @@ export const HistoryPanel: React.FC = () => {
                   </span>
                 </div>
               ))}
-              {sessions.length > visibleSessionCount && (
+              {filteredSessions.length > visibleSessionCount && (
                 <div className="text-center pt-1">
                   <button
                     type="button"
@@ -1557,7 +1934,7 @@ export const HistoryPanel: React.FC = () => {
                     className="text-[11px] font-medium px-3 py-1 rounded-full hover:bg-[var(--g-surface-2)] transition cursor-pointer"
                     style={{ color: "var(--g-text-3)" }}
                   >
-                    查看更多回放记录 (还有 {sessions.length - visibleSessionCount} 场)
+                    查看更多回放记录 (还有 {filteredSessions.length - visibleSessionCount} 场)
                   </button>
                 </div>
               )}
@@ -1579,7 +1956,7 @@ export const HistoryPanel: React.FC = () => {
             style={{ color: 'var(--g-text-1)' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b sticky top-0 z-10 backdrop-blur-xl" style={{ borderColor: "var(--g-hairline)", background: "var(--g-surface-2)" }}>
+            <div className="flex items-center justify-between gap-2 flex-wrap px-5 py-3.5 border-b sticky top-0 z-10 backdrop-blur-xl" style={{ borderColor: "var(--g-hairline)", background: "var(--g-surface-2)" }}>
               <div className="flex items-center gap-2.5">
                 <Play className="h-4 w-4" style={{ color: "var(--accent-text)" }} />
                 <span className="text-sm font-bold">
@@ -1589,7 +1966,7 @@ export const HistoryPanel: React.FC = () => {
                   {replay.engine} → {replay.targetLang}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <button type="button" onClick={() => handleCopyReplay(replay)} className="lg-btn lg-btn-primary !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer">
                   {replayCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   <span>{replayCopied ? '已复制' : '复制全部'}</span>
@@ -1597,6 +1974,27 @@ export const HistoryPanel: React.FC = () => {
                 <button type="button" onClick={() => handleExportReplay(replay)} className="lg-btn !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer">
                   <FileText className="h-3.5 w-3.5" />
                   <span>导出 TXT</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="replay-export-md-btn"
+                  onClick={() => handleExportReplayMarkdown(replay)}
+                  className="lg-btn !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer"
+                  title="将整场截图回放导出为双语对照 Markdown 表格"
+                >
+                  <Download className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                  <span>导出 Markdown</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="replay-ask-ai-btn"
+                  onClick={() => handleAskAiReplay(replay)}
+                  disabled={replay.blocks.length === 0}
+                  className="lg-btn !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer disabled:opacity-40"
+                  title="将整场截图文本块拼接并送入 AI 对话助手追问"
+                >
+                  <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent-text)" }} />
+                  <span>AI 追问整场</span>
                 </button>
                 <button
                   type="button"
