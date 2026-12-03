@@ -10,7 +10,8 @@ import { OcrModelGuideModal } from "./components/OcrModelGuideModal";
 import { ClipboardToast, type ClipboardPayload } from "./components/ClipboardToast";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { UpdateModal } from "./components/UpdateModal";
-import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdHideMainWindow, cmdOpenQuickWindow, cmdCheckAppUpdate } from "./services/tauri";
+import { WindowResizeHandles } from "./components/Common/WindowResizeHandles";
+import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdHideMainWindow, cmdShowMainWindow, cmdOpenQuickWindow, cmdCheckAppUpdate } from "./services/tauri";
 import type { UpdateInfo } from "./services/types";
 import { matchesHotkey } from "./services/hotkeys";
 import { useSettingsStore } from "./stores/useSettingsStore";
@@ -264,7 +265,7 @@ function App() {
   // 依赖数组只登记 handler 实际读取的快捷键标量，避免 settings 任意字段
   // 变化（如拖动模糊滑杆）都重挂 window 级监听器。
   const captureHotkeyEnabled = settings.captureHotkeyEnabled ?? true;
-  const captureHotkey = settings.hotkey || 'F4';
+  const captureHotkey = settings.hotkey?.trim() || 'F4';
   const spotlightHotkeyEnabled = settings.spotlightHotkeyEnabled ?? false;
   const spotlightHotkey = settings.spotlightHotkey || 'Alt+Space';
   const clipboardHotkeyEnabled = settings.clipboardHotkeyEnabled ?? false;
@@ -281,15 +282,50 @@ function App() {
 
       // ? / F1 唤出快捷键速查表（输入控件聚焦时让位给文本输入）
       const target = e.target as HTMLElement | null;
-      const typing = !!target?.closest('input, textarea, select, [contenteditable="true"]');
+      const typing =
+        !!target &&
+        typeof target.closest === 'function' &&
+        !!target.closest('input, textarea, select, [contenteditable="true"]');
       if ((e.key === '?' || e.key === 'F1') && !typing && !isCheatSheetOpen) {
         e.preventDefault();
         setIsCheatSheetOpen(true);
         return;
       }
 
-      // Capture Overlay hotkey (F4 or configured hotkey)
-      if (captureHotkeyEnabled && (matchesHotkey(e, captureHotkey) || matchesHotkey(e, 'F4'))) {
+      // 主窗口内置桌面快捷键：Ctrl/Cmd+K 切换 Spotlight，Ctrl/Cmd+, 打开设置
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        const lowerKey = e.key.toLowerCase();
+        if (lowerKey === 'k') {
+          e.preventDefault();
+          triggerSpotlight();
+          return;
+        }
+        if (e.key === ',') {
+          e.preventDefault();
+          handleTabChange('settings');
+          return;
+        }
+      }
+
+      // 非输入态 Alt+1..5 快速切换主导航页签
+      if (!typing && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const altTabMap: Record<string, AppTab> = {
+          '1': 'translate',
+          '2': 'search',
+          '3': 'ai',
+          '4': 'vocabulary',
+          '5': 'settings',
+        };
+        const targetTab = altTabMap[e.key];
+        if (targetTab) {
+          e.preventDefault();
+          handleTabChange(targetTab);
+          return;
+        }
+      }
+
+      // Capture Overlay hotkey (strictly matches configured captureHotkey, defaults to F4)
+      if (captureHotkeyEnabled && matchesHotkey(e, captureHotkey)) {
         e.preventDefault();
         triggerCapture();
         return;
@@ -328,22 +364,65 @@ function App() {
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [captureHotkeyEnabled, captureHotkey, spotlightHotkeyEnabled, spotlightHotkey, clipboardHotkeyEnabled, clipboardHotkey, quickWindowHotkeyEnabled, quickWindowHotkey, isCheatSheetOpen, triggerClipboard, triggerCapture, triggerSpotlight]);
+  }, [captureHotkeyEnabled, captureHotkey, spotlightHotkeyEnabled, spotlightHotkey, clipboardHotkeyEnabled, clipboardHotkey, quickWindowHotkeyEnabled, quickWindowHotkey, isCheatSheetOpen, triggerClipboard, triggerCapture, triggerSpotlight, handleTabChange]);
 
   // OS-level Tauri global shortcut and DOM CustomEvent listeners (dual insurance for wakeup from tray/sleep)
   useEffect(() => {
-    // 1. Direct DOM event listeners (fired directly from Rust window.eval for instant unthrottled dispatch)
+    const VALID_TABS: ReadonlySet<string> = new Set([
+      'translate',
+      'search',
+      'ai',
+      'vocabulary',
+      'settings',
+      'about',
+    ]);
+
+    // 1. Direct DOM event listeners (fired directly from Rust window.eval or cross-component bus)
     const onDomCapture = () => triggerCapture();
     const onDomSpotlight = () => triggerSpotlight();
     const onDomClipboard = () => triggerClipboard();
     const onDomHover = () => triggerHover();
     const onDomQuickWindow = () => void cmdOpenQuickWindow();
+    const onDomRequestCloseConfirm = () => setIsCloseConfirmOpen(true);
+    const onDomNavigateTab = (e: Event) => {
+      const tab = (e as CustomEvent<string>).detail;
+      if (typeof tab === 'string' && VALID_TABS.has(tab)) {
+        handleTabChange(tab as AppTab);
+      }
+    };
+    const onOpenInTranslator = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string }>).detail;
+      if (detail && typeof detail.text === 'string') {
+        const text = detail.text;
+        setTransferred((t) => ({ text, seq: t.seq + 1 }));
+        handleTabChange('translate');
+        if (isTauri()) {
+          void cmdShowMainWindow().catch(() => {});
+        }
+      }
+    };
+    const onAskAi = (e: Event) => {
+      const detail = (e as CustomEvent<{ source?: string; translation?: string }>).detail;
+      if (detail && typeof detail.source === 'string') {
+        try {
+          sessionStorage.setItem('catwalk_pending_ai_context', JSON.stringify(detail));
+        } catch {
+          /* ignore sessionStorage write failures */
+        }
+        handleTabChange('ai');
+        window.dispatchEvent(new CustomEvent('catwalk:ai-context-ready', { detail }));
+      }
+    };
 
     window.addEventListener('trigger-capture', onDomCapture);
     window.addEventListener('trigger-spotlight', onDomSpotlight);
     window.addEventListener('trigger-clipboard', onDomClipboard);
     window.addEventListener('trigger-hover', onDomHover);
     window.addEventListener('trigger-quick-window', onDomQuickWindow);
+    window.addEventListener('request-close-confirm', onDomRequestCloseConfirm);
+    window.addEventListener('navigate-tab', onDomNavigateTab);
+    window.addEventListener('catwalk:open-in-translator', onOpenInTranslator);
+    window.addEventListener('catwalk:ask-ai', onAskAi);
 
     // 2. Tauri event listeners
     // listen() 异步 resolve；若 effect 在 resolve 前被清理（StrictMode 双挂载必现），
@@ -363,6 +442,15 @@ function App() {
         listen('trigger-spotlight', () => triggerSpotlight()).then(trackUnlisten);
         listen('trigger-clipboard', () => triggerClipboard()).then(trackUnlisten);
         listen('trigger-hover', () => triggerHover()).then(trackUnlisten);
+        listen<string>('navigate-tab', (event) => {
+          const tab = event.payload;
+          if (typeof tab === 'string' && VALID_TABS.has(tab)) {
+            handleTabChange(tab as AppTab);
+          }
+        }).then(trackUnlisten);
+        listen('request-close-confirm', () => {
+          setIsCloseConfirmOpen(true);
+        }).then(trackUnlisten);
 
         // Passive clipboard watch: Rust translated a freshly copied text.
         // Suppressed while the capture overlay is open (its own copy actions
@@ -389,9 +477,13 @@ function App() {
       window.removeEventListener('trigger-clipboard', onDomClipboard);
       window.removeEventListener('trigger-hover', onDomHover);
       window.removeEventListener('trigger-quick-window', onDomQuickWindow);
+      window.removeEventListener('request-close-confirm', onDomRequestCloseConfirm);
+      window.removeEventListener('navigate-tab', onDomNavigateTab);
+      window.removeEventListener('catwalk:open-in-translator', onOpenInTranslator);
+      window.removeEventListener('catwalk:ask-ai', onAskAi);
       unlistens.forEach((u) => u());
     };
-  }, [triggerCapture, triggerSpotlight, triggerClipboard, triggerHover]);
+  }, [triggerCapture, triggerSpotlight, triggerClipboard, triggerHover, handleTabChange]);
 
   const appearance = settings.appearance || {
     theme: 'system',
@@ -407,6 +499,8 @@ function App() {
 
   const blurEnabled = appearance.enableBlur ?? true;
   const blurPx = Math.max(0, Math.min(40, appearance.blurAmount ?? 24));
+  const enableTransparency = appearance.enableTransparency ?? true;
+  const opacityPct = Math.max(40, Math.min(100, appearance.windowOpacity ?? 85));
   // 磨砂开关关闭才切为不透明纯色；开启磨砂但滑到 0px 时为「清晰透视」半透明态
   const isSolid = !blurEnabled;
   const isClearGlass = blurEnabled && blurPx === 0;
@@ -433,14 +527,29 @@ function App() {
     : 'none';
 
   // Dynamic style calculation for realistic Frosted Glass / Clear Translucency / Solid
-  // 底色透明度随 0~40px 连续变化，避免遮盖 Windows DWM 亚克力或使浅色页变成死白纸
+  // 底色透明度随 0~40px 磨砂强度与 40~100% 不透明度平滑联动（85% 与既有默认通透感一致）
+  const baseGlassAlpha = isClearGlass
+    ? (isLight ? 0.22 : 0.24)
+    : (isLight ? 0.22 + frostRatio * 0.44 : 0.26 + frostRatio * 0.46);
+  const maxGlassAlpha = isLight ? 0.94 : 0.95;
+  const effectiveGlassAlpha = !enableTransparency
+    ? maxGlassAlpha
+    : opacityPct <= 85
+    ? (() => {
+        const minAlpha = Math.max(0.08, baseGlassAlpha * 0.35);
+        const ratio = (opacityPct - 40) / 45;
+        return minAlpha + (baseGlassAlpha - minAlpha) * ratio;
+      })()
+    : (() => {
+        const ratio = (opacityPct - 85) / 15;
+        return baseGlassAlpha + (maxGlassAlpha - baseGlassAlpha) * ratio;
+      })();
+
   const windowBgColor = isSolid
     ? (isLight ? '#f8fafc' : '#0f1015')
-    : isClearGlass
-    ? (isLight ? 'rgba(255, 255, 255, 0.22)' : 'rgba(15, 20, 34, 0.24)')
     : (isLight
-        ? `rgba(255, 255, 255, ${(0.22 + frostRatio * 0.44).toFixed(3)})`
-        : `rgba(15, 20, 34, ${(0.26 + frostRatio * 0.46).toFixed(3)})`);
+        ? `rgba(255, 255, 255, ${effectiveGlassAlpha.toFixed(3)})`
+        : `rgba(15, 20, 34, ${effectiveGlassAlpha.toFixed(3)})`);
 
   const dynamicBgStyle: React.CSSProperties = isOverlayOpen
     ? {
@@ -535,6 +644,9 @@ function App() {
         />
       )}
 
+      {/* 无边框透明主窗 8 向缩放热区 */}
+      <WindowResizeHandles enabled={isFloatingWindow} />
+
       {/* Hide the chrome during capture without destroying form/chat/settings
           state. Cancelling a screenshot must preserve the user's input. */}
       <div className={isOverlayOpen ? 'hidden' : 'contents'} aria-hidden={isOverlayOpen || undefined}>
@@ -547,6 +659,14 @@ function App() {
             onOpenQuickWindow={handleOpenQuickWindow}
             quickWindowHotkey={quickWindowHotkey}
             isMaximized={isMaximized}
+            alwaysOnTop={settings.alwaysOnTop ?? false}
+            onToggleAlwaysOnTop={() =>
+              useSettingsStore
+                .getState()
+                .setAlwaysOnTop(!(useSettingsStore.getState().settings.alwaysOnTop ?? false))
+            }
+            ocrEngineSetting={settings.ocrEngine}
+            onClickOcrStatus={goDownloadOcrModels}
             onToggleMaximize={() => {
               if (isTauri()) {
                 import('@tauri-apps/api/window').then(({ getCurrentWindow }) => {

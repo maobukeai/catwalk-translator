@@ -73,8 +73,12 @@ const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
   },
   {
     id: 'help',
-    title: '帮助指引',
+    title: '主窗口与帮助指引',
     items: [
+      { label: 'Spotlight 查词', keys: ['Ctrl', 'K'] },
+      { label: '打开系统设置', keys: ['Ctrl', ','] },
+      { label: '立即重译', keys: ['Ctrl', 'Enter'] },
+      { label: '互换语种', keys: ['Ctrl', 'Shift', 'S'] },
       { label: '?/F1速查', keys: ['?', 'F1'] },
       { label: '选区旁放大镜自动跟随光标', keys: ['自动'] },
     ],

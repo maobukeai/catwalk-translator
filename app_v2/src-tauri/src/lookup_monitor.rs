@@ -577,7 +577,7 @@ fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
-                .shadow(true)
+                .shadow(false)
                 .inner_size(POPUP_WIDTH, height)
                 .visible(false)
                 .build()
@@ -595,9 +595,13 @@ fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
         }
     };
 
-    let _ = win.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height));
     if let Some((x, y)) = cursor_pos() {
         position_popup(&win, x, y, POPUP_WIDTH, height);
+        let scale = monitor_dpi_scale(x, y).unwrap_or(1.0);
+        let (phys_w, phys_h) = compute_popup_physical_size(POPUP_WIDTH, height, scale);
+        let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+    } else {
+        let _ = win.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height));
     }
     let _ = tauri::Emitter::emit_to(
         &win,
@@ -609,12 +613,25 @@ fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
     let _ = win.show();
 }
 
+/// 按目标显示器 DPI 缩放换算弹窗物理像素尺寸（用于跨 DPI 副屏精准定尺寸）。
+fn compute_popup_physical_size(logical_w: f64, logical_h: f64, scale: f64) -> (u32, u32) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let w = (logical_w * safe_scale).round().max(1.0) as u32;
+    let h = (logical_h * safe_scale).round().max(1.0) as u32;
+    (w, h)
+}
+
 /// 光标右下偏移 12px 放置,超出显示器工作区则翻转到左/上。
 fn position_popup(win: &tauri::WebviewWindow, cx: i32, cy: i32, logical_w: f64, logical_h: f64) {
     let (work_x, work_y, work_w, work_h) = monitor_work_area(cx, cy);
     let scale = monitor_dpi_scale(cx, cy).unwrap_or(1.0);
-    let w = (logical_w * scale) as i32;
-    let h = (logical_h * scale) as i32;
+    let (pw, ph) = compute_popup_physical_size(logical_w, logical_h, scale);
+    let w = pw as i32;
+    let h = ph as i32;
     let offset = 12;
 
     let mut px = cx + offset;
@@ -831,5 +848,14 @@ mod tests {
         assert!(!h.feed(true, false, 600, 500));
         h.stationary_since = Some(Instant::now() - Duration::from_millis(400));
         assert!(h.feed(true, false, 600, 500));
+    }
+
+    #[test]
+    fn compute_popup_physical_size_scales_across_dpi() {
+        assert_eq!(compute_popup_physical_size(400.0, 190.0, 1.0), (400, 190));
+        assert_eq!(compute_popup_physical_size(400.0, 190.0, 1.25), (500, 238));
+        assert_eq!(compute_popup_physical_size(400.0, 270.0, 1.5), (600, 405));
+        assert_eq!(compute_popup_physical_size(400.0, 270.0, 2.0), (800, 540));
+        assert_eq!(compute_popup_physical_size(400.0, 190.0, 0.0), (400, 190));
     }
 }

@@ -9,7 +9,7 @@ use crate::models::{
 use crate::reconstruction::{LineClusterer, WordMerger};
 use crate::commands::{glass_enabled_for_settings, is_dark_for_settings};
 use crate::sampler::ColorSampler;
-use tauri::State;
+use tauri::{Manager, State};
 
 static CAPTURE_TARGET_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
@@ -1379,6 +1379,7 @@ pub async fn cmd_reset_window_size(window: tauri::WebviewWindow) -> Result<(), S
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     clear_saved_main_geometry();
+    crate::window_state::clear_main_window_geometry(window.app_handle());
     Ok(())
 }
 
