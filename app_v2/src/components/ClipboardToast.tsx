@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Copy, Check, X, Sparkles, ClipboardCheck, Star, ArrowUpRight } from 'lucide-react';
+import { Copy, Check, X, Sparkles, ClipboardCheck, Star, ArrowUpRight, Pin, Volume2 } from 'lucide-react';
 import { useAppTheme } from '../hooks/useAppTheme';
-import { cmdAddHistory } from '../services/tauri';
-import type { HistoryItem } from '../services/types';
+import { cmdAddHistory, cmdOpenPin } from '../services/tauri';
+import { speakText } from '../services/tts';
+import { detectSpeechLang } from '../services/langDetect';
+import type { HistoryItem, PinPayload } from '../services/types';
 
 export interface ClipboardPayload {
   id: string;
@@ -27,6 +29,7 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
   const [copied, setCopied] = useState(false);
   const [favorited, setFavorited] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const { isLight } = useAppTheme();
 
@@ -48,6 +51,7 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
       setCopied(false);
       setFavorited(false);
       setFavoriteBusy(false);
+      setPinBusy(false);
       setIsHovered(false);
       closeTimerRef.current = setTimeout(() => {
         onCloseRef.current();
@@ -134,6 +138,43 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
     onCloseRef.current();
   };
 
+  const handlePin = () => {
+    if (pinBusy) return;
+    setPinBusy(true);
+    void (async () => {
+      try {
+        const pinPayload: PinPayload = {
+          id: `pin_clip_${Date.now()}`,
+          title: '剪贴板贴图',
+          blocks: [
+            {
+              original: payload.original,
+              translated: payload.translated,
+              sourceTier: payload.sourceTier || '剪贴板速译',
+            },
+          ],
+          x: 120,
+          y: 120,
+          width: 440,
+          height: 300,
+        };
+        await cmdOpenPin(pinPayload);
+        clearCloseTimer();
+        onCloseRef.current();
+      } catch (err) {
+        console.warn('ClipboardToast pin failed:', err);
+      } finally {
+        setPinBusy(false);
+      }
+    })();
+  };
+
+  const handleSpeak = () => {
+    const text = payload.original?.trim() || payload.translated?.trim();
+    if (!text) return;
+    speakText(text, { lang: detectSpeechLang(text) });
+  };
+
   return (
     <div className="fixed bottom-6 right-6 z-[350] max-w-sm w-full">
       <div
@@ -211,6 +252,35 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
               {payload.translated}
             </p>
             <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="clipboard-tts-btn"
+                aria-label="朗读"
+                onClick={handleSpeak}
+                className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                  isLight
+                    ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-600 hover:text-[var(--accent-text)] shadow-2xs'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-200 hover:text-[var(--accent-text)]'
+                }`}
+                title="朗读原文"
+              >
+                <Volume2 className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                data-testid="clipboard-pin-btn"
+                aria-label="固定贴图"
+                disabled={pinBusy}
+                onClick={handlePin}
+                className={`p-1.5 rounded-full border text-[10px] flex items-center cursor-pointer shrink-0 transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
+                  isLight
+                    ? 'bg-white/85 hover:bg-white border-slate-200/80 text-slate-600 hover:text-[var(--accent-text)] shadow-2xs'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-zinc-200 hover:text-[var(--accent-text)]'
+                }`}
+                title="固定为桌面贴图"
+              >
+                <Pin className="h-3 w-3" />
+              </button>
               <button
                 type="button"
                 data-testid="clipboard-favorite-btn"

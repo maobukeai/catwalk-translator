@@ -9,6 +9,7 @@ import {
   Clipboard,
   Keyboard,
   Zap,
+  Command,
 } from "lucide-react";
 import { useSettingsStore } from "../stores/useSettingsStore";
 
@@ -21,6 +22,7 @@ interface DockProps {
   onTriggerClipboard: () => void;
   onTriggerSpotlight: () => void;
   onOpenCheatSheet: () => void;
+  onOpenCommandPalette?: () => void;
   hotkey?: string;
 }
 
@@ -34,6 +36,7 @@ const DOCK_ITEMS: { id: AppTab; label: string; icon: React.ElementType }[] = [
 
 /** 右键快捷菜单动作 */
 const CONTEXT_ACTIONS = [
+  { id: "command-palette", label: "全局命令面板", icon: Command },
   { id: "capture", label: "截图翻译", icon: Camera },
   { id: "clipboard", label: "剪贴板翻译", icon: Clipboard },
   { id: "spotlight", label: "Spotlight 查词", icon: Zap },
@@ -47,6 +50,7 @@ export const Dock: React.FC<DockProps> = ({
   onTriggerClipboard,
   onTriggerSpotlight,
   onOpenCheatSheet,
+  onOpenCommandPalette,
   hotkey = "F4",
 }) => {
   const { settings } = useSettingsStore();
@@ -75,7 +79,8 @@ export const Dock: React.FC<DockProps> = ({
 
   const handleContextAction = (id: typeof CONTEXT_ACTIONS[number]["id"]) => {
     setMenuOpen(false);
-    if (id === "capture") onTriggerCapture();
+    if (id === "command-palette") onOpenCommandPalette?.();
+    else if (id === "capture") onTriggerCapture();
     else if (id === "clipboard") onTriggerClipboard();
     else if (id === "spotlight") onTriggerSpotlight();
     else if (id === "cheatsheet") onOpenCheatSheet();

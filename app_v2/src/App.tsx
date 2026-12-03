@@ -5,6 +5,7 @@ import { DualPaneTranslator } from "./components/MainWindow/DualPaneTranslator";
 import { CaptureOverlay } from "./components/Overlay/CaptureOverlay";
 import { CheatSheetModal } from "./components/Overlay/CheatSheetModal";
 import { SpotlightModal } from "./components/SpotlightModal";
+import { CommandPaletteModal, type SettingsCategoryKey } from "./components/CommandPaletteModal";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { OcrModelGuideModal } from "./components/OcrModelGuideModal";
 import { ClipboardToast, type ClipboardPayload } from "./components/ClipboardToast";
@@ -44,6 +45,10 @@ function App() {
     const prevTab = activeTabRef.current;
     if (prevTab === nextTab) return;
     if (mainRef.current) mainRef.current.scrollTop = 0;
+    if (nextTab !== "settings") {
+      setSettingsInitialCategory(undefined);
+      setSettingsFocusOcr(false);
+    }
     setNavDirection(TAB_ORDER[nextTab] >= TAB_ORDER[prevTab] ? "right" : "left");
     setActiveTab(nextTab);
   }, []);
@@ -51,6 +56,7 @@ function App() {
   const [triggerToast, setTriggerToast] = useState<string | null>(null);
   const [isOverlayOpen, setIsOverlayOpen] = useState(false);
   const [isSpotlightOpen, setIsSpotlightOpen] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isCheatSheetOpen, setIsCheatSheetOpen] = useState(false);
   // 首次使用引导:localStorage 记忆只展示一次;设置页可发 open-onboarding 重看
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
@@ -76,12 +82,14 @@ function App() {
     setIsOnboardingOpen(false);
   };
   const [isCloseConfirmOpen, setIsCloseConfirmOpen] = useState(false);
-  // OCR 模型引导弹窗 → 设置页跳转目标（切到「专业词库」页并定位到模型卡片）
-  const [settingsInitialCategory, setSettingsInitialCategory] = useState<'appearance' | 'hotkey' | 'online' | 'dicts' | 'preference' | 'backup' | undefined>(undefined);
+  // 设置页子分类直达（含专属术语库 glossary、OCR 模型引导弹窗「去下载」及全局命令面板跳转）
+  const [settingsInitialCategory, setSettingsInitialCategory] = useState<SettingsCategoryKey | undefined>(undefined);
   const [settingsFocusOcr, setSettingsFocusOcr] = useState(false);
+  const [settingsNavSeq, setSettingsNavSeq] = useState(0);
   const goDownloadOcrModels = () => {
     setSettingsInitialCategory('dicts');
     setSettingsFocusOcr(true);
+    setSettingsNavSeq((n) => n + 1);
     handleTabChange('settings');
   };
   const [clipboardPayload, setClipboardPayload] = useState<ClipboardPayload | null>(null);
@@ -292,6 +300,18 @@ function App() {
         return;
       }
 
+      // 全局命令面板：Ctrl/Cmd+Shift+P（任意焦点）或非输入态 F2
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === 'F2' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
       // 主窗口内置桌面快捷键：Ctrl/Cmd+K 切换 Spotlight，Ctrl/Cmd+, 打开设置
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
         const lowerKey = e.key.toLowerCase();
@@ -414,6 +434,25 @@ function App() {
       }
     };
 
+    const VALID_SETTINGS_CATEGORIES: ReadonlySet<string> = new Set([
+      'appearance',
+      'hotkey',
+      'online',
+      'glossary',
+      'dicts',
+      'preference',
+      'backup',
+    ]);
+    const onOpenSettingsCategory = (e: Event) => {
+      const detail = (e as CustomEvent<{ category?: string; focusOcr?: boolean }>).detail;
+      if (detail && typeof detail.category === 'string' && VALID_SETTINGS_CATEGORIES.has(detail.category)) {
+        setSettingsInitialCategory(detail.category as SettingsCategoryKey);
+        setSettingsFocusOcr(Boolean(detail.focusOcr));
+        setSettingsNavSeq((n) => n + 1);
+        handleTabChange('settings');
+      }
+    };
+
     window.addEventListener('trigger-capture', onDomCapture);
     window.addEventListener('trigger-spotlight', onDomSpotlight);
     window.addEventListener('trigger-clipboard', onDomClipboard);
@@ -423,6 +462,7 @@ function App() {
     window.addEventListener('navigate-tab', onDomNavigateTab);
     window.addEventListener('catwalk:open-in-translator', onOpenInTranslator);
     window.addEventListener('catwalk:ask-ai', onAskAi);
+    window.addEventListener('catwalk:open-settings-category', onOpenSettingsCategory);
 
     // 2. Tauri event listeners
     // listen() 异步 resolve；若 effect 在 resolve 前被清理（StrictMode 双挂载必现），
@@ -481,6 +521,7 @@ function App() {
       window.removeEventListener('navigate-tab', onDomNavigateTab);
       window.removeEventListener('catwalk:open-in-translator', onOpenInTranslator);
       window.removeEventListener('catwalk:ask-ai', onAskAi);
+      window.removeEventListener('catwalk:open-settings-category', onOpenSettingsCategory);
       unlistens.forEach((u) => u());
     };
   }, [triggerCapture, triggerSpotlight, triggerClipboard, triggerHover, handleTabChange]);
@@ -654,6 +695,7 @@ function App() {
             onTriggerCapture={() => setIsOverlayOpen(true)}
             hotkey={settings.hotkey || "F4"}
             onQuickSearch={() => setIsSpotlightOpen((v) => !v)}
+            onOpenCommandPalette={() => setIsCommandPaletteOpen((v) => !v)}
             onOpenAbout={() => handleTabChange("about")}
             onRequestClose={handleRequestClose}
             onOpenQuickWindow={handleOpenQuickWindow}
@@ -724,6 +766,7 @@ function App() {
                   )}
                   {activeTab === "settings" && (
                     <SettingsDashboard
+                      key={`settings-${settingsNavSeq}`}
                       initialCategory={settingsInitialCategory}
                       focusOcrModels={settingsFocusOcr}
                       onInitialApplied={() => {
@@ -758,6 +801,7 @@ function App() {
                 onTriggerClipboard={handleTriggerClipboard}
                 onTriggerSpotlight={() => setIsSpotlightOpen(true)}
                 onOpenCheatSheet={() => setIsCheatSheetOpen(true)}
+                onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
                 hotkey={settings.hotkey || "F4"}
               />
             </div>
@@ -789,6 +833,20 @@ function App() {
         isOpen={isSpotlightOpen}
         onClose={() => setIsSpotlightOpen(false)}
         settings={settings}
+      />
+
+      {/* 全局命令面板（Ctrl+Shift+P / F2 唤出） */}
+      <CommandPaletteModal
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        settings={settings}
+        onNavigateTab={handleTabChange}
+        onTriggerCapture={triggerCapture}
+        onTriggerHover={triggerHover}
+        onTriggerSpotlight={triggerSpotlight}
+        onTriggerClipboard={triggerClipboard}
+        onOpenQuickWindow={handleOpenQuickWindow}
+        onOpenCheatSheet={() => setIsCheatSheetOpen(true)}
       />
 
       {/* 全局快捷键速查表（? / F1 唤出） */}
