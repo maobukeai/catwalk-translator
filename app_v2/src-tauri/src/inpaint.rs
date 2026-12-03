@@ -75,7 +75,7 @@ pub fn sample_text_color(bmp: &[u8], full_w: u32, full_h: u32, bbox: BoundingBox
     };
     let bg_lum = crate::sampler::ColorSampler::calc_perceived_brightness(bg[0], bg[1], bg[2]);
 
-    let mut ink: Vec<[u8; 3]> = Vec::new();
+    let mut ink: Vec<([u8; 3], f64)> = Vec::new();
     for y in by0..=by1 {
         for x in bx0..=bx1 {
             if let Some(p) = get_px(bmp, full_w, x, y) {
@@ -83,13 +83,15 @@ pub fn sample_text_color(bmp: &[u8], full_w: u32, full_h: u32, bbox: BoundingBox
                 let lum = crate::sampler::ColorSampler::calc_perceived_brightness(c[0], c[1], c[2]);
                 let lum_diff = (lum - bg_lum).abs();
                 // 亮度差足够大（黑白文字），或任一通道差足够大（彩色文字，
-                // 如灰底红字：亮度差有限但 R 通道差异明显）
-                let channel_diff = (c[0] as i32 - bg[0] as i32)
-                    .abs()
-                    .max((c[1] as i32 - bg[1] as i32).abs())
-                    .max((c[2] as i32 - bg[2] as i32).abs());
-                if lum_diff > 60.0 || channel_diff > 55 {
-                    ink.push(c);
+                // 如灰底红字、深底金字/青字/绿字：亮度差有限但通道色差明显）
+                let dr = (c[0] as f64 - bg[0] as f64).abs();
+                let dg = (c[1] as f64 - bg[1] as f64).abs();
+                let db = (c[2] as f64 - bg[2] as f64).abs();
+                let max_channel_diff = dr.max(dg).max(db);
+                if lum_diff > 50.0 || max_channel_diff > 50.0 {
+                    let rgb_dist = (dr * dr + dg * dg + db * db).sqrt();
+                    let contrast_score = lum_diff.max(max_channel_diff) + 0.5 * rgb_dist;
+                    ink.push((c, contrast_score));
                 }
             }
         }
@@ -104,7 +106,13 @@ pub fn sample_text_color(bmp: &[u8], full_w: u32, full_h: u32, bbox: BoundingBox
             [22, 23, 27]
         };
     }
-    median3(ink)
+
+    // 过滤低对比抗锯齿半透明光晕边缘像素，仅取对比度最高前 35% 的核心笔画像素取中位色，
+    // 完整保留金色标题、青色高亮、绿色日志、红色报错等原汁原味 UI 字色。
+    ink.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let keep = ((ink.len() * 35 + 99) / 100).max(1).min(ink.len());
+    let vivid_core: Vec<[u8; 3]> = ink[..keep].iter().map(|(c, _)| *c).collect();
+    median3(vivid_core)
 }
 
 /// Grow the OCR box a few pixels so antialiased glyph edges and upper/lower strokes are completely covered too.
@@ -421,7 +429,7 @@ pub fn build_erased_patch_png_with_rect(
     };
 
     const STRIP: i32 = 4; // pixels sampled outside each edge per row
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut row_lr: Vec<([u8; 3], [u8; 3])> = Vec::with_capacity(h as usize);
 
     for y in y0..=y1 {
         let left_background = local_side(x0, -1, y, left_col_median);
@@ -491,11 +499,161 @@ pub fn build_erased_patch_png_with_rect(
             r = inner_right;
         }
 
-        for x in x0..=x1 {
-            let t = (x - x0) as f32 / (x1 - x0).max(1) as f32;
-            rgba.push((l[0] as f32 + (r[0] as f32 - l[0] as f32) * t).round() as u8);
-            rgba.push((l[1] as f32 + (r[1] as f32 - l[1] as f32) * t).round() as u8);
-            rgba.push((l[2] as f32 + (r[2] as f32 - l[2] as f32) * t).round() as u8);
+        row_lr.push((l, r));
+    }
+
+    // 二维双轴边界融合抹除 (2D Coons/Bilinear Inpaint)：
+    // 对满足 h >= 14 && w >= 48 且顶/底外缘 (y0 - 1..=3, y1 + 1..=3) 均存在干净无墨迹环境像素的区块，
+    // 补充每列顶/底清洁环境色 (top_col[x], bot_col[x]) 垂直插值，并与水平插值按四边归一化反距离平滑融合。
+    let vertical_cols: Option<(Vec<[u8; 3]>, Vec<[u8; 3]>)> =
+        if h >= 14 && w >= 48 && y0 >= 1 && y1 + 1 < full_h as i32 {
+            let local_tb = |edge_y: i32, direction: i32, x: i32, fallback: [u8; 3]| -> [u8; 3] {
+                let mut samples = Vec::with_capacity(25 * 3);
+                for sample_x in (x - 12).max(x0)..=(x + 12).min(x1) {
+                    for offset in 1..=3 {
+                        let sy = edge_y + direction * offset;
+                        if sy >= 0 && sy < full_h as i32 {
+                            if let Some(p) = get_px(bmp, full_w, sample_x, sy) {
+                                samples.push(px(p));
+                            }
+                        }
+                    }
+                }
+                if samples.is_empty() {
+                    fallback
+                } else {
+                    median3(samples)
+                }
+            };
+
+            let mut top_col = Vec::with_capacity(w as usize);
+            let mut bot_col = Vec::with_capacity(w as usize);
+            let mut top_clean_cols = 0usize;
+            let mut bot_clean_cols = 0usize;
+            let top_fallback = row_lr[0].0;
+            let bot_fallback = row_lr[h as usize - 1].0;
+
+            for x in x0..=x1 {
+                let top_bg = local_tb(y0, -1, x, top_fallback);
+                let bot_bg = local_tb(y1, 1, x, bot_fallback);
+
+                let mut top_acc = [0u32; 3];
+                let mut top_w = 0u32;
+                let mut bot_acc = [0u32; 3];
+                let mut bot_w = 0u32;
+
+                for s in 1..=3 {
+                    let weight = (4 - s) as u32;
+                    let ty = y0 - s;
+                    if ty >= 0 {
+                        if let Some(p) = get_px(bmp, full_w, x, ty) {
+                            let c = px(p);
+                            if is_clean(c, top_bg) {
+                                top_acc[0] += c[0] as u32 * weight;
+                                top_acc[1] += c[1] as u32 * weight;
+                                top_acc[2] += c[2] as u32 * weight;
+                                top_w += weight;
+                            }
+                        }
+                    }
+                    let by = y1 + s;
+                    if by < full_h as i32 {
+                        if let Some(p) = get_px(bmp, full_w, x, by) {
+                            let c = px(p);
+                            if is_clean(c, bot_bg) {
+                                bot_acc[0] += c[0] as u32 * weight;
+                                bot_acc[1] += c[1] as u32 * weight;
+                                bot_acc[2] += c[2] as u32 * weight;
+                                bot_w += weight;
+                            }
+                        }
+                    }
+                }
+
+                if top_w > 0 {
+                    top_clean_cols += 1;
+                    top_col.push([
+                        (top_acc[0] / top_w) as u8,
+                        (top_acc[1] / top_w) as u8,
+                        (top_acc[2] / top_w) as u8,
+                    ]);
+                } else {
+                    top_col.push(top_bg);
+                }
+
+                if bot_w > 0 {
+                    bot_clean_cols += 1;
+                    bot_col.push([
+                        (bot_acc[0] / bot_w) as u8,
+                        (bot_acc[1] / bot_w) as u8,
+                        (bot_acc[2] / bot_w) as u8,
+                    ]);
+                } else {
+                    bot_col.push(bot_bg);
+                }
+            }
+
+            let min_clean_cols = (w as usize * 85 + 99) / 100;
+            let (l_top, r_top) = row_lr[0];
+            let (l_bot, r_bot) = row_lr[h as usize - 1];
+            let corners_consistent = color_gap(top_col[0], l_top) <= 35
+                && color_gap(top_col[w as usize - 1], r_top) <= 35
+                && color_gap(bot_col[0], l_bot) <= 35
+                && color_gap(bot_col[w as usize - 1], r_bot) <= 35;
+
+            if top_clean_cols >= min_clean_cols
+                && bot_clean_cols >= min_clean_cols
+                && corners_consistent
+            {
+                Some((top_col, bot_col))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let x_span = (x1 - x0).max(1) as f32;
+    let y_span = (y1 - y0).max(1) as f32;
+
+    for (ry, &(l, r)) in row_lr.iter().enumerate() {
+        let v = ry as f32 / y_span;
+        let dv = v.min(1.0 - v);
+        for rx in 0..w as usize {
+            let u = rx as f32 / x_span;
+            let h_r = l[0] as f32 + (r[0] as f32 - l[0] as f32) * u;
+            let h_g = l[1] as f32 + (r[1] as f32 - l[1] as f32) * u;
+            let h_b = l[2] as f32 + (r[2] as f32 - l[2] as f32) * u;
+
+            let (out_r, out_g, out_b) = if let Some((ref top_col, ref bot_col)) = vertical_cols {
+                let tc = top_col[rx];
+                let bc = bot_col[rx];
+                let v_r = tc[0] as f32 + (bc[0] as f32 - tc[0] as f32) * v;
+                let v_g = tc[1] as f32 + (bc[1] as f32 - tc[1] as f32) * v;
+                let v_b = tc[2] as f32 + (bc[2] as f32 - tc[2] as f32) * v;
+
+                let du = u.min(1.0 - u);
+                const EPS: f32 = 1e-4;
+                let denom = du + dv + 2.0 * EPS;
+                let w_h = (dv + EPS) / denom;
+                let w_v = (du + EPS) / denom;
+                (
+                    (h_r * w_h + v_r * w_v).round().clamp(0.0, 255.0) as u8,
+                    (h_g * w_h + v_g * w_v).round().clamp(0.0, 255.0) as u8,
+                    (h_b * w_h + v_b * w_v).round().clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                (
+                    h_r.round().clamp(0.0, 255.0) as u8,
+                    h_g.round().clamp(0.0, 255.0) as u8,
+                    h_b.round().clamp(0.0, 255.0) as u8,
+                )
+            };
+
+            rgba.push(out_r);
+            rgba.push(out_g);
+            rgba.push(out_b);
             rgba.push(255);
         }
     }
@@ -795,6 +953,114 @@ mod tests {
         let c = sample_text_color(&bmp, w, h, BoundingBox { x: 10, y: 10, width: 40, height: 8 });
         // Light bg -> dark fallback text colour
         assert!(c[0] < 80, "expected dark fallback, got {:?}", c);
+    }
+
+    #[test]
+    fn test_patch_2d_coons_fusion_preserves_diagonal_and_radial_gradients() {
+        // 1. 对角渐变：r = 30 + x, g = 40 + y, b = 50 + (x + y)/2，中间写入深色文字
+        let bg_diag = |x: i32, y: i32| -> [u8; 3] {
+            [(30 + x) as u8, (40 + y * 2) as u8, (50 + (x + y) / 2) as u8]
+        };
+        let (bmp_diag, w, h) = make_bmp(160, 80, |x, y| {
+            if (40..120).contains(&x) && (28..48).contains(&y) {
+                [10, 10, 10]
+            } else {
+                bg_diag(x, y)
+            }
+        });
+        let bbox = BoundingBox { x: 40, y: 28, width: 80, height: 20 };
+        let (b64, x0, y0, pw, ph) =
+            build_erased_patch_png_with_rect(&bmp_diag, w, h, bbox, &[]).unwrap();
+        let patch = image::load_from_memory_with_format(
+            &base64::engine::general_purpose::STANDARD.decode(b64).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        for (px_x, px_y) in [(pw / 4, ph / 2), (pw / 2, ph / 2), (pw * 3 / 4, ph / 2)] {
+            let actual = patch.get_pixel(px_x, px_y);
+            let expected = bg_diag(x0 + px_x as i32, y0 + px_y as i32);
+            for ch in 0..3 {
+                assert!(
+                    actual[ch].abs_diff(expected[ch]) <= 6,
+                    "对角渐变在 ({px_x},{px_y}) 通道 {ch} 偏移过大: actual={actual:?} expected={expected:?}"
+                );
+            }
+        }
+
+        // 2. 径向聚光渐变：中心 (100, 40) 最亮 (220)，水平两端较暗 (~90)，顶部/底部中心保持明亮 (~200)
+        // 纯水平插值会把中间拉成暗带 (~90)，2D 四边反距离融合应保留中心高光 (>145)
+        let bg_radial = |x: i32, y: i32| -> [u8; 3] {
+            let dx = (x - 100) as f32 / 80.0;
+            let dy = (y - 40) as f32 / 80.0;
+            let v = (220.0 - 150.0 * (dx * dx + dy * dy)).clamp(30.0, 240.0) as u8;
+            [v, v, v]
+        };
+        let (bmp_rad, rw, rh) = make_bmp(200, 80, |x, y| {
+            if (36..164).contains(&x) && (30..50).contains(&y) {
+                [15, 15, 15]
+            } else {
+                bg_radial(x, y)
+            }
+        });
+        let rbox = BoundingBox { x: 36, y: 30, width: 128, height: 20 };
+        let (rb64, _, _, rpw, rph) =
+            build_erased_patch_png_with_rect(&bmp_rad, rw, rh, rbox, &[]).unwrap();
+        let rpatch = image::load_from_memory_with_format(
+            &base64::engine::general_purpose::STANDARD.decode(rb64).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        let center_v = rpatch.get_pixel(rpw / 2, rph / 2)[0];
+        let edge_v = rpatch.get_pixel(0, rph / 2)[0];
+        assert!(
+            center_v > edge_v + 40 && center_v >= 145,
+            "径向渐变中心应通过顶底双轴融合保留亮斑，center={} edge={}",
+            center_v,
+            edge_v
+        );
+    }
+
+    #[test]
+    fn test_sample_text_color_keeps_vivid_ui_colors_despite_antialiased_halos() {
+        // 深底金色标题：框内 65% 为半透明抗锯齿灰金光晕 [110, 92, 40]，35% 为纯金核心笔画 [248, 200, 42]
+        let (bmp_gold, w, h) = make_bmp(120, 44, |x, y| {
+            if (20..100).contains(&x) && (12..32).contains(&y) {
+                if (x - 20) % 3 == 0 {
+                    [248, 200, 42] // 核心亮金笔画 (~33%)
+                } else {
+                    [110, 92, 40] // 抗锯齿半透明光晕 (~67%)
+                }
+            } else {
+                [24, 26, 32]
+            }
+        });
+        let gold = sample_text_color(&bmp_gold, w, h, BoundingBox { x: 20, y: 12, width: 80, height: 20 });
+        assert!(
+            gold[0] >= 220 && gold[1] >= 175 && gold[2] <= 70,
+            "金色标题去光晕后应保留纯正金色，实际={:?}",
+            gold
+        );
+
+        // 浅底红色报错：65% 粉灰抗锯齿边缘 + 35% 纯红核心笔画 [228, 42, 48]
+        let (bmp_red, rw, rh) = make_bmp(120, 44, |x, y| {
+            if (20..100).contains(&x) && (12..32).contains(&y) {
+                if (x - 20) % 3 == 0 {
+                    [228, 42, 48]
+                } else {
+                    [232, 145, 148]
+                }
+            } else {
+                [242, 242, 244]
+            }
+        });
+        let red = sample_text_color(&bmp_red, rw, rh, BoundingBox { x: 20, y: 12, width: 80, height: 20 });
+        assert!(
+            red[0] >= 200 && red[1] <= 75 && red[2] <= 75,
+            "红色报错去光晕后应保留纯正红色，实际={:?}",
+            red
+        );
     }
 }
 
