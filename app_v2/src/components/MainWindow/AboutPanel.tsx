@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Download,
   AlertCircle,
+  Copy,
 } from "lucide-react";
 import { useAppTheme } from "../../hooks/useAppTheme";
 import {
@@ -151,6 +152,8 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [copiedUpdateError, setCopiedUpdateError] = useState(false);
   const [ocrModelReady, setOcrModelReady] = useState<boolean | null>(null);
   const [matrixFilter, setMatrixFilter] = useState<"all" | "offline" | "online" | "ai">("all");
   const matrixSlider = useSlidingIndicator<HTMLDivElement>(matrixFilter, [isLight]);
@@ -166,6 +169,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
       } else if (p.stage.startsWith("error:")) {
         setDownloadStatus(null);
         setIsDownloadingUpdate(false);
+        setUpdateError(p.stage.replace(/^error:\s*/, "") || "更新下载过程中发生异常");
       }
     }).then((u) => {
       if (disposed) u();
@@ -210,6 +214,8 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
       return;
     }
 
+    setUpdateError(null);
+    setCopiedUpdateError(false);
     setIsDownloadingUpdate(true);
     setDownloadStatus("正在下载新版本安装包...");
     setDownloadProgress({
@@ -229,14 +235,26 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
       setDownloadStatus(isSilent ? "正在全自动静默安装并重启..." : "安装程序已启动，正在关闭当前应用进行升级...");
     } catch (err) {
       setDownloadStatus(null);
-      alert(`软件内自动下载失败: ${err}\n已为您打开浏览器下载页面。`);
-      openLink(updateResult.latest.download_url);
+      setUpdateError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsDownloadingUpdate(false);
     }
   };
 
+  const handleCopyUpdateError = async () => {
+    if (!updateError) return;
+    try {
+      await navigator.clipboard?.writeText(updateError);
+      setCopiedUpdateError(true);
+      window.setTimeout(() => setCopiedUpdateError(false), 2000);
+    } catch (err) {
+      console.error("Failed to copy update error details:", err);
+    }
+  };
+
   const handleCheckUpdate = async () => {
+    setUpdateError(null);
+    setCopiedUpdateError(false);
     setIsCheckingUpdate(true);
     try {
       const result = await cmdCheckAppUpdate();
@@ -573,6 +591,81 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
                     </button>
                   </div>
                 )}
+              </div>
+            )}
+
+            {updateError && (
+              <div
+                role="alert"
+                data-testid="about-update-error-alert"
+                className={`lg-panel rounded-xl p-2.5 text-[11px] space-y-2 border transition-colors ${
+                  isLight
+                    ? "bg-[var(--danger-soft)] border-rose-500/35 text-rose-900"
+                    : "bg-[var(--danger-soft)] border-rose-400/35 text-rose-100"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-[var(--danger)]">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>软件内自动下载失败</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUpdateError(null);
+                      setCopiedUpdateError(false);
+                    }}
+                    aria-label="关闭错误提示"
+                    className="p-0.5 rounded-full opacity-70 hover:opacity-100 transition cursor-pointer text-[var(--g-text-2)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <pre
+                  className={`text-[10.5px] font-mono leading-relaxed whitespace-pre-wrap break-all rounded-lg px-2 py-1.5 max-h-24 overflow-auto select-text border ${
+                    isLight
+                      ? "bg-white/75 border-rose-200/80 text-rose-800"
+                      : "bg-black/30 border-white/10 text-rose-200"
+                  }`}
+                >
+                  {updateError}
+                </pre>
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={handleCopyUpdateError}
+                    className={`flex-1 py-1 px-2 text-center font-medium text-[10.5px] rounded-full border transition flex items-center justify-center gap-1 cursor-pointer ${
+                      isLight
+                        ? "bg-white/85 hover:bg-white text-slate-700 border-slate-300/80"
+                        : "bg-white/10 hover:bg-white/15 text-zinc-100 border-white/15"
+                    }`}
+                  >
+                    {copiedUpdateError ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-500" />
+                        <span>已复制错误详情</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>复制错误详情</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openLink(
+                        updateResult?.latest?.download_url ||
+                          "https://github.com/maobukeai/catwalk-translator/releases"
+                      )
+                    }
+                    className="flex-1 py-1 px-2 text-center font-semibold text-[10.5px] rounded-full bg-[var(--danger)] hover:brightness-110 text-white shadow-xs transition flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>打开浏览器手动下载</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

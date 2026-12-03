@@ -25,12 +25,12 @@ import type {
 } from '../../../services/types';
 
 const isTestEnv = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
-const OCR_STATUS_STYLE: Record<string, string> = {
-  idle: 'text-zinc-300 bg-zinc-500/15 border-zinc-400/30',
-  warming: 'text-amber-300 bg-amber-500/15 border-amber-400/30 animate-pulse',
-  ready: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/30',
-  failed: 'text-rose-300 bg-rose-500/15 border-rose-400/30',
-  unknown: 'text-zinc-400 bg-zinc-500/15 border-zinc-400/20',
+export const OCR_STATUS_STYLE: Record<string, string> = {
+  idle: 'text-slate-700 dark:text-zinc-300 bg-slate-500/12 dark:bg-zinc-500/15 border-slate-400/40 dark:border-zinc-400/30',
+  warming: 'text-amber-700 dark:text-amber-300 bg-amber-500/12 dark:bg-amber-500/15 border-amber-500/35 dark:border-amber-400/30 animate-pulse',
+  ready: 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 dark:bg-emerald-500/15 border-emerald-500/35 dark:border-emerald-400/30',
+  failed: 'text-rose-700 dark:text-rose-300 bg-rose-500/12 dark:bg-rose-500/15 border-rose-500/35 dark:border-rose-400/30',
+  unknown: 'text-slate-600 dark:text-zinc-400 bg-slate-500/10 dark:bg-zinc-500/15 border-slate-400/30 dark:border-zinc-400/20',
 };
 import { APP_VERSION } from '../../../version';
 
@@ -328,6 +328,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                   <div className="flex items-center justify-between">
                     <div className={isLight ? 'text-slate-600 font-medium' : 'text-zinc-400 font-medium'}>OCR 文字识别引擎</div>
                     <span
+                      data-testid="ocr-status-badge"
                       className={`text-[10px] font-mono font-medium px-1.5 py-0.2 rounded-full border ${
                         OCR_STATUS_STYLE[ocrStatus?.status || 'unknown']
                       }`}

@@ -51,8 +51,11 @@
     --accent-border: rgba(10, 132, 255, 0.50);
     --accent-text: #6cb6ff;
     --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.16);
     --warn: #ffd60a;
+    --warn-soft: rgba(255, 214, 10, 0.16);
     --danger: #ff453a;
+    --danger-soft: rgba(255, 69, 58, 0.16);
     --g-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 0 rgba(255, 255, 255, 0.04), 0 18px 44px -8px rgba(0, 0, 0, 0.34);
     --g-shadow-soft: inset 0 1px 1px 0 rgba(255, 255, 255, 0.18), 0 4px 18px rgba(0, 0, 0, 0.26);
     --g-inset-top: inset 0 1px 1px 0 rgba(255, 255, 255, 0.25);
@@ -81,7 +84,11 @@
     --accent-border: rgba(0, 113, 227, 0.40);
     --accent-text: #0066cc;
     --ok: #16a34a;
+    --ok-soft: rgba(22, 163, 74, 0.12);
     --warn: #f5a623;
+    --warn-soft: rgba(245, 166, 35, 0.14);
+    --danger: #e11d48;
+    --danger-soft: rgba(225, 29, 72, 0.12);
     --g-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.85), 0 12px 32px -6px rgba(15, 23, 42, 0.08);
     --g-shadow-soft: 0 4px 16px rgba(15, 23, 42, 0.05);
     --g-inset-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.88);
@@ -1786,9 +1793,20 @@ button, input, textarea, a, select {
   .vision-modal-enter,
   .vision-gallery-card,
   .vision-toast-shell,
-  .vision-toast-life {
+  .vision-toast-life,
+  .animate-pulse,
+  .animate-bounce,
+  .animate-ping {
     animation: none !important;
     transition: none !important;
+  }
+
+  .animate-in,
+  [role="dialog"],
+  [role="alertdialog"] {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
