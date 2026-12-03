@@ -34,14 +34,27 @@ import {
 } from '../../services/tauri';
 import { matchesHotkey } from '../../services/hotkeys';
 import { speakText, stopSpeech } from "../../services/tts";
-import { estimateDenseProseColumnWidths, estimateDenseProseFontSizes, estimateDenseRowFontHeights, estimateSafeErasePadding, resolveAABBCollisions } from '../../services/overlayLayout';
+import {
+  estimateDenseProseColumnWidths,
+  estimateDenseProseFontSizes,
+  estimateDenseRowFontHeights,
+  estimateSafeErasePadding,
+  estimateSameRowRightLimits,
+  resolveAABBCollisions,
+} from '../../services/overlayLayout';
 import { detectSpeechLang } from '../../services/langDetect';
 import { buildCaptureEngineChoices, flattenCaptureEngineChoices, isCaptureOnlineEngine, resolveCaptureLlmConfig } from '../../services/engineOptions';
 import { translateCaptureOnline } from '../../services/captureTranslation';
 import type { OverlayBlock, OverlayResult, LanguageCode, TranslationResult } from '../../services/types';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { CheatSheetModal } from './CheatSheetModal';
-import { OverlayBlockCard, OverlayErasePlate, clampCardScale, measureTextWidth } from './OverlayBlockCard';
+import {
+  OverlayBlockCard,
+  OverlayErasePlate,
+  clampCardScale,
+  measureTextWidth,
+  type OverlayBackdropMode,
+} from './OverlayBlockCard';
 import { drawOverlaySnapshot, serializeOverlayRegion } from '../../services/overlaySnapshot';
 import { SnippingToolbar, type AnnotationTool } from './SnippingToolbar';
 import { memoKey, memoGet, memoPut, clearTranslationMemo } from './translationMemo';
@@ -408,11 +421,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const detectedPresetRef = useRef<{ preset: string; appName: string } | null>(null);
   const lastEscTsRef = useRef(0);
   const [cardMenu, setCardMenu] = useState<{ blockIndex: number; x: number; y: number } | null>(null);
+  const [editingCard, setEditingCard] = useState<{
+    blockIndex: number;
+    original: string;
+    translated: string;
+    retranslating?: boolean;
+  } | null>(null);
   const [dismissedBlockIndexes, setDismissedBlockIndexes] = useState<number[]>([]);
 
   // ── Reading experience: source/translation view cycle, per-card zoom,
   // active-card tracking for keyboard actions, real rendered card heights.
   const [cardViewMode, setCardViewMode] = useState<'translated' | 'original' | 'bilingual'>('translated');
+  const [backdropMode, setBackdropMode] = useState<OverlayBackdropMode>('seamless');
   const [globalFontScale, setGlobalFontScale] = useState<number>(1.0);
   const [cardScales, setCardScales] = useState<Record<number, number>>({});
   const [renderedSizes, setRenderedSizes] = useState<Record<number, { width: number; height: number }>>({});
@@ -474,14 +494,23 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
     const fontLineHeights = estimateDenseRowFontHeights(overlayResult.blocks);
     const columnWidths = estimateDenseProseColumnWidths(overlayResult.blocks, fontLineHeights);
-    const layoutBlocks = overlayResult.blocks.map((block, i) => ({
-      ...block, layoutMaxWidth: columnWidths[i],
-      layoutRight: overlayResult.selectionW > 0
-        ? overlayResult.selectionX + overlayResult.selectionW : undefined,
-      layoutTop: overlayResult.selectionH > 0 ? overlayResult.selectionY : undefined,
-      layoutBottom: overlayResult.selectionH > 0
-        ? overlayResult.selectionY + overlayResult.selectionH : undefined,
-    }));
+    const sameRowLimits = estimateSameRowRightLimits(overlayResult.blocks);
+    const layoutBlocks = overlayResult.blocks.map((block, i) => {
+      const colW = columnWidths[i];
+      const rowW = sameRowLimits[i];
+      const mergedMaxWidth = colW !== undefined && rowW !== undefined
+        ? Math.min(colW, rowW)
+        : (colW ?? rowW);
+      return {
+        ...block,
+        layoutMaxWidth: mergedMaxWidth,
+        layoutRight: overlayResult.selectionW > 0
+          ? overlayResult.selectionX + overlayResult.selectionW : undefined,
+        layoutTop: overlayResult.selectionH > 0 ? overlayResult.selectionY : undefined,
+        layoutBottom: overlayResult.selectionH > 0
+          ? overlayResult.selectionY + overlayResult.selectionH : undefined,
+      };
+    });
     const proseFontSizes = estimateDenseProseFontSizes(
       layoutBlocks, fontLineHeights, vw, measureTextWidth, cardViewMode === 'original',
     );
@@ -681,6 +710,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       cheatOpenRef.current = false;
       setActionToast(null);
       setCardMenu(null);
+      setEditingCard(null);
       setDismissedBlockIndexes([]);
       setHoverBubble(null);
       setPinnedLookups([]);
@@ -688,6 +718,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setCardScales({});
       setRenderedSizes({});
       setCardViewMode('translated');
+      setBackdropMode('seamless');
       setAnnotations([]);
       textAnnotationDraftRef.current = null;
       setTextAnnotationDraft(null);
@@ -883,6 +914,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
             const fetched = await translatePhrasesProgressively(misses.map((i) => phrases[i]), {
               preset, llmConfig: fastLlmConfig, style, targetLang: newTargetLang,
+              batchSize: misses.length >= 16 ? 8 : undefined,
               isStale: stale,
               onResult: (missIndex, result) => {
                 if (stale()) return;
@@ -1080,6 +1112,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           e.preventDefault();
           e.stopPropagation();
           setOcrModalText(null);
+        }
+        return;
+      }
+
+      if (editingCard !== null) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setEditingCard(null);
         }
         return;
       }
@@ -1307,6 +1348,24 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         return;
       }
 
+      // B: 一键循环切换 4 档复杂场景底板模式（无痕 → 毛玻璃 → 高对比 → 双描边）
+      if (phase === 'overlay' && e.key.toLowerCase() === 'b' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        const modes: OverlayBackdropMode[] = ['seamless', 'glass', 'contrast', 'stroke'];
+        const labels: Record<OverlayBackdropMode, string> = {
+          seamless: '无痕融色',
+          glass: '毛玻璃透景',
+          contrast: '高对比护眼',
+          stroke: '纯净双描边',
+        };
+        setBackdropMode((prev) => {
+          const next = modes[(modes.indexOf(prev) + 1) % modes.length];
+          showFeedback(`🎨 底板模式：${labels[next]} (B)`);
+          return next;
+        });
+        return;
+      }
+
       if (phase === 'overlay' && overlayResult && overlayResult.blocks.length > 0) {
         // Keyboard actions target the hovered/active card (↑↓ to move), falling
         // back to the first block — no longer hardcoded to blocks[0].
@@ -1381,7 +1440,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     return () => window.removeEventListener('keydown', handler, true);
   // settings 整体入依赖：handler 内的引擎/词典/在线开关都来自 settings，
   // 之前只登记 settings.hotkey 会导致按 1-7 切语种时用旧配置重译
-  }, [isOpen, phase, overlayResult, selectedEngine, isPinned, targetLang, settings, adjustRect, pendingRects, activeBlockIdx, ocrModalText, dismissedBlockIndexes, vw, vh]);
+  }, [isOpen, phase, overlayResult, selectedEngine, isPinned, targetLang, settings, adjustRect, pendingRects, activeBlockIdx, ocrModalText, editingCard, dismissedBlockIndexes, vw, vh]);
 
   // ── Mouse handlers for selection phase ───────────────────────────────────────
   const onMouseDown = useCallback((e: React.MouseEvent) => {
@@ -1723,7 +1782,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
         const fetched = await translatePhrasesProgressively(misses.map((i) => phrases[i]), {
           preset, llmConfig: fastLlmConfig, style, targetLang,
-          batchSize: isForcedOnline ? 1 : undefined,
+          batchSize: isForcedOnline ? 1 : (misses.length >= 16 ? 8 : undefined),
           request: isForcedOnline
             ? async (batch) => [await translateCaptureOnline(batch[0], selectedEngine, targetLang, effectivePreset(), settings)]
             : undefined,
@@ -1964,6 +2023,122 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       if (!stale()) showFeedback('⚠️ 重试失败：翻译通道不可用');
     }
   }, [overlayResult, selectedEngine, settings, targetLang]);
+
+  /** 内联编辑原位卡片：保存译文并同步写入翻译记忆缓存，立即生效于 1:1 导出 */
+  const handleSaveCardEdit = useCallback(() => {
+    if (!editingCard || !overlayResult) return;
+    const targetBlock = overlayResult.blocks[editingCard.blockIndex];
+    if (!targetBlock) {
+      setEditingCard(null);
+      return;
+    }
+    const nextOriginal = editingCard.original.trim() || targetBlock.original;
+    const nextTranslated = editingCard.translated.trim() || nextOriginal;
+    const preset = selectedEngine !== 'auto' ? selectedEngine : effectivePreset();
+    const memoPreset = isCaptureOnlineEngine(selectedEngine) ? `forced:${preset}` : preset;
+    memoPut(
+      memoKey(nextOriginal, targetLang, memoPreset, settings.translationStyle, glossaryFp),
+      { original: nextOriginal, translated: nextTranslated, sourceTier: '手动修订' },
+    );
+    setOverlayResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            blocks: prev.blocks.map((b, idx) =>
+              idx === editingCard.blockIndex
+                ? {
+                    ...b,
+                    original: nextOriginal,
+                    translated: nextTranslated,
+                    sourceTier: '手动修订',
+                    translationFailed: false,
+                  }
+                : b,
+            ),
+          }
+        : prev,
+    );
+    setRenderedSizes((prev) => {
+      if (!(editingCard.blockIndex in prev)) return prev;
+      const next = { ...prev };
+      delete next[editingCard.blockIndex];
+      return next;
+    });
+    setEditingCard(null);
+    showFeedback('✅ 已更新卡片译文并写入缓存');
+  }, [editingCard, overlayResult, selectedEngine, effectivePreset, targetLang, settings.translationStyle, glossaryFp]);
+
+  /** 内联编辑原位卡片：按用户修改后的原文重新翻译并即时写回 */
+  const handleRetranslateCardEdit = useCallback(async () => {
+    if (!editingCard || !overlayResult) return;
+    const sourceText = editingCard.original.trim();
+    if (!sourceText) {
+      showFeedback('⚠️ 原文不能为空');
+      return;
+    }
+    const blockIndex = editingCard.blockIndex;
+    const epoch = processEpochRef.current;
+    const translationEpoch = retranslateEpochRef.current;
+    const stale = () =>
+      !mountedRef.current || epoch !== processEpochRef.current || translationEpoch !== retranslateEpochRef.current;
+    setEditingCard((prev) => (prev ? { ...prev, retranslating: true } : prev));
+    const preset = selectedEngine !== 'auto' ? selectedEngine : effectivePreset();
+    const llmConfig = resolveLlmConfig(selectedEngine);
+    try {
+      const tr = await withDeadline(
+        isCaptureOnlineEngine(selectedEngine)
+          ? translateCaptureOnline(sourceText, selectedEngine, targetLang, effectivePreset(), settings)
+          : cmdTranslatePhrasesStyled([sourceText], preset, llmConfig, settings.translationStyle, targetLang).then(
+              (results) => results[0],
+            ),
+        llmConfig ? 30_000 : 12_000,
+        '重译请求超时，请重试',
+      );
+      if (stale()) return;
+      if (hasUsableTranslation(tr)) {
+        const memoPreset = isCaptureOnlineEngine(selectedEngine) ? `forced:${preset}` : preset;
+        memoPut(memoKey(sourceText, targetLang, memoPreset, settings.translationStyle, glossaryFp), tr);
+        setEditingCard((prev) =>
+          prev && prev.blockIndex === blockIndex
+            ? { ...prev, original: sourceText, translated: tr.translated, retranslating: false }
+            : prev,
+        );
+        setOverlayResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                blocks: prev.blocks.map((b, idx) =>
+                  idx === blockIndex
+                    ? {
+                        ...b,
+                        original: sourceText,
+                        translated: tr.translated,
+                        sourceTier: tr.sourceTier,
+                        translationFailed: false,
+                      }
+                    : b,
+                ),
+              }
+            : prev,
+        );
+        setRenderedSizes((prev) => {
+          if (!(blockIndex in prev)) return prev;
+          const next = { ...prev };
+          delete next[blockIndex];
+          return next;
+        });
+        showFeedback('✅ 已按修改后原文重新翻译');
+      } else {
+        setEditingCard((prev) => (prev ? { ...prev, retranslating: false } : prev));
+        showFeedback('⚠️ 重译未返回有效译文，请手动微调');
+      }
+    } catch {
+      if (!stale()) {
+        setEditingCard((prev) => (prev ? { ...prev, retranslating: false } : prev));
+        showFeedback('⚠️ 重译失败：翻译通道不可用');
+      }
+    }
+  }, [editingCard, overlayResult, selectedEngine, effectivePreset, resolveLlmConfig, targetLang, settings, glossaryFp]);
 
   /** 把整场译文渲染为分享卡片 PNG 保存到图片库 */
   const exportOverlayImage = async () => {
@@ -3286,6 +3461,17 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           bannerDismissed={bannerDismissed}
           viewMode={cardViewMode}
           onSelectViewMode={setCardViewMode}
+          backdropMode={backdropMode}
+          onSelectBackdropMode={(mode) => {
+            setBackdropMode(mode);
+            const labels: Record<OverlayBackdropMode, string> = {
+              seamless: '无痕融色',
+              glass: '毛玻璃透景',
+              contrast: '高对比护眼',
+              stroke: '纯净双描边',
+            };
+            showFeedback(`🎨 底板模式：${labels[mode]}`);
+          }}
           onSpeech={handleSpeechActive}
           fontScale={globalFontScale}
           onZoomIn={handleZoomIn}
@@ -3680,7 +3866,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         >
           {(() => {
             const mb = overlayResult.blocks[cardMenu.blockIndex];
-            const items: { label: string; run: () => void }[] = [
+            const items: { label: string; testId?: string; run: () => void }[] = [
+              {
+                label: '✏️ 编辑此卡片译文',
+                testId: 'card-menu-edit',
+                run: () => {
+                  setEditingCard({
+                    blockIndex: cardMenu.blockIndex,
+                    original: mb.original,
+                    translated: mb.translated || '',
+                    retranslating: false,
+                  });
+                },
+              },
               { label: '📋 复制译文', run: () => void copyTextSafely(mb.translated || mb.original, '📋 已复制译文') },
               { label: '📄 复制原文', run: () => void copyTextSafely(mb.original, '📋 已复制原文') },
               {
@@ -3742,6 +3940,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               <button
                 key={item.label}
                 type="button"
+                data-testid={item.testId}
                 onClick={() => {
                   item.run();
                   setCardMenu(null);
@@ -3756,13 +3955,116 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         </div>
       )}
 
+      {/* ── 原位卡片内联 Liquid Glass 编辑弹窗 ───────────────────────────────── */}
+      {editingCard && overlayResult && overlayResult.blocks[editingCard.blockIndex] && (
+        <div
+          className="fixed inset-0 z-[270] flex items-center justify-center bg-black/35 backdrop-blur-xs pointer-events-auto"
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            if (e.target === e.currentTarget) setEditingCard(null);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div
+            data-testid="overlay-card-editor"
+            className="vision-modal-shell animate-modal-pop w-[min(460px,calc(100vw-32px))] rounded-2xl p-4 flex flex-col gap-3 shadow-2xl"
+            style={{ color: 'var(--g-text-1)' }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+              <div className="flex items-center gap-2">
+                <span className="text-sm">✏️</span>
+                <span className="text-sm font-bold">编辑卡片译文</span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md" style={{ background: 'var(--g-surface-3)', color: 'var(--g-text-3)' }}>
+                  #{editingCard.blockIndex + 1}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCard(null)}
+                className="lg-btn lg-btn-ghost !p-1 !rounded-full text-xs hover:text-rose-500 cursor-pointer"
+                title="关闭 (Esc)"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[11px] font-semibold" style={{ color: 'var(--g-text-2)' }}>
+                原文（可修正 OCR 识别误差后重译）
+              </label>
+              <textarea
+                data-testid="overlay-card-editor-original"
+                value={editingCard.original}
+                onChange={(e) => setEditingCard((prev) => (prev ? { ...prev, original: e.target.value } : prev))}
+                rows={2}
+                className="w-full rounded-xl px-3 py-2 text-xs font-mono border focus:outline-none focus:ring-2 focus:ring-sky-500/50 resize-y"
+                style={{
+                  background: 'var(--g-surface-2)',
+                  borderColor: 'var(--g-border)',
+                  color: 'var(--g-text-1)',
+                }}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[11px] font-semibold" style={{ color: 'var(--accent-text)' }}>
+                译文（保存后即时更新原位卡片与 1:1 导出图）
+              </label>
+              <textarea
+                data-testid="overlay-card-editor-translated"
+                value={editingCard.translated}
+                onChange={(e) => setEditingCard((prev) => (prev ? { ...prev, translated: e.target.value } : prev))}
+                rows={3}
+                className="w-full rounded-xl px-3 py-2 text-xs border focus:outline-none focus:ring-2 focus:ring-sky-500/50 resize-y"
+                style={{
+                  background: 'var(--g-surface-2)',
+                  borderColor: 'var(--g-border)',
+                  color: 'var(--g-text-1)',
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--g-hairline)' }}>
+              <button
+                type="button"
+                data-testid="overlay-card-editor-retranslate"
+                disabled={!!editingCard.retranslating}
+                onClick={() => void handleRetranslateCardEdit()}
+                className="lg-btn !px-3 !py-1.5 !rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {editingCard.retranslating ? '🔄 重译中…' : '🔄 按修改后原文重译'}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingCard(null)}
+                  className="lg-btn !px-3 !py-1.5 !rounded-full text-xs cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="overlay-card-editor-save"
+                  onClick={handleSaveCardEdit}
+                  className="lg-btn lg-btn-primary !px-3.5 !py-1.5 !rounded-full text-xs font-semibold cursor-pointer"
+                >
+                  ✅ 保存译文
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── In-place translated text blocks (cover mode) ─────────────────────── */}
       {phase === 'overlay' && displayMode === 'cover' && (
         <div
           className="transition-opacity duration-75"
           style={{ opacity: altPreview ? 0 : 1, pointerEvents: altPreview ? 'none' : undefined }}
         >
-          {displayBlocks.map((block) => (
+          {backdropMode !== 'glass' && backdropMode !== 'stroke' && displayBlocks.map((block) => (
             <OverlayErasePlate key={`erase:${block.__i}`} block={block} />
           ))}
           {displayBlocks.map((block) => (
@@ -3793,6 +4095,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               onRetry={block.translationFailed ? () => { void retryBlockTranslation(block.__i); } : undefined}
               translationPending={translatingProgress !== null}
               viewMode={cardViewMode}
+              backdropMode={backdropMode}
               scale={(cardScales[block.__i] ?? 1.0) * globalFontScale}
               fontLineHeight={block.fontLineHeight}
               proseFontSize={block.proseFontSize}
@@ -3820,24 +4123,44 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           visible on screen; results live in a docked source/translation panel ── */}
       {phase === 'overlay' && displayMode === 'panel' && overlayResult && (
         <>
-          {displayBlocks.map((block, dispIdx) => (
-            <div
-              key={block.__i}
-              className="overlay-outline pointer-events-none absolute rounded-[3px] transition-all duration-150"
-              data-block-index={dispIdx}
-              style={{
-                left: (block.sourceX ?? block.logicalX) - 2,
-                top: (block.sourceY ?? block.logicalY) - 2,
-                width: (block.sourceW ?? block.logicalW) + 4,
-                height: (block.sourceH ?? block.logicalH) + 4,
-                border: `1.5px dashed ${hoverBlockIndex === dispIdx ? 'rgba(56,189,248,0.95)' : 'rgba(56,189,248,0.55)'}`,
-                background: hoverBlockIndex === dispIdx ? 'rgba(56,189,248,0.12)' : 'rgba(56,189,248,0.04)',
-                boxShadow: hoverBlockIndex === dispIdx ? '0 0 14px rgba(56,189,248,0.35)' : 'none',
-                zIndex: 150,
-              }}
-              title={`${block.original} → ${block.translated || '翻译中…'}`}
-            />
-          ))}
+          {displayBlocks.map((block, dispIdx) => {
+            const isSpotlighted = hoverBlockIndex === dispIdx;
+            const isDimmed = hoverBlockIndex !== null && hoverBlockIndex !== dispIdx;
+            return (
+              <div
+                key={block.__i}
+                className="overlay-outline pointer-events-auto absolute rounded-[3px] transition-all duration-150"
+                data-block-index={dispIdx}
+                data-hovered={isSpotlighted ? 'true' : 'false'}
+                style={{
+                  left: (block.sourceX ?? block.logicalX) - 2,
+                  top: (block.sourceY ?? block.logicalY) - 2,
+                  width: (block.sourceW ?? block.logicalW) + 4,
+                  height: (block.sourceH ?? block.logicalH) + 4,
+                  border: `1.5px dashed ${isSpotlighted ? 'rgba(56,189,248,0.98)' : 'rgba(56,189,248,0.55)'}`,
+                  background: isSpotlighted ? 'rgba(56,189,248,0.16)' : 'rgba(56,189,248,0.04)',
+                  boxShadow: isSpotlighted ? '0 0 16px rgba(56,189,248,0.45)' : 'none',
+                  opacity: isDimmed ? 0.45 : 1,
+                  zIndex: isSpotlighted ? 165 : 150,
+                }}
+                onMouseEnter={() => setHoverBlockIndex(dispIdx)}
+                onMouseLeave={() => setHoverBlockIndex((prev) => (prev === dispIdx ? null : prev))}
+                title={`#${dispIdx + 1} ${block.original} → ${block.translated || '翻译中…'}`}
+              >
+                <span
+                  data-testid={`overlay-outline-badge-${dispIdx}`}
+                  className="pointer-events-none absolute -top-2.5 -left-2 px-1 py-0.5 rounded text-[9px] font-mono font-bold leading-none shadow-xs"
+                  style={
+                    isSpotlighted
+                      ? { background: '#0284c7', color: '#ffffff' }
+                      : { background: 'rgba(15, 23, 42, 0.82)', color: '#e2e8f0' }
+                  }
+                >
+                  #{dispIdx + 1}
+                </span>
+              </div>
+            );
+          })}
 
           <YoudaoResultPanel
             blocks={displayBlocks}
@@ -3864,6 +4187,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             }}
             onSwitchMode={() => toggleDisplayModeRef.current()}
             onExportImage={() => void exportOverlayImage()}
+            onAskAi={(source, translation) => {
+              window.dispatchEvent(
+                new CustomEvent('catwalk:ask-ai', {
+                  detail: { source, translation },
+                }),
+              );
+              void handleCloseRef.current(true);
+            }}
             onPin={() => pinOverlayBlocks(
               displayBlocks.map((b) => ({ original: b.original, translated: b.translated, sourceTier: b.sourceTier })),
               '划词译文',

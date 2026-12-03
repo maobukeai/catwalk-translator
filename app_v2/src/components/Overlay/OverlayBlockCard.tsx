@@ -4,6 +4,7 @@ import { getOverlayCardMaxWidth } from '../../services/overlayLayout';
 
 // ── OverlayBlockCard: a single translated text block rendered in-place ─────────
 export type CardViewMode = 'translated' | 'original' | 'bilingual';
+export type OverlayBackdropMode = 'seamless' | 'glass' | 'contrast' | 'stroke';
 
 export const FALLBACK_FONT_FAMILY =
   '"Segoe UI Variable", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif';
@@ -73,6 +74,8 @@ interface OverlayBlockCardProps {
   translationPending?: boolean;
   /** 译文 / 原文 / 双语对照 (global O key cycles). */
   viewMode?: CardViewMode;
+  /** 复杂场景自适应底板模式（无痕 / 毛玻璃 / 高对比 / 双描边），默认 seamless。 */
+  backdropMode?: OverlayBackdropMode;
   /** Per-card zoom multiplier (Ctrl+wheel / A± buttons), clamped 0.6–2.0. */
   scale?: number;
   /** Row-normalized OCR line height used for stable source-matched font sizing. */
@@ -292,6 +295,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   onRetry,
   translationPending = false,
   viewMode = 'translated',
+  backdropMode = 'seamless',
   scale = 1,
   fontLineHeight,
   proseFontSize,
@@ -308,12 +312,36 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
   const [dragStart, setDragStart] = useState({ mx: 0, my: 0, ox: 0, oy: 0 });
   const [pos, setPos] = useState({ x: block.logicalX, y: block.logicalY });
   const [isHovered, setIsHovered] = useState(false);
+  const [shiftHeld, setShiftHeld] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
   const draggingRef = useRef(false);
   const userDraggedRef = useRef(false);
   const wasAutoPositionedRef = useRef(false);
+
+  // 仅在卡片悬停期间监听 Shift 按键，使按住 Shift 悬停任意卡片都能即时唤出高清双语放大浮标
+  useEffect(() => {
+    if (!isHovered) {
+      setShiftHeld(false);
+      return;
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Shift' || ev.shiftKey) setShiftHeld(true);
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key === 'Shift' || !ev.shiftKey) setShiftHeld(false);
+    };
+    const onBlur = () => setShiftHeld(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [isHovered]);
 
   // Follow external re-layout (AABB push after rendered-height reports, watch
   // refreshes) unless the user manually dragged this card somewhere.
@@ -550,12 +578,69 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
     renderedTextW > (block.sourceW ?? block.logicalW)
     || (block.aabbH ?? 0) > (block.sourceH ?? block.logicalH)
   );
-  const cardBg = isMoved || isOverflowingPatch || viewMode === 'bilingual'
+  const seamlessCardBg = isMoved || isOverflowingPatch || viewMode === 'bilingual'
     || (externalErase ? (movedFromSource || isOverflowingSource) : !hasPatch)
     ? solidBg : undefined;
-  const finalTextColor = getCardTextColor(block.bgCss, block.fgCss);
-  const textIsLight = (cssLuminance(finalTextColor) ?? 255) > 150;
+  const seamlessTextColor = getCardTextColor(block.bgCss, block.fgCss);
+  const textIsLight = (cssLuminance(seamlessTextColor) ?? 255) > 150;
   const erasePadding = block.erasePadding ?? { left: 5, right: 5, top: 8, bottom: 8 };
+
+  const isGlassMode = backdropMode === 'glass';
+  const isContrastMode = backdropMode === 'contrast';
+  const isStrokeMode = backdropMode === 'stroke';
+  const hideInternalErase = isGlassMode || isStrokeMode;
+
+  const cardBg = isGlassMode
+    ? (isLight ? 'rgba(255, 255, 255, 0.82)' : 'rgba(15, 23, 42, 0.76)')
+    : isContrastMode
+    ? (isLight ? '#ffffff' : '#111827')
+    : isStrokeMode
+    ? 'transparent'
+    : seamlessCardBg;
+
+  const finalTextColor = isGlassMode
+    ? (isLight ? '#0f172a' : '#f8fafc')
+    : isContrastMode
+    ? (isLight ? '#0f172a' : '#f8fafc')
+    : isStrokeMode
+    ? (isLight ? '#0f172a' : '#ffffff')
+    : seamlessTextColor;
+
+  const cardBorder = isGlassMode
+    ? (isLight ? '1px solid rgba(15, 23, 42, 0.14)' : '1px solid rgba(255, 255, 255, 0.18)')
+    : isContrastMode
+    ? (isLight ? '1px solid rgba(15, 23, 42, 0.18)' : '1px solid rgba(248, 250, 252, 0.18)')
+    : 'none';
+
+  const cardBorderRadius = isGlassMode
+    ? 6
+    : isContrastMode
+    ? 4
+    : (isMoved ? 6 : 2);
+
+  const cardPadding = isMoved
+    ? '3px 8px'
+    : (isGlassMode || isContrastMode)
+    ? '1px 6px'
+    : '0 2px 0 0';
+
+  const cardTextShadow = isStrokeMode
+    ? (isLight
+      ? '-1.5px -1.5px 0 #fff, 1.5px -1.5px 0 #fff, -1.5px 1.5px 0 #fff, 1.5px 1.5px 0 #fff, 0 -1.5px 0 #fff, 0 1.5px 0 #fff, -1.5px 0 0 #fff, 1.5px 0 0 #fff, 0 1px 4px rgba(255, 255, 255, 0.9)'
+      : '-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000, 0 -1.5px 0 #000, 0 1.5px 0 #000, -1.5px 0 0 #000, 1.5px 0 0 #000, 0 2px 6px rgba(0, 0, 0, 0.9)')
+    : isContrastMode
+    ? 'none'
+    : isGlassMode
+    ? (isLight ? 'none' : '0 1px 2px rgba(0, 0, 0, 0.45)')
+    : (isProse ? 'none' : textIsLight
+      ? '0 0 1.5px rgba(0, 0, 0, 0.85), 0 1px 2px rgba(0, 0, 0, 0.6)'
+      : '0 0 1px rgba(255, 255, 255, 0.25)');
+
+  const cardFontWeight = isStrokeMode ? 600 : (isCompactControl ? 500 : 400);
+  const cardBackdropFilter = isGlassMode ? 'blur(10px) saturate(150%)' : undefined;
+  const showHdLoupe = isHovered && !dragging && !isPending && (fontSize <= 10.5 || shiftHeld);
+  const loupeBelow = pos.y < 96;
+  const loupeAlignRight = pos.x > vw - 320;
 
   const onDragStart = (e: React.MouseEvent | React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 2) {
@@ -601,6 +686,11 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
 
   // 悬停/固定/失败态一律用 boxShadow 描边——不占布局空间，卡片默认态
   // 保持零边框、零内边距，文字与 OCR 框逐像素对齐。
+  const defaultModeBoxShadow = isGlassMode
+    ? (isLight ? '0 4px 14px rgba(15, 23, 42, 0.12)' : '0 4px 14px rgba(0, 0, 0, 0.28)')
+    : isContrastMode
+    ? '0 2px 8px rgba(0, 0, 0, 0.14)'
+    : 'none';
   const cardBoxShadow = isPinned
     ? '0 0 0 1.5px rgba(245, 158, 11, 0.8), 0 2px 8px rgba(0, 0, 0, 0.15)'
     : dragging
@@ -611,11 +701,15 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
     ? '0 0 8px rgba(56, 189, 248, 0.25), 0 2px 8px rgba(0, 0, 0, 0.15)'
     : isHovered
     ? (isLight ? '0 0 0 1px rgba(0, 0, 0, 0.28)' : '0 0 0 1px rgba(56, 189, 248, 0.6)')
-    : 'none';
+    : defaultModeBoxShadow;
+
+  // 密集场景悬停/激活置顶：确保当前阅读卡高于普通卡片(200)和固定卡片(210)，不被邻卡遮挡
+  const cardZIndex = dragging ? 230 : (isHovered || isActive) ? 225 : isPinned ? 210 : 200;
 
   return (
     <div
       ref={cardRef}
+      data-backdrop-mode={backdropMode}
       className="overlay-block group absolute flex flex-col justify-center transition-shadow duration-150"
       style={{
         boxSizing: 'border-box',
@@ -629,20 +723,20 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         color: finalTextColor,
         fontSize: `${fontSize}px`,
         fontFamily: 'var(--app-font-family, "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif)',
-        fontWeight: isCompactControl ? 500 : 400,
+        fontWeight: cardFontWeight,
         WebkitFontSmoothing: 'antialiased',
         MozOsxFontSmoothing: 'grayscale',
         textRendering: 'optimizeLegibility',
         letterSpacing: '0',
         lineHeight: isProse ? 1.1 : 1.2,
         cursor: dragging ? 'grabbing' : 'move',
-        zIndex: isPinned ? 210 : 200,
-        borderRadius: isMoved ? 6 : 2,
-        border: 'none',
+        zIndex: cardZIndex,
+        borderRadius: cardBorderRadius,
+        border: cardBorder,
+        backdropFilter: cardBackdropFilter,
+        WebkitBackdropFilter: cardBackdropFilter,
         boxShadow: cardBoxShadow,
-        textShadow: isProse ? 'none' : textIsLight
-          ? '0 0 1.5px rgba(0, 0, 0, 0.85), 0 1px 2px rgba(0, 0, 0, 0.6)'
-          : '0 0 1px rgba(255, 255, 255, 0.25)',
+        textShadow: cardTextShadow,
         // pre-wrap：合并块 original 里的 \n 必须真实换行（normal 会折叠成空格
         // 导致整段在 maxWidth 处乱换行、卡片被撑高）
         // 单行锁定时用 nowrap 双保险:配合已收缩的字号,度量误差也绝不折行
@@ -650,7 +744,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         wordBreak: 'break-word',
         overflowWrap: 'break-word',
         // 仅保留侧边余量，左/上 padding 为 0：文字与 OCR 框逐像素对齐
-        padding: isMoved ? '3px 8px' : '0 2px 0 0',
+        padding: cardPadding,
       }}
       title={`${block.original} → ${block.translated || (block.translationFailed ? '翻译失败' : translationPending ? '翻译中…' : '暂无译文')} [${block.sourceTier}]`}
       onPointerDown={onDragStart}
@@ -658,14 +752,19 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
       onPointerUp={onDragEnd}
       onPointerCancel={onDragEnd}
       onMouseDown={onDragStart}
-      onMouseMove={onDragMove}
+      onMouseMove={(e) => {
+        onDragMove(e);
+        if (e.shiftKey !== shiftHeld) setShiftHeld(e.shiftKey);
+      }}
       onMouseUp={onDragEnd}
-      onMouseEnter={() => {
+      onMouseEnter={(e) => {
         setIsHovered(true);
+        setShiftHeld(e.shiftKey);
         onActive?.();
       }}
       onMouseLeave={() => {
         setIsHovered(false);
+        setShiftHeld(false);
         onInactive?.();
       }}
       onContextMenu={(e) => {
@@ -676,7 +775,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
     >
       {/* 保底实色抹除底板：与插值 patch 边界完全重合（作为 PNG 加载失败的兜底）。
           任何外扩都会在渐变/纹理背景上露出中位数色边——即用户看到的「不干净」色边 */}
-      {!externalErase && <div
+      {!externalErase && !hideInternalErase && <div
         aria-hidden
         className="pointer-events-none absolute"
         style={
@@ -713,7 +812,7 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
 
       {/* 抹除补丁：OCR 框外扩区域经背景插值抹掉字形后的 PNG。边缘像素与
           屏幕真实背景逐像素衔接，实现"原文被抹除、译文嵌入背景"的效果。 */}
-      {hasPatch && !externalErase && (
+      {hasPatch && !externalErase && !hideInternalErase && (
         <div
           aria-hidden
           className="pointer-events-none absolute"
@@ -778,6 +877,50 @@ export const OverlayBlockCard: React.FC<OverlayBlockCardProps> = ({
         </button>
       )}
 
+
+      {/* 微缩密集卡片悬停高清双语放大浮标：不带 ✨，不使用 aria-hidden 避免被 1:1 导出快照捕获 */}
+      {showHdLoupe && (
+        <div
+          role="tooltip"
+          data-testid="overlay-card-hd-loupe"
+          className="pointer-events-none absolute z-40 flex flex-col gap-1 rounded-xl px-3 py-2 shadow-xl"
+          style={{
+            ...(loupeBelow ? { top: 'calc(100% + 6px)' } : { bottom: 'calc(100% + 6px)' }),
+            ...(loupeAlignRight ? { right: 0 } : { left: 0 }),
+            minWidth: 180,
+            maxWidth: 360,
+            width: 'max-content',
+            backgroundColor: isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(15, 23, 42, 0.94)',
+            color: isLight ? '#0f172a' : '#f8fafc',
+            border: isLight ? '1px solid rgba(15, 23, 42, 0.14)' : '1px solid rgba(148, 163, 184, 0.28)',
+            backdropFilter: 'blur(12px) saturate(140%)',
+            WebkitBackdropFilter: 'blur(12px) saturate(140%)',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            textShadow: 'none',
+            fontWeight: 400,
+          }}
+        >
+          <span
+            data-testid="overlay-card-hd-loupe-translated"
+            style={{ fontSize: '13.5px', lineHeight: 1.4, fontWeight: 600 }}
+          >
+            {block.translated || block.original}
+          </span>
+          <span
+            data-testid="overlay-card-hd-loupe-original"
+            style={{
+              fontSize: '11px',
+              lineHeight: 1.35,
+              opacity: 0.72,
+              borderTop: isLight ? '1px solid rgba(15, 23, 42, 0.08)' : '1px solid rgba(255, 255, 255, 0.1)',
+              paddingTop: 3,
+            }}
+          >
+            {block.original}
+          </span>
+        </div>
+      )}
 
       {/* 📌 Pin indicator on card top-right when pinned */}
       {isPinned && (

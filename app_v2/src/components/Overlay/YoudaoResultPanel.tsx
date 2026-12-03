@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import type { OverlayBlock } from '../../services/types';
 import { isDenseProseLayout } from '../../services/overlayDisplayPolicy';
 import { isSuccessfulLlmTier } from '../../services/pipelineDiagnostics';
@@ -21,6 +21,7 @@ interface YoudaoResultPanelProps {
   onSwitchMode: () => void;
   onPin: () => void;
   onExportImage: () => void;
+  onAskAi?: (source: string, translation: string) => void;
   onClose: () => void;
 }
 
@@ -42,6 +43,7 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   onSwitchMode,
   onPin,
   onExportImage,
+  onAskAi,
   onClose,
 }) => {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
@@ -59,16 +61,119 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
   const estH = denseProse
     ? Math.min(Math.max(420, blocks.length * 92), Math.floor(vh * 0.75))
     : Math.min(Math.max(180 + blocks.length * 46, 240), Math.floor(vh * 0.7));
-  let top = selectionY + selectionH + 12;
-  if (top + estH > vh - 8) {
+  let baseTop = selectionY + selectionH + 12;
+  if (baseTop + estH > vh - 8) {
     const flipped = selectionY - estH - 12;
-    top = flipped >= 8 ? flipped : Math.max(8, vh - estH - 8);
+    baseTop = flipped >= 8 ? flipped : Math.max(8, vh - estH - 8);
   }
-  const left = Math.max(8, Math.min(selectionX, vw - panelW - 8));
+  const baseLeft = Math.max(8, Math.min(selectionX, vw - panelW - 8));
+
+  // ── 面板拖拽与视口边界钳制（双击标题栏复位） ───────────────────────────────
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const measuredRect = panelRef.current?.getBoundingClientRect();
+  const actualW = measuredRect && measuredRect.width > 0 ? measuredRect.width : panelW;
+  const actualH = measuredRect && measuredRect.height > 0 ? measuredRect.height : estH;
+  const maxLeft = Math.max(8, vw - actualW - 8);
+  const maxTop = Math.max(8, vh - actualH - 8);
+  const left = Math.round(Math.max(8, Math.min(maxLeft, baseLeft + dragOffset.x)));
+  const top = Math.round(Math.max(8, Math.min(maxTop, baseTop + dragOffset.y)));
+
+  const handleHeaderDragStart = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, textarea, select')) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      dragCleanupRef.current?.();
+      setIsDragging(true);
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const initX = dragOffset.x;
+      const initY = dragOffset.y;
+      const rect = panelRef.current?.getBoundingClientRect();
+      const w = rect && rect.width > 0 ? rect.width : panelW;
+      const h = rect && rect.height > 0 ? rect.height : estH;
+      const curVw = typeof window !== 'undefined' ? window.innerWidth : vw;
+      const curVh = typeof window !== 'undefined' ? window.innerHeight : vh;
+      const minOffsetX = 8 - baseLeft;
+      const maxOffsetX = Math.max(8, curVw - w - 8) - baseLeft;
+      const minOffsetY = 8 - baseTop;
+      const maxOffsetY = Math.max(8, curVh - h - 8) - baseTop;
+
+      const onMove = (ev: MouseEvent) => {
+        const nextX = Math.max(minOffsetX, Math.min(maxOffsetX, initX + (ev.clientX - startX)));
+        const nextY = Math.max(minOffsetY, Math.min(maxOffsetY, initY + (ev.clientY - startY)));
+        setDragOffset({ x: nextX, y: nextY });
+      };
+
+      const cleanup = () => {
+        setIsDragging(false);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', cleanup);
+        dragCleanupRef.current = null;
+      };
+
+      dragCleanupRef.current = cleanup;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', cleanup);
+    },
+    [dragOffset.x, dragOffset.y, baseLeft, baseTop, panelW, estH, vw, vh],
+  );
+
+  const handleHeaderDoubleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, textarea, select')) return;
+    e.stopPropagation();
+    setDragOffset({ x: 0, y: 0 });
+  }, []);
+
+  // ── 即时筛选（当段落数 >= 6 时展示） ─────────────────────────────────────
+  const [filterQuery, setFilterQuery] = useState('');
+  const showFilter = blocks.length >= 6;
+  const normalizedQuery = filterQuery.trim().toLowerCase();
+  const visibleEntries = useMemo(() => {
+    const entries = blocks.map((block, origIndex) => ({ block, origIndex }));
+    if (!showFilter || !normalizedQuery) return entries;
+    return entries.filter(({ block }) => {
+      const origMatch = (block.original || '').toLowerCase().includes(normalizedQuery);
+      const transMatch = (block.translated || '').toLowerCase().includes(normalizedQuery);
+      return origMatch || transMatch;
+    });
+  }, [blocks, showFilter, normalizedQuery]);
 
   const sourceText = blocks.map((b) => b.original).join('\n');
   const translatedText = blocks.map((b) => (!b.translationFailed && b.translated) || b.original).join('\n');
   const allTranslated = blocks.length > 0 && blocks.every((b) => !!b.translated && !b.translationFailed);
+
+  const handleAskAiClick = useCallback(() => {
+    if (onAskAi) {
+      onAskAi(sourceText, translatedText);
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent('catwalk:ask-ai', {
+        detail: {
+          source: sourceText,
+          translation: translatedText,
+        },
+      }),
+    );
+    onClose();
+  }, [onAskAi, onClose, sourceText, translatedText]);
   // Real source-language detection for the header pill (supports CJK / JA / KO / RU / EN)
   const combinedSource = blocks.map((b) => b.original).join(' ');
   const srcHasKana = /[\u3040-\u30ff]/.test(combinedSource);
@@ -91,15 +196,23 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
 
   return (
     <div
+      ref={panelRef}
+      data-testid="youdao-result-panel"
       className="overlay-panel vision-modal-shell animate-modal-pop absolute flex flex-col overflow-hidden rounded-[20px]"
       style={{ left, top, width: panelW, maxHeight: estH, zIndex: 230, color: 'var(--g-text-1)' }}
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Panel header */}
+      {/* Panel header (draggable, double-click to reset position) */}
       <div
-        className="flex items-center justify-between gap-2 px-4 py-2.5 border-b shrink-0"
+        data-testid="youdao-panel-drag-handle"
+        className={`flex items-center justify-between gap-2 px-4 py-2.5 border-b shrink-0 select-none ${
+          isDragging ? 'cursor-grabbing' : 'cursor-grab'
+        }`}
         style={{ borderColor: 'var(--g-hairline)', background: 'var(--g-surface-2)' }}
+        title="按住拖拽移动对照面板 · 双击标题栏复位"
+        onMouseDown={handleHeaderDragStart}
+        onDoubleClick={handleHeaderDoubleClick}
       >
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-sm">🖼️</span>
@@ -145,6 +258,42 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
         </div>
       </div>
 
+      {/* 即时筛选条（密集截图 >= 6 段时出现） */}
+      {showFilter && (
+        <div
+          className="flex items-center gap-2 px-4 py-2 border-b shrink-0"
+          style={{ borderColor: 'var(--g-hairline)', background: 'var(--g-surface-1)' }}
+        >
+          <input
+            type="text"
+            data-testid="youdao-panel-filter"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            placeholder={`筛选 ${blocks.length} 段原文或译文关键词…`}
+            className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-xs border focus:outline-none focus:ring-1 focus:ring-sky-500/60"
+            style={{
+              background: 'var(--g-surface-2)',
+              borderColor: 'var(--g-border)',
+              color: 'var(--g-text-1)',
+            }}
+          />
+          {filterQuery && (
+            <button
+              type="button"
+              onClick={() => setFilterQuery('')}
+              className="px-2 py-0.5 rounded-full text-[10px] hover:bg-[var(--g-surface-3)] transition cursor-pointer"
+              style={{ color: 'var(--g-text-3)' }}
+              title="清空筛选"
+            >
+              ✕
+            </button>
+          )}
+          <span className="text-[10px] font-mono shrink-0" style={{ color: 'var(--g-text-3)' }}>
+            {visibleEntries.length}/{blocks.length}
+          </span>
+        </div>
+      )}
+
       {/* Body — web-Youdao style: row-paired source | translation grid so every sentence aligns horizontally */}
       <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
         {dualColumn && (
@@ -163,20 +312,25 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
           </div>
         )}
         <div className="divide-y" style={{ borderColor: 'var(--g-hairline)' }}>
-          {blocks.map((b, i) => {
+          {visibleEntries.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs" style={{ color: 'var(--g-text-3)' }}>
+              未找到匹配 “{filterQuery}” 的段落
+            </div>
+          ) : visibleEntries.map(({ block: b, origIndex: i }) => {
             const hovered = hoverIndex === i;
             const failed = !!b.translationFailed;
             const hasTrans = !!b.translated && !failed;
             return (
               <div
                 key={i}
+                data-hovered={hovered ? 'true' : 'false'}
                 className={dualColumn ? 'grid grid-cols-[2fr_3fr]' : 'flex flex-col'}
                 style={{ borderColor: 'var(--g-hairline)' }}
               >
                 <div
                   data-row-index={i}
                   data-row-side="src"
-                  className={`px-4 py-2 transition-all cursor-default border-l-2 ${dualColumn ? 'border-r' : 'border-b'}`}
+                  className={`px-4 py-2 transition-all cursor-default border-l-2 flex items-start gap-2 ${dualColumn ? 'border-r' : 'border-b'}`}
                   style={{
                     borderRightColor: 'var(--g-hairline)',
                     borderBottomColor: 'var(--g-hairline)',
@@ -190,8 +344,19 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
                   onMouseEnter={() => onHover(i)}
                   onMouseLeave={() => onHover(null)}
                 >
+                  <span
+                    data-testid={`youdao-row-badge-${i}`}
+                    className="shrink-0 mt-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold leading-none select-none transition-colors"
+                    style={
+                      hovered
+                        ? { background: 'var(--accent)', color: '#ffffff' }
+                        : { background: 'var(--g-surface-3)', color: 'var(--g-text-3)' }
+                    }
+                  >
+                    #{i + 1}
+                  </span>
                   <p
-                    className={`${denseProse ? 'text-[13px] font-normal break-words' : 'text-[11.5px] font-mono break-all'} leading-relaxed`}
+                    className={`min-w-0 flex-1 ${denseProse ? 'text-[13px] font-normal break-words' : 'text-[11.5px] font-mono break-all'} leading-relaxed`}
                     style={{ color: 'var(--g-text-2)' }}
                   >
                     {b.original}
@@ -292,6 +457,20 @@ const YoudaoResultPanel: React.FC<YoudaoResultPanelProps> = ({
             title="导出为分享图片（保存到 图片库/猫步翻译/exports）"
           >
             🖼 导出图片
+          </button>
+          <button
+            type="button"
+            data-testid="youdao-panel-ask-ai"
+            onClick={handleAskAiClick}
+            className="lg-btn !px-2.5 !py-1.5 !rounded-full text-[11px] font-semibold cursor-pointer"
+            style={{
+              background: 'var(--accent-soft)',
+              borderColor: 'var(--accent-border)',
+              color: 'var(--accent-text)',
+            }}
+            title="将整屏原文与译文送往主窗 AI 助手深入追问"
+          >
+            💬 AI 追问整屏
           </button>
         </div>
         <span className="text-[10px] font-mono shrink-0" style={{ color: 'var(--g-text-3)' }}>
