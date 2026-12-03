@@ -1259,7 +1259,7 @@ export function PinWindowApp() {
 
       {/* 标题栏：拖拽区 + Vision 状态指示 + 控制按钮 */}
       <div
-        className={`pin-vision-header flex shrink-0 items-center justify-between gap-2 px-3 py-2 cursor-move select-none transition-colors ${
+        className={`pin-vision-header flex shrink-0 items-center justify-between gap-1.5 px-2.5 py-2 cursor-move select-none transition-colors ${
           isLight ? "text-slate-700" : "text-zinc-300"
         }`}
         data-tauri-drag-region
@@ -1269,7 +1269,7 @@ export function PinWindowApp() {
           <button
             type="button"
             onClick={togglePin}
-            className={`h-6.5 w-6.5 rounded-lg transition-all duration-200 flex items-center justify-center cursor-pointer select-none active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`h-6 w-6 shrink-0 rounded-lg transition-all duration-200 flex items-center justify-center cursor-pointer select-none active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isPinned
                 ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)] shadow-2xs"
                 : isLight
@@ -1285,9 +1285,9 @@ export function PinWindowApp() {
 
           {/* 标题文本 */}
           <span
-            className={`truncate text-xs font-bold tracking-tight select-none ${
+            className={`text-xs font-bold tracking-tight select-none whitespace-nowrap ${
               isLight ? "text-slate-800" : "text-zinc-100"
-            } ${collapsed ? "" : "max-w-[120px]"}`}
+            } ${collapsed ? "truncate" : "shrink-0"}`}
             data-tauri-drag-region
             title="猫步翻译 · 桌面贴图"
           >
@@ -1308,7 +1308,7 @@ export function PinWindowApp() {
           {!collapsed && (
             <div
               ref={modeTabSlider.containerRef}
-              className={`relative inline-flex items-center h-6.5 rounded-full p-0.5 text-[10px] transition-colors ml-1 border ${
+              className={`relative inline-flex shrink-0 whitespace-nowrap items-center h-6 rounded-full p-0.5 text-[10px] transition-colors ml-0.5 border ${
                 isLight
                   ? "bg-slate-200/65 border-white/80 shadow-inner"
                   : "bg-white/[0.06] border-white/10"
@@ -1325,7 +1325,7 @@ export function PinWindowApp() {
                 ref={modeTabSlider.registerItem("translate")}
                 type="button"
                 onClick={() => setActiveTab("translate")}
-                className={`relative z-10 h-5.5 px-2.5 rounded-full font-medium transition-colors duration-200 cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] select-none ${
+                className={`relative z-10 h-5 px-2 shrink-0 whitespace-nowrap rounded-full font-medium transition-colors duration-200 cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] select-none ${
                   activeTab === "translate"
                     ? modeTabSlider.isReady
                       ? "text-white font-bold"
@@ -1337,14 +1337,14 @@ export function PinWindowApp() {
                 title="极速快译与词库双流查词"
                 data-testid="tab-translate"
               >
-                <Zap className={`w-3 h-3 ${activeTab === "translate" ? "text-amber-300 fill-amber-300" : "opacity-60"}`} />
+                <Zap className={`w-3 h-3 shrink-0 ${activeTab === "translate" ? "text-amber-300 fill-amber-300" : "opacity-60"}`} />
                 <span>翻译</span>
               </button>
               <button
                 ref={modeTabSlider.registerItem("chat")}
                 type="button"
                 onClick={() => setActiveTab("chat")}
-                className={`relative z-10 h-5.5 px-2.5 rounded-full font-medium transition-colors duration-200 cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] select-none ${
+                className={`relative z-10 h-5 px-2 shrink-0 whitespace-nowrap rounded-full font-medium transition-colors duration-200 cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] select-none ${
                   activeTab === "chat"
                     ? modeTabSlider.isReady
                       ? "text-white font-bold"
@@ -1356,7 +1356,7 @@ export function PinWindowApp() {
                 title="LLM 大模型智能对话与深度追问"
                 data-testid="tab-chat"
               >
-                <MessageSquare className={`w-3 h-3 ${activeTab === "chat" ? "text-white fill-white/20" : "opacity-60"}`} />
+                <MessageSquare className={`w-3 h-3 shrink-0 ${activeTab === "chat" ? "text-white fill-white/20" : "opacity-60"}`} />
                 <span>对话</span>
               </button>
             </div>
@@ -1369,7 +1369,7 @@ export function PinWindowApp() {
           <button
             type="button"
             onClick={() => setOpacityIdx((prev) => (prev + 1) % PIN_OPACITY_LEVELS.length)}
-            className={`h-6.5 px-1.5 rounded-lg flex items-center justify-center gap-0.5 text-[10px] font-mono font-semibold transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`h-6 px-1.5 shrink-0 whitespace-nowrap rounded-lg flex items-center justify-center gap-0.5 text-[10px] font-mono font-semibold transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               currentOpacity < 1
                 ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)]"
                 : isLight
@@ -1387,7 +1387,7 @@ export function PinWindowApp() {
           <button
             type="button"
             onClick={() => setCollapsed((v) => !v)}
-            className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
                 ? "text-slate-500 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                 : "text-zinc-400 hover:bg-white/10 hover:text-white"
@@ -1409,7 +1409,7 @@ export function PinWindowApp() {
                 void handleDockToEdge();
               }
             }}
-            className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               dockEdge
                 ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)] font-bold"
                 : isLight
@@ -1431,7 +1431,7 @@ export function PinWindowApp() {
                 onClick={() =>
                   setFontScale((s) => Math.min(1.6, Math.round((s + 0.1) * 10) / 10))
                 }
-                className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                   isLight
                     ? "text-slate-500 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                     : "text-zinc-400 hover:bg-white/10 hover:text-white"
@@ -1445,7 +1445,7 @@ export function PinWindowApp() {
                 onClick={() =>
                   setFontScale((s) => Math.max(0.7, Math.round((s - 0.1) * 10) / 10))
                 }
-                className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                   isLight
                     ? "text-slate-500 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                     : "text-zinc-400 hover:bg-white/10 hover:text-white"
@@ -1457,11 +1457,11 @@ export function PinWindowApp() {
 
               {activeTab === "translate" && (
                 <>
-                  {/* 复制全部译文 */}
+                  {/* 复制全部译文（窄宽 440-460px 收敛为纯图标防挤压左侧标题与标签） */}
                   <button
                     type="button"
                     onClick={handleCopyAll}
-                    className={`h-6.5 px-2 rounded-lg text-xs transition-all cursor-pointer flex items-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                    className={`h-6 w-6 min-[500px]:w-auto min-[500px]:px-2 shrink-0 whitespace-nowrap rounded-lg text-xs transition-all cursor-pointer flex items-center justify-center gap-1 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                       copied
                         ? "text-emerald-500 font-bold bg-emerald-500/12"
                         : isLight
@@ -1470,8 +1470,8 @@ export function PinWindowApp() {
                     }`}
                     title="复制全部译文"
                   >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span className="text-[10.5px] font-medium">{copied ? "已复制" : "复制"}</span>
+                    {copied ? <Check className="w-3.5 h-3.5 shrink-0 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+                    <span className="hidden min-[500px]:inline text-[10.5px] font-medium">{copied ? "已复制" : "复制"}</span>
                   </button>
 
                   {/* 清空翻译会话 */}
@@ -1479,7 +1479,7 @@ export function PinWindowApp() {
                     <button
                       type="button"
                       onClick={handleClearTranslateHistory}
-                      className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                      className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                         isLight
                           ? "text-slate-400 hover:bg-rose-500/10 hover:text-rose-600"
                           : "text-zinc-400 hover:bg-rose-500/15 hover:text-rose-400"
@@ -1500,7 +1500,7 @@ export function PinWindowApp() {
           <button
             type="button"
             onClick={() => void handleClose()}
-            className={`h-6.5 w-6.5 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+            className={`h-6 w-6 shrink-0 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               isLight
                 ? "text-slate-400 hover:bg-rose-500/12 hover:text-rose-600"
                 : "text-zinc-400 hover:bg-rose-500/20 hover:text-rose-400"
