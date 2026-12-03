@@ -10,6 +10,64 @@ use std::sync::{
 
 static ACTIVE_CHAT_STREAMS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ChatClientKey {
+    timeout_ms: u64,
+    proxy_mode: String,
+    proxy_url: Option<String>,
+    proxy_bypass_domestic: bool,
+    retry_preset: String,
+}
+
+const MAX_POOLED_CHAT_CLIENTS: usize = 8;
+static CHAT_CLIENT_POOL: OnceLock<Mutex<HashMap<ChatClientKey, reqwest::Client>>> = OnceLock::new();
+
+fn build_chat_client_key(timeout_ms: u64, net: &crate::translator::NetworkConfig) -> ChatClientKey {
+    ChatClientKey {
+        timeout_ms,
+        proxy_mode: net.proxy_mode.clone(),
+        proxy_url: net.proxy_url.clone(),
+        proxy_bypass_domestic: net.proxy_bypass_domestic,
+        retry_preset: net.retry_preset.clone(),
+    }
+}
+
+fn get_pooled_chat_client_in(
+    pool: &Mutex<HashMap<ChatClientKey, reqwest::Client>>,
+    timeout_ms: u64,
+    net: &crate::translator::NetworkConfig,
+) -> reqwest::Client {
+    let key = build_chat_client_key(timeout_ms, net);
+    if let Ok(guard) = pool.lock() {
+        if let Some(client) = guard.get(&key) {
+            return client.clone();
+        }
+    }
+    let client = crate::translator::create_http_client(timeout_ms);
+    if let Ok(mut guard) = pool.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+        while guard.len() >= MAX_POOLED_CHAT_CLIENTS {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(key, client.clone());
+    }
+    client
+}
+
+/// 线程安全的 AI 对话长连接客户端池：网络/代理/重试策略未变化时 O(1) 复用热连接池，
+/// 避免每次对话重新进行 TCP/TLS 握手；策略变化时按新键重建，容量上限 8 防止无界增长。
+fn get_pooled_chat_client(timeout_ms: u64) -> reqwest::Client {
+    let net = crate::translator::get_network_config();
+    let pool = CHAT_CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    get_pooled_chat_client_in(pool, timeout_ms, &net)
+}
+
 fn active_chat_streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     ACTIVE_CHAT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -100,8 +158,8 @@ pub async fn cmd_fetch_llm_models(
         }
     }
 
-    // 3. Prepare unified reqwest client with 15s timeout (honors proxy mode & domestic bypass)
-    let client = crate::translator::create_http_client(15000);
+    // 3. Prepare pooled reqwest client with 15s timeout (honors proxy mode & domestic bypass)
+    let client = get_pooled_chat_client(15000);
 
     let mut last_error = String::new();
 
@@ -476,7 +534,7 @@ fn build_chat_body(
     }
 }
 
-/// 从完整 JSON 响应中提取回复文本（OpenAI / Gemini / Ollama 三种格式）
+/// 从完整 JSON 响应中提取回复文本（OpenAI / Gemini / Anthropic / Ollama 四种格式）
 fn extract_chat_reply(json: &serde_json::Value) -> Option<String> {
     let first_choice = json
         .get("choices")
@@ -526,6 +584,43 @@ fn extract_chat_reply(json: &serde_json::Value) -> Option<String> {
         }
     }
 
+    // Anthropic Messages 非流式格式: content: [{ type: "thinking", thinking: "..." }, { type: "text", text: "..." }]
+    if let Some(blocks) = json.get("content").and_then(|c| c.as_array()) {
+        let mut thought_str = String::new();
+        let mut text_str = String::new();
+        for block in blocks {
+            let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if block_type == "thinking" {
+                if let Some(t) = block
+                    .get("thinking")
+                    .or_else(|| block.get("text"))
+                    .and_then(|val| val.as_str())
+                {
+                    if !t.is_empty() {
+                        thought_str.push_str(t);
+                    }
+                }
+            } else if block_type == "text" || block_type.is_empty() {
+                if let Some(t) = block.get("text").and_then(|val| val.as_str()) {
+                    if !t.is_empty() {
+                        text_str.push_str(t);
+                    }
+                }
+            }
+        }
+        if !thought_str.is_empty() && !text_str.is_empty() {
+            return Some(format!(
+                "<think>\n{}\n</think>\n\n{}",
+                thought_str.trim(),
+                text_str.trim()
+            ));
+        } else if !text_str.is_empty() {
+            return Some(text_str);
+        } else if !thought_str.is_empty() {
+            return Some(format!("<think>\n{}\n</think>", thought_str.trim()));
+        }
+    }
+
     if let Some(res_str) = json.get("response").and_then(|v| v.as_str()) {
         if !res_str.trim().is_empty() {
             return Some(res_str.to_string());
@@ -533,6 +628,97 @@ fn extract_chat_reply(json: &serde_json::Value) -> Option<String> {
     }
 
     None
+}
+
+/// 从单条 SSE JSON 事件中提取 `(正文增量, 推理/思考增量)`，
+/// 统一兼容 OpenAI (`choices[0].delta`)、Gemini (`candidates[0].content.parts`)
+/// 与 Anthropic Messages (`content_block_delta` 中的 `delta.text` / `delta.thinking`)。
+fn extract_sse_delta_parts(v: &serde_json::Value) -> (Option<String>, Option<String>) {
+    // 1. OpenAI 兼容流式解析 (choices[0].delta)
+    let delta_obj = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("delta"));
+
+    let mut content_opt = delta_obj
+        .and_then(|delta| delta.get("content").and_then(|c| c.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut reasoning_opt = delta_obj
+        .and_then(|delta| {
+            delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|c| c.as_str())
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    // 2. Gemini 原生 SSE 流式解析 (candidates[0].content.parts[*])
+    if content_opt.is_none() && reasoning_opt.is_none() {
+        if let Some(candidate) = v
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+        {
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|cnt| cnt.get("parts"))
+                .and_then(|p| p.as_array())
+            {
+                let mut g_content = String::new();
+                let mut g_reasoning = String::new();
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                        if !text.is_empty() {
+                            let is_thought = part
+                                .get("thought")
+                                .and_then(|val| val.as_bool())
+                                .unwrap_or(false);
+                            if is_thought {
+                                g_reasoning.push_str(text);
+                            } else {
+                                g_content.push_str(text);
+                            }
+                        }
+                    }
+                }
+                if !g_content.is_empty() {
+                    content_opt = Some(g_content);
+                }
+                if !g_reasoning.is_empty() {
+                    reasoning_opt = Some(g_reasoning);
+                }
+            }
+        }
+    }
+
+    // 3. Anthropic Messages SSE 流式解析 (content_block_delta 中的 delta.text / delta.thinking)
+    if content_opt.is_none() && reasoning_opt.is_none() {
+        let is_anthropic_delta = v
+            .get("type")
+            .and_then(|t| t.as_str())
+            .map(|t| t == "content_block_delta")
+            .unwrap_or(false);
+        if is_anthropic_delta {
+            if let Some(delta) = v.get("delta") {
+                content_opt = delta
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                reasoning_opt = delta
+                    .get("thinking")
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+
+    (content_opt, reasoning_opt)
 }
 
 /// 统一解析并格式化 HTTP 错误，提取服务商上游返回的具体错误说明（如模型不存在、配额耗尽等）
@@ -595,7 +781,7 @@ pub async fn cmd_chat_llm(
 ) -> Result<String, String> {
     let plan = plan_chat_endpoints(&config)?;
 
-    let client = crate::translator::create_http_client(65000);
+    let client = get_pooled_chat_client(65000);
 
     let mut last_err = String::new();
 
@@ -701,7 +887,7 @@ pub async fn cmd_chat_llm_stream(
 
     let plan = plan_chat_endpoints(&config)?;
 
-    let client = crate::translator::create_http_client(65000);
+    let client = get_pooled_chat_client(65000);
 
     let mut last_err = String::new();
 
@@ -813,54 +999,11 @@ pub async fn cmd_chat_llm_stream(
                     }
                     if done { return; }
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
-                        // 1. OpenAI 兼容流式解析 (choices[0].delta)
-                        let delta_obj = v
-                            .get("choices")
-                            .and_then(|c| c.as_array())
-                            .and_then(|arr| arr.first())
-                            .and_then(|first| first.get("delta"));
-
-                        let mut content_opt = delta_obj
-                            .and_then(|delta| delta.get("content").and_then(|c| c.as_str()))
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string());
-
-                        let mut reasoning_opt = delta_obj
-                            .and_then(|delta| {
-                                delta.get("reasoning_content")
-                                    .or_else(|| delta.get("reasoning"))
-                                    .and_then(|c| c.as_str())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string());
-
-                        // 2. Gemini 原生 SSE 流式解析 (candidates[0].content.parts[*])
-                        if content_opt.is_none() && reasoning_opt.is_none() {
-                            if let Some(candidate) = v.get("candidates").and_then(|c| c.as_array()).and_then(|arr| arr.first()) {
-                                if let Some(parts) = candidate.get("content").and_then(|cnt| cnt.get("parts")).and_then(|p| p.as_array()) {
-                                    let mut g_content = String::new();
-                                    let mut g_reasoning = String::new();
-                                    for part in parts {
-                                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                                            if !text.is_empty() {
-                                                let is_thought = part.get("thought").and_then(|val| val.as_bool()).unwrap_or(false);
-                                                if is_thought {
-                                                    g_reasoning.push_str(text);
-                                                } else {
-                                                    g_content.push_str(text);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !g_content.is_empty() {
-                                        content_opt = Some(g_content);
-                                    }
-                                    if !g_reasoning.is_empty() {
-                                        reasoning_opt = Some(g_reasoning);
-                                    }
-                                }
-                            }
+                        if v.get("type").and_then(|t| t.as_str()) == Some("message_stop") {
+                            done = true;
+                            return;
                         }
+                        let (content_opt, reasoning_opt) = extract_sse_delta_parts(&v);
 
                         if content_opt.is_some() || reasoning_opt.is_some() {
                             let c_str = content_opt.unwrap_or_default();
@@ -1050,6 +1193,179 @@ mod tests {
         assert!(is_informative);
         assert!(formatted.contains("模型 \"agnes-2.5-flash\" 在当前服务商接口中不存在或不受支持"));
         assert!(formatted.contains("models/agnes-2.5-flash is not found"));
+    }
+
+    #[test]
+    fn test_pooled_chat_client_key_reuse_proxy_change_and_cap() {
+        let pool: Mutex<HashMap<ChatClientKey, reqwest::Client>> = Mutex::new(HashMap::new());
+        let cfg_base = crate::translator::NetworkConfig {
+            proxy_mode: "system".to_string(),
+            proxy_url: None,
+            proxy_bypass_domestic: true,
+            retry_preset: "balanced".to_string(),
+        };
+
+        let key1 = build_chat_client_key(65000, &cfg_base);
+        let key2 = build_chat_client_key(65000, &cfg_base);
+        assert_eq!(key1, key2);
+
+        // 相同网络配置重复获取应命中同一池化键
+        let _c1 = get_pooled_chat_client_in(&pool, 65000, &cfg_base);
+        let _c2 = get_pooled_chat_client_in(&pool, 65000, &cfg_base);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+
+        // 代理模式或地址变化应触发不同键并自动重建
+        let cfg_manual = crate::translator::NetworkConfig {
+            proxy_mode: "manual".to_string(),
+            proxy_url: Some("http://127.0.0.1:7890".to_string()),
+            proxy_bypass_domestic: true,
+            retry_preset: "balanced".to_string(),
+        };
+        let key_manual = build_chat_client_key(65000, &cfg_manual);
+        assert_ne!(key1, key_manual);
+        let _c3 = get_pooled_chat_client_in(&pool, 65000, &cfg_manual);
+        assert_eq!(pool.lock().unwrap().len(), 2);
+
+        // 重试策略或直连分流变化也触发不同键
+        let cfg_resilient = crate::translator::NetworkConfig {
+            proxy_bypass_domestic: false,
+            retry_preset: "resilient".to_string(),
+            ..cfg_base.clone()
+        };
+        assert_ne!(key1, build_chat_client_key(65000, &cfg_resilient));
+
+        // 超过最大容量上限 (8) 时自动淘汰旧键，保持容量 <= 8
+        for i in 0..12u64 {
+            let _ = get_pooled_chat_client_in(&pool, 10000 + i * 1000, &cfg_base);
+        }
+        assert!(pool.lock().unwrap().len() <= MAX_POOLED_CHAT_CLIENTS);
+
+        // 全局入口也可正常调用
+        let _global_client = get_pooled_chat_client(15000);
+    }
+
+    #[test]
+    fn test_extract_sse_delta_parts_openai_gemini_anthropic() {
+        // 1. OpenAI content + reasoning_content
+        let openai_v = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "你好",
+                    "reasoning_content": "先思考一下"
+                }
+            }]
+        });
+        assert_eq!(
+            extract_sse_delta_parts(&openai_v),
+            (Some("你好".to_string()), Some("先思考一下".to_string()))
+        );
+
+        // 2. Gemini native parts (thought + text)
+        let gemini_v = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "分析语境", "thought": true },
+                        { "text": "翻译结果", "thought": false }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_sse_delta_parts(&gemini_v),
+            (Some("翻译结果".to_string()), Some("分析语境".to_string()))
+        );
+
+        // 3. Anthropic Messages content_block_delta (text_delta)
+        let anthropic_text = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "text_delta",
+                "text": "Hello from Claude"
+            }
+        });
+        assert_eq!(
+            extract_sse_delta_parts(&anthropic_text),
+            (Some("Hello from Claude".to_string()), None)
+        );
+
+        // 4. Anthropic Messages content_block_delta (thinking_delta)
+        let anthropic_thinking = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "thinking_delta",
+                "thinking": "Reasoning step 1"
+            }
+        });
+        assert_eq!(
+            extract_sse_delta_parts(&anthropic_thinking),
+            (None, Some("Reasoning step 1".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_extract_chat_reply_openai_gemini_anthropic() {
+        // OpenAI with reasoning + content
+        let openai = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "推导过程",
+                    "content": "最终答案"
+                }
+            }]
+        });
+        assert_eq!(
+            extract_chat_reply(&openai).as_deref(),
+            Some("<think>\n推导过程\n</think>\n\n最终答案")
+        );
+
+        // Gemini with thought + text
+        let gemini = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "内部推理", "thought": true },
+                        { "text": "Gemini 输出" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_chat_reply(&gemini).as_deref(),
+            Some("<think>\n内部推理\n</think>\n\nGemini 输出")
+        );
+
+        // Anthropic Messages pure text
+        let anthropic_text = serde_json::json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "第一段，" },
+                { "type": "text", "text": "第二段。" }
+            ]
+        });
+        assert_eq!(
+            extract_chat_reply(&anthropic_text).as_deref(),
+            Some("第一段，第二段。")
+        );
+
+        // Anthropic Messages thinking + text
+        let anthropic_thinking = serde_json::json!({
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "仔细检查术语" },
+                { "type": "text", "text": "原理化 BSDF" }
+            ]
+        });
+        assert_eq!(
+            extract_chat_reply(&anthropic_thinking).as_deref(),
+            Some("<think>\n仔细检查术语\n</think>\n\n原理化 BSDF")
+        );
     }
 }
 

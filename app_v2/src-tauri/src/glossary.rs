@@ -209,12 +209,136 @@ impl GlossaryStore {
     }
 }
 
-/// 解析 CSV 或 TSV 文本为术语词条列表
+/// 识别表头列名映射：(source_col, target_col, category_col, note_col)
+fn detect_glossary_columns(
+    raw_headers: &[String],
+) -> Option<(usize, usize, Option<usize>, Option<usize>)> {
+    let headers: Vec<String> = raw_headers
+        .iter()
+        .map(|s| {
+            s.trim()
+                .trim_matches('*')
+                .trim_matches('`')
+                .trim()
+                .to_lowercase()
+        })
+        .collect();
+    let column = |aliases: &[&str]| headers.iter().position(|h| aliases.contains(&h.as_str()));
+    let source_header = column(&[
+        "原词", "原文", "英文", "源语言", "术语", "source", "english", "en", "term", "key",
+    ]);
+    let target_header = column(&[
+        "译文", "翻译", "中文", "目标语言", "target", "translation", "chinese", "zh", "value",
+    ]);
+    if let (Some(src), Some(tgt)) = (source_header, target_header) {
+        if src != tgt {
+            return Some((
+                src,
+                tgt,
+                column(&["分类", "类别", "标签", "领域", "category", "tag", "domain"]),
+                column(&["备注", "说明", "注释", "note", "notes", "comment", "context", "remark"]),
+            ));
+        }
+    }
+    None
+}
+
+/// 将单行 GFM Markdown 表格拆分为各单元格（自动剥离首尾 `|` 并裁剪空白）
+fn split_markdown_table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.len() >= 2 {
+        Some(cells)
+    } else {
+        None
+    }
+}
+
+/// 判断是否为 GFM Markdown 表格对齐分隔行（如 `|---|---|`、`|:---|---:|`、`---|---`）
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    if cells.len() < 2 {
+        return false;
+    }
+    let mut has_dash_cell = false;
+    for cell in cells {
+        let trimmed = cell.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.contains('-') || !trimmed.chars().all(|c| c == '-' || c == ':') {
+            return false;
+        }
+        has_dash_cell = true;
+    }
+    has_dash_cell
+}
+
+fn is_markdown_table_content(content: &str) -> bool {
+    let mut pipe_lines = 0usize;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('|') && line.matches('|').count() >= 2 {
+            return true;
+        }
+        if let Some(cells) = split_markdown_table_cells(line) {
+            if is_markdown_separator_row(&cells) {
+                return true;
+            }
+            if !line.contains('\t') && !line.contains(',') && cells.len() >= 2 {
+                pipe_lines += 1;
+            }
+        }
+    }
+    pipe_lines >= 1
+}
+
+fn is_arrow_glossary_content(content: &str) -> bool {
+    const ARROWS: [&str; 4] = ["->", "→", "=>", "➔"];
+    let mut matched = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if line.contains('\t') {
+            return false;
+        }
+        if ARROWS.iter().any(|sep| line.contains(sep)) {
+            let first_comma = line.find(',');
+            let first_arrow = ARROWS.iter().filter_map(|sep| line.find(sep)).min();
+            if first_comma.is_none() || first_arrow < first_comma {
+                matched = true;
+                continue;
+            }
+            return false;
+        }
+        if line.contains(',') {
+            return false;
+        }
+    }
+    matched
+}
+
+/// 解析 CSV / TSV 文本为术语词条列表（亦原生兼容 GFM Markdown 表格与箭头分隔词条）
 pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
     let mut entries = Vec::new();
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return entries;
+    }
+
+    if is_markdown_table_content(trimmed) || is_arrow_glossary_content(trimmed) {
+        return parse_txt_glossary(content);
     }
 
     // 自动判断分隔符是逗号还是制表符
@@ -233,15 +357,11 @@ pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
         Some(Ok(row)) => row,
         _ => return entries,
     };
-    let headers: Vec<String> = first.iter().map(|s| s.trim().to_lowercase()).collect();
-    let column = |aliases: &[&str]| headers.iter().position(|h| aliases.contains(&h.as_str()));
-    let source_header = column(&["原词", "原文", "英文", "源语言", "source", "english", "en", "term", "key"]);
-    let target_header = column(&["译文", "翻译", "中文", "目标语言", "target", "translation", "chinese", "zh", "value"]);
+    let raw_headers: Vec<String> = first.iter().map(|s| s.to_string()).collect();
     let (col_source, col_target, col_category, col_note) =
-        if let (Some(src), Some(tgt)) = (source_header, target_header) {
+        if let Some(cols) = detect_glossary_columns(&raw_headers) {
             records.next();
-            (src, tgt, column(&["分类", "类别", "标签", "category", "tag"]),
-                column(&["备注", "说明", "note", "comment", "context"]))
+            cols
         } else {
             (0, 1, Some(2), Some(3))
         };
@@ -271,17 +391,73 @@ pub fn parse_csv_or_tsv(content: &str) -> Vec<UserGlossaryEntry> {
     entries
 }
 
-/// 解析 TXT 自由文本格式（每行: 原词 = 译文, 原词 -> 译文, 或 制表符分割）
+/// 解析 TXT / Markdown 自由文本格式
+/// 支持：GFM Markdown 表格（`| 原词 | 译文 | 分类 | 备注 |`）、箭头分隔（`->` / `→` / `=>` / `➔`）、
+/// 等号/冒号/制表符分隔（`==` / `=` / `:` / `：` / `\t`）
 pub fn parse_txt_glossary(content: &str) -> Vec<UserGlossaryEntry> {
     let mut entries = Vec::new();
-    let separators = ["==", "=>", "=", "➔", "->", ":", "：", "\t"];
+    let separators = ["==", "=>", "->", "→", "➔", "=", ":", "：", "\t"];
+    let mut in_md_table = false;
+    let mut md_cols: (usize, usize, Option<usize>, Option<usize>) = (0, 1, Some(2), Some(3));
 
-    for (idx, line) in content.lines().enumerate() {
+    for line in content.lines() {
         let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l.starts_with("//") {
+        if l.is_empty() {
+            in_md_table = false;
+            md_cols = (0, 1, Some(2), Some(3));
+            continue;
+        }
+        if l.starts_with('#') || l.starts_with("//") {
             continue;
         }
 
+        // 1. 优先识别 GFM Markdown 表格行
+        let has_higher_sep = separators.iter().any(|&sep| l.contains(sep));
+        let looks_like_md_row = (l.starts_with('|') && l.matches('|').count() >= 2)
+            || (l.contains('|') && (in_md_table || !has_higher_sep));
+
+        if looks_like_md_row {
+            if let Some(cells) = split_markdown_table_cells(l) {
+                if is_markdown_separator_row(&cells) {
+                    in_md_table = true;
+                    continue;
+                }
+                if let Some(detected_cols) = detect_glossary_columns(&cells) {
+                    in_md_table = true;
+                    md_cols = detected_cols;
+                    continue;
+                }
+                in_md_table = true;
+                let (col_src, col_tgt, col_cat, col_note) = md_cols;
+                let src = cells.get(col_src).map(|s| s.trim()).unwrap_or("");
+                let tgt = cells.get(col_tgt).map(|s| s.trim()).unwrap_or("");
+                if !src.is_empty() && !tgt.is_empty() {
+                    let cat = col_cat
+                        .and_then(|idx| cells.get(idx))
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    let final_cat = if cat.is_empty() { "通用" } else { cat };
+                    let note = col_note
+                        .and_then(|idx| cells.get(idx))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    entries.push(UserGlossaryEntry {
+                        id: format!("term-{}", entries.len() + 1),
+                        source: src.to_string(),
+                        target: tgt.to_string(),
+                        category: final_cat.to_string(),
+                        note,
+                        created_at: default_timestamp(),
+                    });
+                }
+                continue;
+            }
+        }
+
+        in_md_table = false;
+        md_cols = (0, 1, Some(2), Some(3));
+
+        // 2. 箭头 / 等号 / 冒号 / 制表符分隔行
         let mut matched_sep = None;
         for &sep in &separators {
             if l.contains(sep) {
@@ -297,7 +473,7 @@ pub fn parse_txt_glossary(content: &str) -> Vec<UserGlossaryEntry> {
                 let tgt = parts[1].trim();
                 if !src.is_empty() && !tgt.is_empty() {
                     entries.push(UserGlossaryEntry {
-                        id: format!("term-{}", idx + 1),
+                        id: format!("term-{}", entries.len() + 1),
                         source: src.to_string(),
                         target: tgt.to_string(),
                         category: "通用".to_string(),
@@ -451,5 +627,61 @@ mod tests {
         assert_eq!(store.get_all()[0].target, "反照率 (基础色)");
 
         let _ = store.clear_all();
+    }
+
+    #[test]
+    fn test_parse_markdown_table_glossary() {
+        let md_table = r#"
+# Blender 常用术语
+| 原词 | 译文 | 分类 | 备注 |
+| :--- | :--- | :---: | ---: |
+| Principled BSDF | 原理化 BSDF | Blender | 主着色器 |
+| Roughness | 粗糙度 | PBR | |
+| Ambient Occlusion | 环境光遮蔽 | | |
+"#;
+        // Both parse_txt_glossary and parse_csv_or_tsv must parse GFM Markdown tables cleanly
+        for items in [parse_txt_glossary(md_table), parse_csv_or_tsv(md_table)] {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].source, "Principled BSDF");
+            assert_eq!(items[0].target, "原理化 BSDF");
+            assert_eq!(items[0].category, "Blender");
+            assert_eq!(items[0].note.as_deref(), Some("主着色器"));
+
+            assert_eq!(items[1].source, "Roughness");
+            assert_eq!(items[1].target, "粗糙度");
+            assert_eq!(items[1].category, "PBR");
+            assert_eq!(items[1].note, None);
+
+            assert_eq!(items[2].source, "Ambient Occlusion");
+            assert_eq!(items[2].target, "环境光遮蔽");
+            assert_eq!(items[2].category, "通用");
+            assert_eq!(items[2].note, None);
+        }
+
+        // English headers + reordered columns + compact separator row
+        let md_reordered = "| Source | Category | Target |\n|---|---|---|\n| Albedo | PBR | 反照率 |\n";
+        let reordered = parse_csv_or_tsv(md_reordered);
+        assert_eq!(reordered.len(), 1);
+        assert_eq!(reordered[0].source, "Albedo");
+        assert_eq!(reordered[0].target, "反照率");
+        assert_eq!(reordered[0].category, "PBR");
+    }
+
+    #[test]
+    fn test_parse_arrow_separated_glossary() {
+        let arrow_data = "\
+Subsurface Scattering -> 次表面散射
+Roughness → 粗糙度
+Metallic => 金属度
+";
+        for items in [parse_txt_glossary(arrow_data), parse_csv_or_tsv(arrow_data)] {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].source, "Subsurface Scattering");
+            assert_eq!(items[0].target, "次表面散射");
+            assert_eq!(items[1].source, "Roughness");
+            assert_eq!(items[1].target, "粗糙度");
+            assert_eq!(items[2].source, "Metallic");
+            assert_eq!(items[2].target, "金属度");
+        }
     }
 }
