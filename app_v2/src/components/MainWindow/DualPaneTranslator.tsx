@@ -53,7 +53,7 @@ import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
 import { composeTranslatedImageDataUrl, dataUrlToBlob } from "../../services/composeTranslatedImage";
-import { diffTokens } from "../../services/textDiffHighlight";
+import { diffTokens, type DiffToken } from "../../services/textDiffHighlight";
 import {
   parseSubtitleTimeline,
   extractAlignedSubtitleParagraphs,
@@ -667,6 +667,97 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: "ro", name: "罗马尼亚语 (Română)" },
 ];
 
+export interface MultiLangOption {
+  code: LanguageCode;
+  label: string;
+}
+
+export const MULTILANG_MATRIX_OPTIONS: MultiLangOption[] = [
+  { code: 'zh-CN', label: '简体中文' },
+  { code: 'en', label: 'English' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+  { code: 'de', label: '德语' },
+  { code: 'fr', label: '法语' },
+  { code: 'es', label: '西班牙语' },
+  { code: 'ru', label: '俄语' },
+  { code: 'zh-TW', label: '繁體中文' },
+];
+
+export const DEFAULT_MULTILANG_TARGETS: LanguageCode[] = ['zh-CN', 'en', 'ja'];
+
+export interface MultiLangCardResult {
+  status: 'idle' | 'loading' | 'done' | 'error';
+  translated: string;
+  engineName?: string;
+  error?: string;
+}
+
+export function buildMultiLangI18nJson(
+  source: string,
+  targets: LanguageCode[],
+  results: Record<string, MultiLangCardResult>
+): string {
+  const translations: Record<string, string> = {};
+  for (const code of targets) {
+    const entry = results[code];
+    if (entry && entry.translated.trim()) {
+      translations[code] = entry.translated.trim();
+    }
+  }
+  return JSON.stringify(
+    {
+      source: source.trim(),
+      translations,
+    },
+    null,
+    2
+  );
+}
+
+export function buildMultiLangMarkdownTable(
+  source: string,
+  targets: LanguageCode[],
+  results: Record<string, MultiLangCardResult>
+): string {
+  const escapeCell = (val: string) =>
+    val.replace(/\|/g, '\\|').replace(/\r?\n/g, '<br/>').trim();
+  const lines = [
+    `> 原文：${source.trim()}`,
+    '',
+    '| 语种 | 代码 | 译文 |',
+    '| --- | --- | --- |',
+  ];
+  for (const code of targets) {
+    const opt = MULTILANG_MATRIX_OPTIONS.find((o) => o.code === code);
+    const label = opt?.label || code;
+    const translated = results[code]?.translated?.trim() || '—';
+    lines.push(`| ${escapeCell(label)} | \`${code}\` | ${escapeCell(translated)} |`);
+  }
+  return lines.join('\n');
+}
+
+export function resolveBackTranslateTargetLang(
+  sourceLang: LanguageCode,
+  detectedLang: LanguageCode | undefined,
+  sourceText: string,
+  targetLang: LanguageCode
+): LanguageCode {
+  if (sourceLang && sourceLang !== 'auto') {
+    return sourceLang;
+  }
+  if (detectedLang && detectedLang !== 'auto' && detectedLang !== targetLang) {
+    return detectedLang;
+  }
+  if (sourceText.trim()) {
+    const { detected } = detectLanguage(sourceText.trim());
+    if (detected && detected !== 'auto' && detected !== targetLang) {
+      return detected;
+    }
+  }
+  return targetLang === 'zh-CN' || targetLang === 'zh-TW' ? 'en' : 'zh-CN';
+}
+
 function getShortEngineName(fullName: string): string {
   if (!fullName) return '';
   if (fullName.includes('AI') || fullName.includes('LLM') || fullName.includes('深度翻译')) {
@@ -1163,6 +1254,30 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const [snippetSavedNotice, setSnippetSavedNotice] = useState(false);
   const snippetNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const snippetsMenuRef = useRef<HTMLDivElement>(null);
+
+  // Wave 5: 多语种矩阵同时广播翻译状态
+  const [isMultiLangOpen, setIsMultiLangOpen] = useState(false);
+  const [multiLangTargets, setMultiLangTargets] = useState<LanguageCode[]>(DEFAULT_MULTILANG_TARGETS);
+  const [multiLangRunning, setMultiLangRunning] = useState(false);
+  const [multiLangResults, setMultiLangResults] = useState<Record<string, MultiLangCardResult>>({});
+  const [multiLangCopiedCode, setMultiLangCopiedCode] = useState<string | null>(null);
+  const [multiLangExportedJson, setMultiLangExportedJson] = useState(false);
+  const [multiLangCopiedMd, setMultiLangCopiedMd] = useState(false);
+  const multiLangSeqRef = useRef(0);
+  const multiLangJsonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const multiLangMdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Wave 5: 一键回译语义保真校验状态
+  const [backTranslateState, setBackTranslateState] = useState<{
+    status: 'loading' | 'done' | 'error';
+    targetLang: LanguageCode;
+    text: string;
+    similarity: number;
+    diff: DiffToken[];
+    error?: string;
+  } | null>(null);
+  const [backTranslateCopied, setBackTranslateCopied] = useState(false);
+  const backTranslateSeqRef = useRef(0);
 
   const openZoomModal = useCallback(
     (item: ImageQueueItem, mode: 'overlay' | 'original' | 'bilingual' | 'text') => {
@@ -3272,6 +3387,227 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     );
   }, [sourceText, currentTranslationText]);
 
+  // 原文或目标语种变化时自动清除过期的回译校验卡
+  useEffect(() => {
+    ++backTranslateSeqRef.current;
+    setBackTranslateState(null);
+  }, [sourceText, targetLang]);
+
+  /** 切换多语种广播矩阵的目标语种胶囊 */
+  const handleToggleMultiLangTarget = useCallback((code: LanguageCode) => {
+    setMultiLangTargets((prev) =>
+      prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code]
+    );
+  }, []);
+
+  /** 并发调用 cmdUniversalTranslate 将当前原文广播翻译至全部选中语种 */
+  const handleRunMultiLangBroadcast = useCallback(async () => {
+    const trimmed = sourceText.trim();
+    if (!trimmed || multiLangTargets.length === 0) return;
+
+    const seq = ++multiLangSeqRef.current;
+    const targetsSnapshot = [...multiLangTargets];
+    setMultiLangRunning(true);
+    setMultiLangResults((prev) => {
+      const next = { ...prev };
+      for (const code of targetsSnapshot) {
+        next[code] = {
+          status: 'loading',
+          translated: prev[code]?.translated || '',
+        };
+      }
+      return next;
+    });
+
+    await Promise.allSettled(
+      targetsSnapshot.map(async (code) => {
+        try {
+          const res = await tauriService.cmdUniversalTranslate({
+            text: trimmed,
+            sourceLang,
+            targetLang: code,
+            preset: settings.defaultPreset,
+            llmConfig: settings.llmConfig,
+            llmConfigs: settings.llmConfigs,
+            presetDicts: settings.presetDicts,
+            onlineEngines: settings.onlineEngines,
+            translationTiers: settings.translationTiers,
+            style: settings.translationStyle,
+            baiduAppId: settings.baiduAppId,
+            baiduSecret: settings.baiduSecret,
+            baiduLlmApiKey: settings.baiduLlmApiKey,
+            deeplApiKey: settings.deeplApiKey,
+            deeplCustomUrl: settings.deeplCustomUrl,
+            volcengineAccessKey: settings.volcengineAccessKey,
+            volcengineSecretKey: settings.volcengineSecretKey,
+            yandexApiKey: settings.yandexApiKey,
+            yandexFolderId: settings.yandexFolderId,
+          });
+          if (seq !== multiLangSeqRef.current) return;
+          const translated =
+            (res.mainTranslation || res.engines?.[0]?.translated || '').trim();
+          const engineName = res.engines?.[0]?.engineName;
+          setMultiLangResults((prev) => ({
+            ...prev,
+            [code]: {
+              status: translated ? 'done' : 'error',
+              translated,
+              engineName,
+              error: translated ? undefined : '未返回有效译文',
+            },
+          }));
+        } catch (err) {
+          if (seq !== multiLangSeqRef.current) return;
+          const msg = err instanceof Error ? err.message : String(err || '翻译失败');
+          setMultiLangResults((prev) => ({
+            ...prev,
+            [code]: {
+              status: 'error',
+              translated: '',
+              error: msg,
+            },
+          }));
+        }
+      })
+    );
+
+    if (seq === multiLangSeqRef.current) {
+      setMultiLangRunning(false);
+    }
+  }, [sourceText, multiLangTargets, sourceLang, settings]);
+
+  /** 导出多语种广播结果为 i18n JSON（支持浏览器下载，受限环境回退剪贴板） */
+  const handleExportMultiLangJson = useCallback(() => {
+    const jsonContent = buildMultiLangI18nJson(sourceText, multiLangTargets, multiLangResults);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const filename = `catwalk_i18n_${ts}.json`;
+
+    let downloaded = false;
+    if (
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      try {
+        const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+        downloaded = true;
+      } catch {
+        downloaded = false;
+      }
+    }
+
+    if (!downloaded && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(jsonContent).catch(() => {});
+    }
+
+    setMultiLangExportedJson(true);
+    if (multiLangJsonTimerRef.current) clearTimeout(multiLangJsonTimerRef.current);
+    multiLangJsonTimerRef.current = setTimeout(() => setMultiLangExportedJson(false), 2000);
+  }, [sourceText, multiLangTargets, multiLangResults]);
+
+  /** 复制多语种广播结果为 Markdown 多语对照表 */
+  const handleCopyMultiLangMarkdown = useCallback(() => {
+    const md = buildMultiLangMarkdownTable(sourceText, multiLangTargets, multiLangResults);
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(md).catch(() => {});
+    }
+    setMultiLangCopiedMd(true);
+    if (multiLangMdTimerRef.current) clearTimeout(multiLangMdTimerRef.current);
+    multiLangMdTimerRef.current = setTimeout(() => setMultiLangCopiedMd(false), 2000);
+  }, [sourceText, multiLangTargets, multiLangResults]);
+
+  /** 一键回译语义保真校验：将当前译文反向翻译回源语言并计算 diffTokens 保真度 */
+  const handleBackTranslate = useCallback(async () => {
+    const trimmedTranslation = currentTranslationText.trim();
+    if (!trimmedTranslation) return;
+
+    const backTargetLang = resolveBackTranslateTargetLang(
+      sourceLang,
+      response?.detectedLang,
+      sourceText,
+      targetLang
+    );
+    const seq = ++backTranslateSeqRef.current;
+
+    setBackTranslateState({
+      status: 'loading',
+      targetLang: backTargetLang,
+      text: '',
+      similarity: 0,
+      diff: [],
+    });
+
+    try {
+      const res = await tauriService.cmdUniversalTranslate({
+        text: trimmedTranslation,
+        sourceLang: targetLang,
+        targetLang: backTargetLang,
+        preset: settings.defaultPreset,
+        llmConfig: settings.llmConfig,
+        llmConfigs: settings.llmConfigs,
+        presetDicts: settings.presetDicts,
+        onlineEngines: settings.onlineEngines,
+        translationTiers: settings.translationTiers,
+        style: settings.translationStyle,
+        baiduAppId: settings.baiduAppId,
+        baiduSecret: settings.baiduSecret,
+        baiduLlmApiKey: settings.baiduLlmApiKey,
+        deeplApiKey: settings.deeplApiKey,
+        deeplCustomUrl: settings.deeplCustomUrl,
+        volcengineAccessKey: settings.volcengineAccessKey,
+        volcengineSecretKey: settings.volcengineSecretKey,
+        yandexApiKey: settings.yandexApiKey,
+        yandexFolderId: settings.yandexFolderId,
+      });
+      if (seq !== backTranslateSeqRef.current) return;
+
+      const backText = (res.mainTranslation || res.engines?.[0]?.translated || '').trim();
+      if (!backText) {
+        setBackTranslateState({
+          status: 'error',
+          targetLang: backTargetLang,
+          text: '',
+          similarity: 0,
+          diff: [],
+          error: '回译未返回有效文本',
+        });
+        return;
+      }
+
+      const diffRes = diffTokens(sourceText.trim(), backText);
+      setBackTranslateState({
+        status: 'done',
+        targetLang: backTargetLang,
+        text: backText,
+        similarity: diffRes.similarity,
+        diff: diffRes.tokens,
+      });
+    } catch (err) {
+      if (seq !== backTranslateSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err || '回译请求失败');
+      setBackTranslateState({
+        status: 'error',
+        targetLang: backTargetLang,
+        text: '',
+        similarity: 0,
+        diff: [],
+        error: msg,
+      });
+    }
+  }, [currentTranslationText, sourceLang, response?.detectedLang, sourceText, targetLang, settings]);
+
   /** 监听外部模块（如快捷查词/划词/Spotlight）发来的转入翻译事件 */
   useEffect(() => {
     const handleOpenInTranslator = (event: Event) => {
@@ -4116,13 +4452,29 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           />
         </div>
 
-        {/* 右侧：方案 C 外露三段式风格胶囊 + AI 副驾抽屉开关 */}
+        {/* 右侧：方案 C 外露三段式风格胶囊 + 多语种广播 + AI 副驾抽屉开关 */}
         <div className="flex flex-wrap items-center gap-2">
           <TranslationStyleDropdown
             variant="segmented"
             value={settings.translationStyle || 'free'}
             onChange={setTranslationStyle}
           />
+
+          <button
+            type="button"
+            data-testid="multilang-matrix-toggle"
+            aria-expanded={isMultiLangOpen}
+            onClick={() => setIsMultiLangOpen((v) => !v)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition cursor-pointer active:scale-95"
+            style={{
+              background: isMultiLangOpen ? 'var(--accent-soft)' : 'var(--g-surface-2)',
+              borderColor: isMultiLangOpen ? 'var(--accent-border)' : 'var(--g-hairline)',
+              color: isMultiLangOpen ? 'var(--accent-text)' : 'var(--g-text-2)',
+            }}
+            title={isMultiLangOpen ? "收起多语种矩阵同时广播翻译面板" : "展开多语种矩阵同时广播翻译面板"}
+          >
+            <span>🌐 多语种广播</span>
+          </button>
 
           <button
             type="button"
@@ -5361,6 +5713,33 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
                   <button
                     type="button"
+                    data-testid="back-translate-btn"
+                    disabled={backTranslateState?.status === 'loading'}
+                    onClick={() => void handleBackTranslate()}
+                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 disabled:opacity-60"
+                    style={
+                      backTranslateState
+                        ? {
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }
+                        : undefined
+                    }
+                    title="将当前译文反向翻译回源语言，通过词级对比校验语义保真度"
+                  >
+                    {backTranslateState?.status === 'loading' ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>回译校验中…</span>
+                      </>
+                    ) : (
+                      <span>🔄 回译校验</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handlePinTranslation}
                     className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
                     title="贴图到桌面（置顶小窗，可拖拽 / 滚轮缩放）"
@@ -5567,6 +5946,383 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           )}
         </div>
         </div>
+
+        {/* Wave 5: 🔄 一键回译语义保真校验玻璃卡片 */}
+        {backTranslateState && (
+          <div
+            data-testid="back-translate-card"
+            className="translator-pane flex flex-col gap-2.5 px-4 py-3 rounded-2xl border backdrop-blur-xl text-xs transition-all"
+            style={{
+              background: 'var(--g-surface)',
+              borderColor: 'var(--accent-border)',
+              color: 'var(--g-text-1)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+              <div className="flex items-center flex-wrap gap-2 min-w-0">
+                <span className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--accent-text)' }}>
+                  <span>🔄 回译语义保真校验</span>
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10.5px] font-mono border"
+                  style={{
+                    background: 'var(--g-surface-2)',
+                    borderColor: 'var(--g-hairline)',
+                    color: 'var(--g-text-2)',
+                  }}
+                >
+                  {targetLang} → {backTranslateState.targetLang}
+                </span>
+                {backTranslateState.status === 'done' && (
+                  <span
+                    data-testid="back-translate-fidelity-badge"
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                      backTranslateState.similarity >= 80
+                        ? isLight
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700'
+                          : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                        : backTranslateState.similarity >= 50
+                        ? isLight
+                          ? 'bg-amber-500/15 border-amber-500/35 text-amber-700'
+                          : 'bg-amber-500/20 border-amber-400/40 text-amber-300'
+                        : isLight
+                        ? 'bg-rose-500/15 border-rose-500/35 text-rose-700'
+                        : 'bg-rose-500/20 border-rose-400/40 text-rose-300'
+                    }`}
+                  >
+                    语义保真度 {backTranslateState.similarity}%
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {backTranslateState.status === 'done' && backTranslateState.text && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText?.(backTranslateState.text);
+                      setBackTranslateCopied(true);
+                      setTimeout(() => setBackTranslateCopied(false), 1600);
+                    }}
+                    className="lg-btn px-2 py-1 rounded-lg text-[11px] cursor-pointer"
+                    title="复制回译文本"
+                  >
+                    {backTranslateCopied ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-500" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>复制回译</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="关闭回译校验卡片"
+                  onClick={() => setBackTranslateState(null)}
+                  className="p-1 rounded-lg hover:bg-[var(--g-surface-3)] transition cursor-pointer"
+                  style={{ color: 'var(--g-text-3)' }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {backTranslateState.status === 'loading' ? (
+              <div className="flex items-center gap-2 py-1.5" style={{ color: 'var(--g-text-2)' }}>
+                <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-text)' }} />
+                <span>正在将译文回译至 {backTranslateState.targetLang} 并计算语义保真度…</span>
+              </div>
+            ) : backTranslateState.status === 'error' ? (
+              <div className="flex items-center gap-2 py-1 text-rose-500">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{backTranslateState.error || '回译校验失败'}</span>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p
+                  data-testid="back-translate-text"
+                  className="text-sm font-medium leading-relaxed break-words select-text"
+                  style={{ color: 'var(--g-text-1)' }}
+                >
+                  {backTranslateState.text}
+                </p>
+                {backTranslateState.diff.length > 0 && (
+                  <div
+                    className="px-2.5 py-2 rounded-xl border text-[11.5px] leading-relaxed break-words"
+                    style={{
+                      background: 'var(--g-surface-2)',
+                      borderColor: 'var(--g-hairline)',
+                      color: 'var(--g-text-2)',
+                    }}
+                  >
+                    <span className="font-semibold mr-1.5 opacity-80">原文比对：</span>
+                    {backTranslateState.diff.map((tok, i) => {
+                      if (tok.type === 'added') {
+                        return (
+                          <span
+                            key={`bt-diff-${i}`}
+                            data-diff-type="added"
+                            className={`px-0.5 rounded ${
+                              isLight ? 'bg-emerald-500/20 text-emerald-800' : 'bg-emerald-400/20 text-emerald-200'
+                            }`}
+                          >
+                            {tok.text}
+                          </span>
+                        );
+                      }
+                      if (tok.type === 'removed') {
+                        return (
+                          <span
+                            key={`bt-diff-${i}`}
+                            data-diff-type="removed"
+                            className={`px-0.5 rounded line-through opacity-70 ${
+                              isLight ? 'bg-rose-500/15 text-rose-700' : 'bg-rose-400/20 text-rose-300'
+                            }`}
+                          >
+                            {tok.text}
+                          </span>
+                        );
+                      }
+                      return <span key={`bt-diff-${i}`}>{tok.text}</span>;
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Wave 5: 🌐 多语种矩阵同时广播翻译 Liquid Glass 面板 */}
+        {isMultiLangOpen && (
+          <div
+            data-testid="multilang-matrix-panel"
+            className="translator-pane flex flex-col gap-3 p-4 rounded-2xl border backdrop-blur-xl text-xs transition-all"
+            style={{
+              background: 'var(--g-surface)',
+              borderColor: 'var(--accent-border)',
+              color: 'var(--g-text-1)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+              <div className="flex items-center gap-2 min-w-0">
+                <Globe className="h-4 w-4 shrink-0" style={{ color: 'var(--accent-text)' }} />
+                <span className="text-sm font-bold truncate">多语种矩阵并发广播</span>
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10.5px] font-mono border"
+                  style={{
+                    background: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent-text)',
+                  }}
+                >
+                  已选 {multiLangTargets.length} 语种
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="multilang-run-btn"
+                  disabled={!sourceText.trim() || multiLangTargets.length === 0 || multiLangRunning}
+                  onClick={() => void handleRunMultiLangBroadcast()}
+                  className="lg-btn lg-btn-primary px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  {multiLangRunning ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>并发翻译中…</span>
+                    </>
+                  ) : (
+                    <span>⚡ 一键并发译出 {multiLangTargets.length} 语种</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="multilang-export-json-btn"
+                  disabled={!multiLangTargets.some((c) => Boolean(multiLangResults[c]?.translated?.trim()))}
+                  onClick={handleExportMultiLangJson}
+                  className="lg-btn px-2.5 py-1.5 rounded-xl text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  title="导出全部多语种译文为标准 i18n JSON 文件"
+                >
+                  {multiLangExportedJson ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span>已导出 JSON</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5" />
+                      <span>导出 i18n JSON</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="multilang-copy-md-btn"
+                  disabled={!multiLangTargets.some((c) => Boolean(multiLangResults[c]?.translated?.trim()))}
+                  onClick={handleCopyMultiLangMarkdown}
+                  className="lg-btn px-2.5 py-1.5 rounded-xl text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  title="复制所有多语种译文为 Markdown 表格"
+                >
+                  {multiLangCopiedMd ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span>已复制多语表</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>复制 Markdown 多语表</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="关闭多语种广播面板"
+                  onClick={() => setIsMultiLangOpen(false)}
+                  className="p-1.5 rounded-lg hover:bg-[var(--g-surface-3)] transition cursor-pointer"
+                  style={{ color: 'var(--g-text-3)' }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* 目标语种多选胶囊 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {MULTILANG_MATRIX_OPTIONS.map((opt) => {
+                const isSelected = multiLangTargets.includes(opt.code);
+                return (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    data-testid={`multilang-chip-${opt.code}`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleToggleMultiLangTarget(opt.code)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11.5px] font-medium transition cursor-pointer active:scale-95"
+                    style={
+                      isSelected
+                        ? {
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-text)',
+                          }
+                        : {
+                            background: 'var(--g-surface-2)',
+                            borderColor: 'var(--g-hairline)',
+                            color: 'var(--g-text-2)',
+                          }
+                    }
+                  >
+                    {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 自适应多语种结果卡片网格 */}
+            {multiLangTargets.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {multiLangTargets.map((code) => {
+                  const opt = MULTILANG_MATRIX_OPTIONS.find((o) => o.code === code);
+                  const entry = multiLangResults[code];
+                  const isCardCopied = multiLangCopiedCode === code;
+                  return (
+                    <div
+                      key={code}
+                      data-testid={`multilang-card-${code}`}
+                      className="flex flex-col justify-between gap-2 p-3 rounded-xl border transition"
+                      style={{
+                        background: 'var(--g-surface-2)',
+                        borderColor:
+                          entry?.status === 'done' ? 'var(--accent-border)' : 'var(--g-hairline)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 pb-1.5 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold truncate" style={{ color: 'var(--g-text-1)' }}>
+                            {opt?.label || code}
+                          </span>
+                          <span
+                            className="text-[10px] font-mono px-1.5 py-0.5 rounded-md opacity-75"
+                            style={{ background: 'var(--g-surface)', color: 'var(--g-text-3)' }}
+                          >
+                            {code}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`multilang-speak-${code}`}
+                            disabled={!entry?.translated?.trim()}
+                            onClick={() => entry?.translated && handleSpeech(entry.translated, code)}
+                            className="p-1 rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] transition cursor-pointer disabled:opacity-35"
+                            style={{ color: 'var(--g-text-2)' }}
+                            title={`朗读 ${opt?.label || code} 译文`}
+                          >
+                            <Volume2 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`multilang-copy-${code}`}
+                            disabled={!entry?.translated?.trim()}
+                            onClick={() => {
+                              if (!entry?.translated) return;
+                              navigator.clipboard?.writeText?.(entry.translated);
+                              setMultiLangCopiedCode(code);
+                              setTimeout(
+                                () => setMultiLangCopiedCode((cur) => (cur === code ? null : cur)),
+                                1500
+                              );
+                            }}
+                            className="p-1 rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] transition cursor-pointer disabled:opacity-35"
+                            style={{ color: 'var(--g-text-2)' }}
+                            title={`复制 ${opt?.label || code} 译文`}
+                          >
+                            {isCardCopied ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="min-h-[44px] text-[13px] leading-relaxed break-words select-text">
+                        {entry?.status === 'loading' ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: 'var(--g-text-3)' }}>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent-text)' }} />
+                            <span>正在翻译…</span>
+                          </span>
+                        ) : entry?.status === 'error' ? (
+                          <span className="text-xs text-rose-500">{entry.error || '翻译失败'}</span>
+                        ) : entry?.translated ? (
+                          <p style={{ color: 'var(--g-text-1)' }}>{entry.translated}</p>
+                        ) : (
+                          <span className="text-xs opacity-60" style={{ color: 'var(--g-text-3)' }}>
+                            点击上方“一键并发译出”生成译文
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="py-3 text-center text-xs" style={{ color: 'var(--g-text-3)' }}>
+                请至少选择一个目标语种
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 实时术语命中透视栏：匹配用户专属术语库与自定义词典，点击胶囊一键复制译文 */}
         {matchedGlossaryTerms.length > 0 && (
