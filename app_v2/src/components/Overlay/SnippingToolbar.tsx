@@ -30,11 +30,11 @@ import type { OverlayBackdropMode } from './OverlayBlockCard';
 
 export type AnnotationTool = 'rect' | 'arrow' | 'pen' | 'mosaic' | 'text' | null;
 
-const BACKDROP_MODE_OPTIONS: { value: OverlayBackdropMode; label: string; title: string }[] = [
-  { value: 'seamless', label: '无痕', title: '无痕融色 · 默认贴合原图背景 (B)' },
-  { value: 'glass', label: '毛玻璃', title: '毛玻璃透景 · 适合游戏 HUD / 3D 视口 / 复杂摄影图 (B)' },
-  { value: 'contrast', label: '高对比', title: '高对比护眼 · 适合密排文档 / 灰底浅字 / 极小 UI (B)' },
-  { value: 'stroke', label: '描边', title: '纯净双描边 · 适合视频字幕 / 漫画 / 直播监控 (B)' },
+const BACKDROP_MODE_OPTIONS: { value: OverlayBackdropMode; label: string; shortLabel: string; title: string }[] = [
+  { value: 'seamless', label: '无痕', shortLabel: '痕', title: '无痕融色 · 默认贴合原图背景 (B)' },
+  { value: 'glass', label: '毛玻璃', shortLabel: '磨', title: '毛玻璃透景 · 适合游戏 HUD / 3D 视口 / 复杂摄影图 (B)' },
+  { value: 'contrast', label: '高对比', shortLabel: '显', title: '高对比护眼 · 适合密排文档 / 灰底浅字 / 极小 UI (B)' },
+  { value: 'stroke', label: '描边', shortLabel: '边', title: '纯净双描边 · 适合视频字幕 / 漫画 / 直播监控 (B)' },
 ];
 
 export interface SnippingToolbarProps {
@@ -379,12 +379,13 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
               data-testid="overlay-structured-copy-btn"
               onClick={() => onCopyStructuredTable(structuredTableFormat)}
               disabled={isProcessing}
-              className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold transition-all cursor-pointer hover:brightness-110 active:scale-95 disabled:opacity-50 whitespace-nowrap"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-semibold transition-all cursor-pointer hover:brightness-110 active:scale-95 disabled:opacity-50 whitespace-nowrap"
               style={{ color: 'var(--accent-text)' }}
               title={`按空间行列聚类复制为 ${structuredTableFormat === 'tsv' ? 'Excel TSV' : 'Markdown 表格'} (快捷键 T)`}
             >
               <Table2 className="w-3 h-3 shrink-0" />
-              <span>📊 复制表格</span>
+              <span aria-hidden="true">表</span>
+              <span className="sr-only">复制表格</span>
             </button>
             {onToggleStructuredTableFormat && (
               <button
@@ -470,9 +471,10 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
                 key={opt.value}
                 type="button"
                 data-testid={`backdrop-mode-${opt.value}`}
+                aria-label={opt.label}
                 aria-pressed={active}
                 onClick={() => onSelectBackdropMode?.(opt.value)}
-                className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap"
+                className="px-1.5 py-0.5 rounded-full text-[11px] font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap"
                 style={
                   active
                     ? {
@@ -484,7 +486,7 @@ export const SnippingToolbar: React.FC<SnippingToolbarProps> = ({
                 }
                 title={opt.title}
               >
-                {opt.label}
+                {opt.shortLabel}
               </button>
             );
           })}

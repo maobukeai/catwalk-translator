@@ -96,7 +96,12 @@ function hasTranslatedMain(response: UniversalTranslationResponse) {
     (matching.length ? matching : response.engines).some(hasUsableTranslation);
 }
 
-export const SUPPORTED_DOC_EXTENSIONS = ['.txt', '.md', '.srt', '.vtt', '.csv', '.json'] as const;
+export const SUPPORTED_DOC_EXTENSIONS = [
+  '.txt', '.md', '.markdown', '.srt', '.vtt', '.ass', '.ssa', '.lrc',
+  '.csv', '.tsv', '.json', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
+  '.xml', '.html', '.htm', '.log', '.rst', '.tex', '.po',
+  '.py', '.js', '.ts', '.tsx', '.jsx', '.rs', '.c', '.cpp', '.h', '.cs', '.java', '.go',
+] as const;
 export const MAX_IMPORTED_DOC_CHARS = 20_000;
 
 export interface ParsedDocumentResult {
@@ -690,6 +695,7 @@ export interface MultiLangCardResult {
   status: 'idle' | 'loading' | 'done' | 'error';
   translated: string;
   engineName?: string;
+  latencyMs?: number;
   error?: string;
 }
 
@@ -1263,7 +1269,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const [multiLangCopiedCode, setMultiLangCopiedCode] = useState<string | null>(null);
   const [multiLangExportedJson, setMultiLangExportedJson] = useState(false);
   const [multiLangCopiedMd, setMultiLangCopiedMd] = useState(false);
+  const [multiLangAiRefine, setMultiLangAiRefine] = useState(false);
   const multiLangSeqRef = useRef(0);
+  const multiLangCacheRef = useRef<Map<string, { translated: string; engineName?: string; latencyMs: number }>>(new Map());
   const multiLangJsonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const multiLangMdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1312,6 +1320,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     }
   };
   const [imageDragOver, setImageDragOver] = useState(false);
+  const [unsupportedDropNotice, setUnsupportedDropNotice] = useState<string | null>(null);
+  const unsupportedDropTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [deepAnalysis, setDeepAnalysis] = useState<AiDeepTranslationAnalysis | null>(null);
   const [deepLoading, setDeepLoading] = useState(false);
   const [deepError, setDeepError] = useState<string | null>(null);
@@ -1394,6 +1404,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (adoptedEngineTimerRef.current) clearTimeout(adoptedEngineTimerRef.current);
       if (compactedTimerRef.current) clearTimeout(compactedTimerRef.current);
       if (snippetNoticeTimerRef.current) clearTimeout(snippetNoticeTimerRef.current);
+      if (unsupportedDropTimerRef.current) clearTimeout(unsupportedDropTimerRef.current);
+      if (multiLangJsonTimerRef.current) clearTimeout(multiLangJsonTimerRef.current);
+      if (multiLangMdTimerRef.current) clearTimeout(multiLangMdTimerRef.current);
     };
   }, []);
 
@@ -2914,11 +2927,30 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       setImageDragOver(false);
       const allFiles = Array.from(e.dataTransfer?.files || []);
       if (!allFiles.length) return;
-      const imageFiles = allFiles.filter((f) => f.type.startsWith("image/"));
-      const docFiles = allFiles.filter((f) => !f.type.startsWith("image/") && isSupportedDocFile(f));
-      if (imageFiles.length || docFiles.length) {
-        e.preventDefault();
+      e.preventDefault();
+      e.stopPropagation();
+      const isImageFile = (f: File) =>
+        f.type.startsWith("image/") ||
+        /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico|jfif|tiff?)$/i.test(f.name);
+      const imageFiles = allFiles.filter(isImageFile);
+      const docFiles = allFiles.filter((f) => !isImageFile(f) && isSupportedDocFile(f));
+      if (!imageFiles.length && !docFiles.length) {
+        const unsupportedName = allFiles[0]?.name || '该文件';
+        setUnsupportedDropNotice(
+          `暂不支持直接导入 ${unsupportedName}（二进制格式），请拖入文本/字幕/代码文件或使用截图翻译`
+        );
+        if (unsupportedDropTimerRef.current) clearTimeout(unsupportedDropTimerRef.current);
+        unsupportedDropTimerRef.current = setTimeout(() => {
+          setUnsupportedDropNotice(null);
+          unsupportedDropTimerRef.current = null;
+        }, 4500);
+        return;
       }
+      if (unsupportedDropTimerRef.current) {
+        clearTimeout(unsupportedDropTimerRef.current);
+        unsupportedDropTimerRef.current = null;
+      }
+      setUnsupportedDropNotice(null);
       if (imageFiles.length) {
         void enqueueImages(imageFiles);
       }
@@ -3407,25 +3439,56 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
     const seq = ++multiLangSeqRef.current;
     const targetsSnapshot = [...multiLangTargets];
-    setMultiLangRunning(true);
+    const modeTag = multiLangAiRefine ? 'ai' : 'fast';
+    const uncachedTargets: LanguageCode[] = [];
+    const immediateCached: Record<string, MultiLangCardResult> = {};
+
+    for (const code of targetsSnapshot) {
+      const cacheKey = `${trimmed}::${sourceLang}::${code}::${modeTag}`;
+      const cached = multiLangCacheRef.current.get(cacheKey);
+      if (cached) {
+        immediateCached[code] = {
+          status: 'done',
+          translated: cached.translated,
+          engineName: cached.engineName,
+          latencyMs: cached.latencyMs,
+        };
+      } else {
+        uncachedTargets.push(code);
+      }
+    }
+
     setMultiLangResults((prev) => {
       const next = { ...prev };
       for (const code of targetsSnapshot) {
-        next[code] = {
-          status: 'loading',
-          translated: prev[code]?.translated || '',
-        };
+        if (immediateCached[code]) {
+          next[code] = immediateCached[code];
+        } else {
+          next[code] = {
+            status: 'loading',
+            translated: prev[code]?.translated || '',
+          };
+        }
       }
       return next;
     });
 
+    if (uncachedTargets.length === 0) {
+      setMultiLangRunning(false);
+      return;
+    }
+
+    setMultiLangRunning(true);
+
     await Promise.allSettled(
-      targetsSnapshot.map(async (code) => {
+      uncachedTargets.map(async (code) => {
+        const t0 = performance.now();
         try {
           const res = await tauriService.cmdUniversalTranslate({
             text: trimmed,
             sourceLang,
             targetLang: code,
+            skipLlm: !multiLangAiRefine,
             preset: settings.defaultPreset,
             llmConfig: settings.llmConfig,
             llmConfigs: settings.llmConfigs,
@@ -3444,15 +3507,25 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             yandexFolderId: settings.yandexFolderId,
           });
           if (seq !== multiLangSeqRef.current) return;
+          const latencyMs = Math.max(1, Math.round(performance.now() - t0));
           const translated =
             (res.mainTranslation || res.engines?.[0]?.translated || '').trim();
           const engineName = res.engines?.[0]?.engineName;
+          if (translated) {
+            const cacheKey = `${trimmed}::${sourceLang}::${code}::${modeTag}`;
+            if (multiLangCacheRef.current.size >= 200) {
+              const oldestKey = multiLangCacheRef.current.keys().next().value;
+              if (oldestKey !== undefined) multiLangCacheRef.current.delete(oldestKey);
+            }
+            multiLangCacheRef.current.set(cacheKey, { translated, engineName, latencyMs });
+          }
           setMultiLangResults((prev) => ({
             ...prev,
             [code]: {
               status: translated ? 'done' : 'error',
               translated,
               engineName,
+              latencyMs,
               error: translated ? undefined : '未返回有效译文',
             },
           }));
@@ -3474,7 +3547,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     if (seq === multiLangSeqRef.current) {
       setMultiLangRunning(false);
     }
-  }, [sourceText, multiLangTargets, sourceLang, settings]);
+  }, [sourceText, multiLangTargets, sourceLang, settings, multiLangAiRefine]);
 
   /** 导出多语种广播结果为 i18n JSON（支持浏览器下载，受限环境回退剪贴板） */
   const handleExportMultiLangJson = useCallback(() => {
@@ -3554,6 +3627,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         text: trimmedTranslation,
         sourceLang: targetLang,
         targetLang: backTargetLang,
+        skipLlm: true,
         preset: settings.defaultPreset,
         llmConfig: settings.llmConfig,
         llmConfigs: settings.llmConfigs,
@@ -3827,13 +3901,18 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       onPaste={handleNativePaste}
       onDrop={handleNativeDrop}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) {
+        if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
           e.preventDefault();
+          if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = 'copy';
+          }
           setImageDragOver(true);
         }
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setImageDragOver(false);
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setImageDragOver(false);
+        }
       }}
     >
       {/* Page Header */}
@@ -3860,6 +3939,39 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           实时防抖 · 输入即译
         </span>
       </div>
+
+      {unsupportedDropNotice && (
+        <div
+          role="status"
+          data-testid="unsupported-drop-notice"
+          className={`flex items-center justify-between gap-2 px-3.5 py-2 rounded-xl border text-xs transition-all ${
+            isLight
+              ? 'bg-amber-50/95 border-amber-300/80 text-amber-900'
+              : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+            <span className="truncate">{unsupportedDropNotice}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭不支持文件提示"
+            onClick={() => {
+              if (unsupportedDropTimerRef.current) {
+                clearTimeout(unsupportedDropTimerRef.current);
+                unsupportedDropTimerRef.current = null;
+              }
+              setUnsupportedDropNotice(null);
+            }}
+            className={`p-1 rounded-md shrink-0 cursor-pointer transition ${
+              isLight ? 'hover:bg-amber-200/60 text-amber-800' : 'hover:bg-amber-400/20 text-amber-200'
+            }`}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* 图片翻译结果面板（粘贴 / 拖入多张图片，批量排队翻译） */}
       {imageItems.length > 0 && (
@@ -4499,19 +4611,14 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       {/* Main Workspace: Dual Glass Islands + Collapsible AI Copilot Drawer (900px+ 默认左右并排) */}
       <div className="flex flex-col min-[900px]:flex-row gap-4 items-stretch">
         <div className="flex-1 min-w-0 flex flex-col gap-3">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 min-[840px]:grid-cols-2 gap-4">
         {/* Left Pane: Source Input */}
         <div className="translator-pane flex flex-col h-[clamp(270px,42vh,540px)] p-4 rounded-2xl min-w-0">
-          <div className={`flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-2.5 border-b text-xs ${
+          <div className={`flex items-center justify-between gap-1.5 pb-2 border-b text-xs flex-nowrap min-w-0 ${
             isLight ? 'border-black/5 text-slate-700' : 'border-white/5 text-zinc-300'
           }`}>
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className={`font-semibold whitespace-nowrap ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>原文输入</span>
-              <span className={`hidden xl:inline text-[11px] font-normal whitespace-nowrap ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                (实时防抖翻译)
-              </span>
-            </div>
-            <div className="flex items-center flex-wrap gap-1">
+            <span className={`font-semibold whitespace-nowrap shrink-0 ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>原文</span>
+            <div className="flex items-center gap-0.5 flex-nowrap min-w-0 overflow-visible">
               <input
                 ref={imageFileInputRef}
                 type="file"
@@ -4529,7 +4636,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <input
                 ref={docFileInputRef}
                 type="file"
-                accept=".txt,.md,.srt,.vtt,.csv,.json"
+                accept={SUPPORTED_DOC_EXTENSIONS.join(',')}
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -4542,7 +4649,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={() => imageFileInputRef.current?.click()}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
                 title="选择本地图片翻译（亦支持直接 Ctrl+V 粘贴或拖入图片）"
@@ -4554,10 +4661,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 type="button"
                 data-testid="import-doc-button"
                 onClick={() => docFileInputRef.current?.click()}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
-                title="导入本地文档或字幕翻译（支持 .txt/.md/.srt/.vtt/.csv/.json，亦支持直接拖入）"
+                title="导入本地文档、字幕或代码文件翻译（支持直接拖入）"
               >
                 <FileText className="h-3.5 w-3.5 text-emerald-500" />
                 <span>文档</span>
@@ -4565,7 +4672,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={handlePaste}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition cursor-pointer ${
                   isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                 }`}
                 title="粘贴剪贴板文本或图片"
@@ -4579,10 +4686,11 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   data-testid="translator-snippets-btn"
+                  aria-label="常用短语"
                   aria-expanded={isSnippetsOpen}
                   aria-haspopup="dialog"
                   onClick={() => setIsSnippetsOpen((prev) => !prev)}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border whitespace-nowrap transition cursor-pointer ${
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] border whitespace-nowrap shrink-0 transition cursor-pointer ${
                     isSnippetsOpen
                       ? 'font-semibold shadow-xs'
                       : isLight
@@ -4601,7 +4709,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   title="打开常用短语与高频场景模板收藏夹"
                 >
                   <Bookmark className="h-3.5 w-3.5" style={isSnippetsOpen ? { color: 'var(--accent-text)' } : undefined} />
-                  <span>📌 常用短语</span>
+                  <span>短语</span>
                 </button>
 
                 {isSnippetsOpen && (
@@ -4609,7 +4717,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                     role="dialog"
                     aria-label="常用短语与模板收藏夹"
                     data-testid="translator-snippets-popover"
-                    className={`absolute right-0 top-[calc(100%+8px)] z-50 w-80 max-w-[calc(100vw-2rem)] p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
+                    className={`vision-popover-frost absolute right-0 top-[calc(100%+8px)] z-50 w-80 max-w-[calc(100vw-2rem)] p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
                       isLight
                         ? 'bg-white/95 border-slate-200/90 text-slate-800 shadow-slate-900/15'
                         : 'bg-zinc-900/95 border-white/15 text-zinc-100 shadow-black/50'
@@ -4768,7 +4876,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       handleSourceTextChange(cleaned);
                     }
                   }}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition cursor-pointer ${
                     isLight
                       ? 'hover:bg-amber-500/10 text-amber-700 hover:text-amber-900'
                       : 'hover:bg-amber-500/15 text-amber-300 hover:text-amber-200'
@@ -4784,8 +4892,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   data-testid="compact-whitespace-btn"
+                  aria-label="压缩空行"
                   onClick={handleCompactWhitespace}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition cursor-pointer ${
                     compactedNotice
                       ? isLight
                         ? 'bg-emerald-500/15 text-emerald-700 font-semibold'
@@ -4804,7 +4913,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                   ) : (
                     <>
                       <Minimize2 className="h-3.5 w-3.5 text-sky-500" />
-                      <span>压缩空行</span>
+                      <span>压缩</span>
                     </>
                   )}
                 </button>
@@ -4813,19 +4922,19 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               {sourceText && (
                 <button
                   type="button"
+                  aria-label="清空原文"
                   onClick={() => {
                     setImportedDoc(null);
                     setSubtitleDoc(null);
                     setSubtitleExportState(null);
                     handleSourceTextChange("");
                   }}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg whitespace-nowrap transition cursor-pointer ${
+                  className={`p-1 rounded-md shrink-0 transition cursor-pointer ${
                     isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                   }`}
                   title="清空内容"
                 >
                   <X className="h-3.5 w-3.5" />
-                  <span>清空</span>
                 </button>
               )}
             </div>
@@ -5168,6 +5277,21 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             </div>
 
             {/* 全部翻译通道一键快速切换面板 */}
+            {response?.engines && response.engines.length > 0 && (
+              <span
+                className="hidden 2xl:inline-block text-[10.5px] font-medium whitespace-nowrap truncate max-w-[180px] shrink-0"
+                style={{ color: 'var(--g-text-3)' }}
+                title={
+                  preferredEngine === 'auto' && currentEngine
+                    ? `智能优选 · ${getShortEngineName(currentEngine.engineName)} · 已汇聚 ${response.engines.length} 个引擎对照结果`
+                    : `已汇聚 ${response.engines.length} 个引擎对照结果`
+                }
+              >
+                {preferredEngine === 'auto' && currentEngine
+                  ? `智能优选 · ${getShortEngineName(currentEngine.engineName)} · 已汇聚 ${response.engines.length} 源`
+                  : `已汇聚 ${response.engines.length} 个引擎对照结果`}
+              </span>
+            )}
             <div ref={engineMenuRef} className="relative shrink-0">
               <button
                 type="button"
@@ -5647,300 +5771,272 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             )}
           </div>
 
-          {(currentTranslationText || (response?.engines && response.engines.length > 0)) && (
-          <div className={`flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t text-xs ${
+          {currentTranslationText && (
+          <div className={`flex items-center justify-between gap-1 pt-2 border-t text-xs flex-nowrap overflow-visible ${
             isLight ? 'border-black/5' : 'border-white/5'
           }`}>
-            <div className="flex items-center flex-wrap gap-1.5">
-              {currentTranslationText && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => handleSpeech(currentTranslationText, targetLang)}
-                    className={`p-1.5 rounded-lg border transition cursor-pointer shrink-0 ${
-                      isSpeaking
-                        ? "bg-blue-600/30 border-blue-400 text-blue-500"
-                        : "hover:bg-[var(--g-surface-3)]"
-                    }`}
-                    style={!isSpeaking ? { background: 'var(--g-surface-2)', borderColor: 'var(--g-hairline)', color: 'var(--g-text-1)' } : undefined}
-                    title="朗读译文发音"
-                  >
-                    <Volume2 className={`h-4 w-4 ${isSpeaking ? "animate-pulse" : ""}`} />
-                  </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSpeech(currentTranslationText, targetLang)}
+                className={`h-7 w-7 p-0 flex items-center justify-center rounded-lg border transition cursor-pointer shrink-0 ${
+                  isSpeaking
+                    ? "bg-blue-600/30 border-blue-400 text-blue-500"
+                    : "hover:bg-[var(--g-surface-3)]"
+                }`}
+                style={!isSpeaking ? { background: 'var(--g-surface-2)', borderColor: 'var(--g-hairline)', color: 'var(--g-text-1)' } : undefined}
+                title="朗读译文发音"
+              >
+                <Volume2 className={`h-3.5 w-3.5 ${isSpeaking ? "animate-pulse" : ""}`} />
+              </button>
 
-                  <button
-                    key={copyAnimKey}
-                    type="button"
-                    onClick={() => handleCopy(currentTranslationText)}
-                    className={`lg-btn lg-btn-primary px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 ${copyAnimKey > 0 ? 'animate-copy-pop' : ''}`}
-                  >
-                    {copied ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-300" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制译文</span>
-                      </>
-                    )}
-                  </button>
+              <button
+                key={copyAnimKey}
+                type="button"
+                onClick={() => handleCopy(currentTranslationText)}
+                className={`lg-btn lg-btn-primary h-7 px-2.5 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 ${copyAnimKey > 0 ? 'animate-copy-pop' : ''}`}
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-300" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>复制译文</span>
+                  </>
+                )}
+              </button>
 
-                  <button
-                    type="button"
-                    data-testid="bilingual-view-toggle"
-                    onClick={() =>
-                      setOutputViewMode((prev) => (prev === 'bilingual' ? 'translation' : 'bilingual'))
-                    }
-                    className={`lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 ${
-                      outputViewMode === 'bilingual' ? 'font-semibold' : ''
-                    }`}
-                    style={
-                      outputViewMode === 'bilingual'
-                        ? {
-                            background: 'var(--accent-soft)',
-                            borderColor: 'var(--accent-border)',
-                            color: 'var(--accent-text)',
-                          }
-                        : undefined
-                    }
-                    title={outputViewMode === 'bilingual' ? '切换为纯译文视图' : '切换为逐段/逐句双语对照视图'}
-                  >
-                    <BookOpen className="h-3.5 w-3.5" />
-                    <span>{outputViewMode === 'bilingual' ? '双语对照' : '纯译文'}</span>
-                  </button>
+              <button
+                type="button"
+                data-testid="bilingual-view-toggle"
+                onClick={() =>
+                  setOutputViewMode((prev) => (prev === 'bilingual' ? 'translation' : 'bilingual'))
+                }
+                className={`lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 ${
+                  outputViewMode === 'bilingual' ? 'font-semibold' : ''
+                }`}
+                style={
+                  outputViewMode === 'bilingual'
+                    ? {
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }
+                    : undefined
+                }
+                title={outputViewMode === 'bilingual' ? '切换为纯译文视图' : '切换为逐段/逐句双语对照视图'}
+              >
+                <BookOpen className="h-3 w-3" />
+                <span>{outputViewMode === 'bilingual' ? '双语' : '纯译文'}</span>
+              </button>
 
-                  <button
-                    type="button"
-                    data-testid="back-translate-btn"
-                    disabled={backTranslateState?.status === 'loading'}
-                    onClick={() => void handleBackTranslate()}
-                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 disabled:opacity-60"
-                    style={
-                      backTranslateState
-                        ? {
-                            background: 'var(--accent-soft)',
-                            borderColor: 'var(--accent-border)',
-                            color: 'var(--accent-text)',
-                          }
-                        : undefined
-                    }
-                    title="将当前译文反向翻译回源语言，通过词级对比校验语义保真度"
-                  >
-                    {backTranslateState?.status === 'loading' ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>回译校验中…</span>
-                      </>
-                    ) : (
-                      <span>🔄 回译校验</span>
-                    )}
-                  </button>
+              <button
+                type="button"
+                data-testid="back-translate-btn"
+                disabled={backTranslateState?.status === 'loading'}
+                onClick={() => void handleBackTranslate()}
+                className="lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 disabled:opacity-60"
+                style={
+                  backTranslateState
+                    ? {
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }
+                    : undefined
+                }
+                title="将当前译文反向翻译回源语言，通过词级对比校验语义保真度"
+              >
+                {backTranslateState?.status === 'loading' ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>回译中…</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="h-3 w-3" />
+                    <span>回译</span>
+                  </>
+                )}
+              </button>
 
-                  <button
-                    type="button"
-                    onClick={handlePinTranslation}
-                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
-                    title="贴图到桌面（置顶小窗，可拖拽 / 滚轮缩放）"
-                    data-testid="pin-translation-button"
-                  >
-                    <Pin className="h-3.5 w-3.5" />
-                    <span>贴图</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportImage()}
-                    disabled={exportingImage}
-                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs disabled:opacity-60 whitespace-nowrap shrink-0"
-                    title="导出为分享图片（保存到 图片库/猫步翻译/exports）"
-                    data-testid="export-image-button"
-                  >
-                    <ImageIcon className={`h-3.5 w-3.5 ${exportingImage ? "animate-pulse" : ""}`} />
-                    <span>{exportingImage ? "导出中…" : "导出图片"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleExportText}
-                    className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
-                    title="导出双语对照 Markdown 文档 (.md)"
-                    data-testid="export-text-button"
-                  >
-                    {exportedText ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                        <span>已导出</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="h-3.5 w-3.5" />
-                        <span>导出译文</span>
-                      </>
-                    )}
-                  </button>
-                  <div className="relative shrink-0">
-                    <button
-                      type="button"
-                      data-testid="translator-quick-add-term-btn"
-                      disabled={!sourceText.trim() || !currentTranslationText.trim()}
-                      onClick={() => {
-                        if (isQuickAddTermOpen) {
-                          setIsQuickAddTermOpen(false);
-                        } else {
-                          handleOpenQuickAddTerm();
-                        }
-                      }}
-                      className="lg-btn px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 disabled:opacity-50"
-                      title="将当前原词与译文一键记入专属术语库"
-                    >
-                      {quickTermSavedNotice ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-500" />
-                          <span>已记入术语</span>
-                        </>
-                      ) : (
-                        <>
-                          <Tag className="h-3.5 w-3.5 text-amber-500" />
-                          <span>+ 记入术语</span>
-                        </>
-                      )}
-                    </button>
-
-                    {isQuickAddTermOpen && (
-                      <div
-                        data-testid="translator-quick-add-term-popover"
-                        className={`absolute right-0 bottom-[calc(100%+8px)] z-50 w-72 p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
-                          isLight
-                            ? 'bg-white/95 border-slate-200/90 text-slate-800 shadow-slate-900/15'
-                            : 'bg-zinc-900/95 border-white/15 text-zinc-100 shadow-black/50'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold flex items-center gap-1.5">
-                            <Tag className="h-3.5 w-3.5 text-amber-500" />
-                            <span>记入专属术语库</span>
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="关闭记入术语浮层"
-                            onClick={() => setIsQuickAddTermOpen(false)}
-                            className={`p-0.5 rounded-md cursor-pointer transition ${
-                              isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
-                            }`}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-
-                        <div className="space-y-2">
-                          <label className="block space-y-1">
-                            <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                              原词
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="术语原词"
-                              value={quickTermSource}
-                              onChange={(e) => setQuickTermSource(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Escape') setIsQuickAddTermOpen(false);
-                                if (e.key === 'Enter') void handleSaveQuickAddTerm();
-                              }}
-                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
-                                isLight
-                                  ? 'bg-slate-50 border-slate-200 text-slate-900'
-                                  : 'bg-zinc-800/90 border-white/10 text-zinc-100'
-                              }`}
-                            />
-                          </label>
-                          <label className="block space-y-1">
-                            <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                              译文
-                            </span>
-                            <input
-                              type="text"
-                              aria-label="术语译文"
-                              value={quickTermTarget}
-                              onChange={(e) => setQuickTermTarget(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Escape') setIsQuickAddTermOpen(false);
-                                if (e.key === 'Enter') void handleSaveQuickAddTerm();
-                              }}
-                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
-                                isLight
-                                  ? 'bg-slate-50 border-slate-200 text-slate-900'
-                                  : 'bg-zinc-800/90 border-white/10 text-zinc-100'
-                              }`}
-                            />
-                          </label>
-                        </div>
-
-                        {quickTermError && (
-                          <p className={`text-[11px] ${isLight ? 'text-rose-600' : 'text-rose-400'}`}>
-                            {quickTermError}
-                          </p>
-                        )}
-
-                        <div className="flex items-center justify-end gap-1.5 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => setIsQuickAddTermOpen(false)}
-                            className={`px-2.5 py-1 rounded-lg text-xs cursor-pointer transition ${
-                              isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/10 text-zinc-300'
-                            }`}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="translator-quick-add-term-save"
-                            disabled={quickTermSaving}
-                            onClick={() => void handleSaveQuickAddTerm()}
-                            className="lg-btn lg-btn-primary px-3 py-1 rounded-lg text-xs cursor-pointer disabled:opacity-60"
-                          >
-                            {quickTermSaving ? '保存中…' : '保存'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleAskAi}
-                    className="lg-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0"
-                    style={{
-                      background: 'var(--accent-soft)',
-                      borderColor: 'var(--accent-border)',
-                      color: 'var(--accent-text)',
-                    }}
-                    title="将当前原文与译文一键送入 AI 对话助手深入追问"
-                    data-testid="ask-ai-button"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>AI 追问</span>
-                  </button>
-                </>
-              )}
+              <button
+                type="button"
+                onClick={handleAskAi}
+                className="lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                style={{
+                  background: 'var(--accent-soft)',
+                  borderColor: 'var(--accent-border)',
+                  color: 'var(--accent-text)',
+                }}
+                title="将当前原文与译文一键送入 AI 对话助手深入追问"
+                data-testid="ask-ai-button"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>AI 追问</span>
+              </button>
             </div>
 
-            <div
-              className="text-[11px] font-medium whitespace-nowrap truncate min-w-0 text-right"
-              style={{ color: 'var(--g-text-3)' }}
-              title={
-                response?.engines?.length
-                  ? (preferredEngine === 'auto' && currentEngine
-                      ? `智能优选 · ${getShortEngineName(currentEngine.engineName)} · 已汇聚 ${response.engines.length} 个引擎对照结果`
-                      : `已汇聚 ${response.engines.length} 个引擎对照结果`)
-                  : undefined
-              }
-            >
-              {response?.engines && response.engines.length > 0 && (
-                <span>
-                  {preferredEngine === 'auto' && currentEngine
-                    ? `智能优选 · ${getShortEngineName(currentEngine.engineName)} · 已汇聚 ${response.engines.length} 源`
-                    : `已汇聚 ${response.engines.length} 个引擎对照结果`}
-                </span>
-              )}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handlePinTranslation}
+                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                title="贴图到桌面"
+                data-testid="pin-translation-button"
+              >
+                <Pin className="h-3.5 w-3.5" />
+                <span className="sr-only 2xl:not-sr-only">贴图</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportImage()}
+                disabled={exportingImage}
+                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 disabled:opacity-60 whitespace-nowrap shrink-0"
+                title="导出分享图片"
+                data-testid="export-image-button"
+              >
+                <ImageIcon className={`h-3.5 w-3.5 ${exportingImage ? "animate-pulse" : ""}`} />
+                <span className="sr-only 2xl:not-sr-only">{exportingImage ? '导出中…' : '导出图片'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportText}
+                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                title="导出双语 Markdown"
+                data-testid="export-text-button"
+              >
+                {exportedText ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span className="sr-only 2xl:not-sr-only">{exportedText ? '已导出' : '导出译文'}</span>
+              </button>
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  data-testid="translator-quick-add-term-btn"
+                  disabled={!sourceText.trim() || !currentTranslationText.trim()}
+                  onClick={() => {
+                    if (isQuickAddTermOpen) {
+                      setIsQuickAddTermOpen(false);
+                    } else {
+                      handleOpenQuickAddTerm();
+                    }
+                  }}
+                  className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  title="记入专属术语库"
+                >
+                  {quickTermSavedNotice ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Tag className="h-3.5 w-3.5 text-amber-500" />
+                  )}
+                  <span className="sr-only 2xl:not-sr-only">{quickTermSavedNotice ? '已记入术语' : '+ 记入术语'}</span>
+                </button>
+
+                {isQuickAddTermOpen && (
+                  <div
+                    data-testid="translator-quick-add-term-popover"
+                    className={`vision-popover-frost absolute right-0 bottom-[calc(100%+8px)] z-50 w-72 p-3 rounded-2xl border shadow-2xl backdrop-blur-xl space-y-2.5 ${
+                      isLight
+                        ? 'bg-white/95 border-slate-200/90 text-slate-800 shadow-slate-900/15'
+                        : 'bg-zinc-900/95 border-white/15 text-zinc-100 shadow-black/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold flex items-center gap-1.5">
+                        <Tag className="h-3.5 w-3.5 text-amber-500" />
+                        <span>记入专属术语库</span>
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="关闭记入术语浮层"
+                        onClick={() => setIsQuickAddTermOpen(false)}
+                        className={`p-0.5 rounded-md cursor-pointer transition ${
+                          isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
+                        }`}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label className="block space-y-1">
+                        <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                          原词
+                        </span>
+                        <input
+                          type="text"
+                          aria-label="术语原词"
+                          value={quickTermSource}
+                          onChange={(e) => setQuickTermSource(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setIsQuickAddTermOpen(false);
+                            if (e.key === 'Enter') void handleSaveQuickAddTerm();
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                            isLight
+                              ? 'bg-slate-50 border-slate-200 text-slate-900'
+                              : 'bg-zinc-800/90 border-white/10 text-zinc-100'
+                          }`}
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className={`text-[11px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                          译文
+                        </span>
+                        <input
+                          type="text"
+                          aria-label="术语译文"
+                          value={quickTermTarget}
+                          onChange={(e) => setQuickTermTarget(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setIsQuickAddTermOpen(false);
+                            if (e.key === 'Enter') void handleSaveQuickAddTerm();
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                            isLight
+                              ? 'bg-slate-50 border-slate-200 text-slate-900'
+                              : 'bg-zinc-800/90 border-white/10 text-zinc-100'
+                          }`}
+                        />
+                      </label>
+                    </div>
+
+                    {quickTermError && (
+                      <p className={`text-[11px] ${isLight ? 'text-rose-600' : 'text-rose-400'}`}>
+                        {quickTermError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsQuickAddTermOpen(false)}
+                        className={`px-2.5 py-1 rounded-lg text-xs cursor-pointer transition ${
+                          isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/10 text-zinc-300'
+                        }`}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="translator-quick-add-term-save"
+                        disabled={quickTermSaving}
+                        onClick={() => void handleSaveQuickAddTerm()}
+                        className="lg-btn lg-btn-primary px-3 py-1 rounded-lg text-xs cursor-pointer disabled:opacity-60"
+                      >
+                        {quickTermSaving ? '保存中…' : '保存'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           )}
@@ -6126,6 +6222,34 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  data-testid="multilang-ai-mode-toggle"
+                  aria-pressed={multiLangAiRefine}
+                  onClick={() => setMultiLangAiRefine((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+                  style={
+                    multiLangAiRefine
+                      ? {
+                          background: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-text)',
+                        }
+                      : {
+                          background: 'var(--g-surface-2)',
+                          borderColor: 'var(--g-hairline)',
+                          color: 'var(--g-text-2)',
+                        }
+                  }
+                  title={
+                    multiLangAiRefine
+                      ? '当前为 AI 精译模式（调用大模型），点击切回极速直连模式'
+                      : '当前为极速模式（跳过慢速 LLM，毫秒直出），点击切换 AI 精译'
+                  }
+                >
+                  <span>{multiLangAiRefine ? '✨ AI 精译' : '⚡ 极速'}</span>
+                </button>
+
+                <button
+                  type="button"
                   data-testid="multilang-run-btn"
                   disabled={!sourceText.trim() || multiLangTargets.length === 0 || multiLangRunning}
                   onClick={() => void handleRunMultiLangBroadcast()}
@@ -6257,6 +6381,20 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                           >
                             {code}
                           </span>
+                          {entry?.status === 'done' && typeof entry.latencyMs === 'number' && (
+                            <span
+                              data-testid={`multilang-latency-${code}`}
+                              className="text-[10px] font-mono px-1.5 py-0.5 rounded-full border shrink-0 opacity-80"
+                              style={{
+                                background: 'var(--g-surface)',
+                                borderColor: 'var(--g-hairline)',
+                                color: 'var(--g-text-3)',
+                              }}
+                              title={`耗时 ${entry.latencyMs}ms`}
+                            >
+                              {entry.latencyMs}ms
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
