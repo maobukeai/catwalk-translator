@@ -1,6 +1,6 @@
 [package]
 name = "MaobuTranslator"
-version = "0.4.2"
+version = "0.4.3"
 description = "猫步翻译"
 authors = ["maobukeai"]
 edition = "2021"

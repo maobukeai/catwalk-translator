@@ -1,21 +1,21 @@
 {
-  "version": "0.4.2",
+  "version": "0.4.3",
   "name": "猫步翻译",
   "release_date": "2026-12-04",
   "download_url": "https://github.com/maobukeai/catwalk-translator/releases",
-  "release_notes": "1. 双栏翻译驾驶舱与极速广播：原文/译文工具栏重构为紧凑单行；新增多语种并发广播矩阵（默认极速快通道 + 可选 AI 精译 + 毫秒延迟徽章 + i18n JSON/Markdown 导出）、一键回译保真度校验、编号双语对齐精读、常用短语收藏夹，以及 36+ 种文本/字幕/代码格式直接拖入导入；\n2. 截图原位翻译与悬浮交互：新增 4 档复杂场景自适应底板（无痕/毛玻璃/高对比/描边，紧凑微胶囊切换）、空间行列聚类一键复制 Markdown/TSV 表格、区域实时盯梢 Watch HUD、Spotlight 零 eval 算式/进制/单位换算与贴图小窗双模对话；\n3. AI 双模型竞技场与生词学习闭环：AI 对话新增双模型同台并发对比竞技场、文档附件解析与智能追问胶囊；生词本新增四选一闪电测验、词条笔记、Anki 3D 翻面预览与查词词根词形卡；\n4. 全系统磨砂模糊质感、防闪烁与小窗适配：修复 LightningCSS 编译剥离 backdrop-filter 问题，全系统 14+ 处弹窗/菜单升级真实半透明磨砂模糊；消除 WebView2 下滑闪烁、设置页右偏与切换空白；完美适配 760×580 小窗布局并精简全设置页文案。",
+  "release_notes": "1. 彻底修复设置页切换左侧出现空白右移的 Bug：将默认 position: relative 移入 CSS @layer base（避免覆盖 Tailwind v4 的 fixed/absolute/sticky 定位类），并将设置保存提示 Toast 通过 Portal 挂载至 document.body，同时左锚定设置页容器并移除 <main> transform 截留，彻底杜绝保存提示挤占左侧栏位；\n2. 同步修复全局 fixed/absolute 玻璃浮层（快捷热键 Toast、有道浮窗、标注输入框）在 Tailwind v4 下的定位层叠冲突；\n3. 包含 v0.4.2 全部核心升级：单行紧凑翻译工具栏、多语种极速并发广播、全系统 14+ 处真实半透明磨砂模糊弹窗、防下滑闪烁、Tauri 36+ 格式文件拖入、760px 小窗适配与全设置页文案精简。",
   "assets": [
     {
-      "name": "MaobuTranslator_0.4.2_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.2/MaobuTranslator_0.4.2_x64-setup.exe",
-      "size": 9416960,
-      "sha256": "c937bf3adc17daec6d76296d3f38c6e94a1776642a3d31ec189c03aebfa12b06"
+      "name": "MaobuTranslator_0.4.3_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.3/MaobuTranslator_0.4.3_x64-setup.exe",
+      "size": 9414408,
+      "sha256": "a0bcb35fcab50bcb46fecefdda1701858ab56adb0cc228c81cc210b3e1744d6d"
     },
     {
-      "name": "猫步翻译_0.4.2_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.2/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.2_x64-setup.exe",
-      "size": 9416960,
-      "sha256": "c937bf3adc17daec6d76296d3f38c6e94a1776642a3d31ec189c03aebfa12b06"
+      "name": "猫步翻译_0.4.3_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.3/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.3_x64-setup.exe",
+      "size": 9414408,
+      "sha256": "a0bcb35fcab50bcb46fecefdda1701858ab56adb0cc228c81cc210b3e1744d6d"
     }
   ]
 }
