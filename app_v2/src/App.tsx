@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react"
 import { TitleBar } from "./components/TitleBar";
 import { Dock, type AppTab } from "./components/Dock";
 import { DualPaneTranslator } from "./components/MainWindow/DualPaneTranslator";
+import { SettingsDashboard } from "./components/Settings/SettingsDashboard";
 import { CaptureOverlay } from "./components/Overlay/CaptureOverlay";
 import { CheatSheetModal } from "./components/Overlay/CheatSheetModal";
 import { SpotlightModal } from "./components/SpotlightModal";
@@ -20,7 +21,6 @@ import { useAppTheme } from "./hooks/useAppTheme";
 import { useAppAccent } from "./hooks/useAppAccent";
 import { Camera } from "lucide-react";
 
-const SettingsDashboard = lazy(() => import("./components/Settings/SettingsDashboard").then(m => ({ default: m.SettingsDashboard })));
 const AboutPanel = lazy(() => import("./components/MainWindow/AboutPanel").then(m => ({ default: m.AboutPanel })));
 const SearchPanel = lazy(() => import("./components/MainWindow/SearchPanel").then(m => ({ default: m.SearchPanel })));
 const AiChatPanel = lazy(() => import("./components/MainWindow/AiChatPanel").then(m => ({ default: m.AiChatPanel })));
@@ -565,10 +565,6 @@ function App() {
     }
   }, [blurEnabled, blurPx, frostRatio, glassState]);
 
-  const blurFilterVal = dwmBlurActive
-    ? `blur(${blurPx}px) saturate(${Math.round(145 + frostRatio * 55)}%) contrast(${Math.round(102 + frostRatio * 4)}%)`
-    : 'none';
-
   // Dynamic style calculation for realistic Frosted Glass / Clear Translucency / Solid
   // 底色透明度随 0~40px 磨砂强度与 40~100% 不透明度平滑联动（85% 与既有默认通透感一致）
   const baseGlassAlpha = isClearGlass
@@ -603,8 +599,8 @@ function App() {
       }
     : {
         backgroundColor: windowBgColor,
-        backdropFilter: blurFilterVal,
-        WebkitBackdropFilter: blurFilterVal,
+        backdropFilter: 'none',
+        WebkitBackdropFilter: 'none',
         boxShadow: isFloatingWindow && !isOverlayOpen
           ? (isLight
               ? 'inset 0 1px 0 rgba(255, 255, 255, 0.85)'
@@ -695,8 +691,8 @@ function App() {
       {/* Subtle Physical Prism Grain Layer — scales with frost intensity */}
       {dwmBlurActive && !isOverlayOpen && (
         <div
-          className="glass-noise-tex pointer-events-none absolute inset-0 mix-blend-soft-light z-[1]"
-          style={{ opacity: Number((0.02 + frostRatio * 0.05).toFixed(3)) }}
+          className="glass-noise-tex pointer-events-none absolute inset-0 z-[1]"
+          style={{ opacity: Number((0.015 + frostRatio * 0.025).toFixed(3)) }}
         />
       )}
 
@@ -746,7 +742,11 @@ function App() {
           )}
 
           {/* 主内容区：悬浮玻璃卡岛（宽屏自适应，底部为 Dock 让位留足呼吸空间） */}
-          <main ref={mainRef} className="relative flex-1 min-w-0 overflow-y-auto scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]">
+          <main
+            ref={mainRef}
+            className="relative flex-1 min-w-0 overflow-y-auto scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]"
+            style={{ transform: 'translateZ(0)', overscrollBehavior: 'contain' }}
+          >
             <div hidden={activeTab !== "translate"} className={`${pageAnimClass} mx-auto w-full max-w-[1600px]`}>
               <DualPaneTranslator
                 key={`transfer_${transferred.seq}`}
@@ -761,15 +761,7 @@ function App() {
                   key={activeTab}
                   className={`${pageAnimClass} mx-auto w-full ${
                     activeTab === "ai" ? "h-full" : ""
-                  } ${
-                    activeTab === "ai"
-                      ? "max-w-[1400px]"
-                      : activeTab === "vocabulary"
-                      ? "max-w-[1300px]"
-                      : activeTab === "settings"
-                      ? "max-w-[1220px]"
-                      : "max-w-5xl"
-                  }`}
+                  } max-w-[1600px]`}
                 >
                   {activeTab === "ai" && <AiChatPanel onOpenSettings={() => handleTabChange("settings")} />}
                   {activeTab === "vocabulary" && <HistoryPanel />}

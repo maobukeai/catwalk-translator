@@ -67,10 +67,11 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ isOpen, on
   };
 
   return (
-    <div
-      className="vision-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-4 animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+      <div
+        className="vision-modal-backdrop absolute inset-0 animate-in fade-in duration-150"
+        onClick={onClose}
+      />
       <div
         className={`vision-modal-shell vision-modal-enter relative w-full max-w-[372px] rounded-[26px] p-6 select-none overflow-hidden ${
           isLight ? 'text-slate-900' : 'text-zinc-50'

@@ -341,10 +341,11 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
     <div className="flex flex-col h-full min-h-0 space-y-4 select-text pb-6">
       {/* 弹窗：微信二维码 / 赞赏码（统一 Mac 灵动 Sheet 风格） */}
       {qrModal && typeof document !== "undefined" && createPortal(
-        <div
-          onClick={(e) => { if (e.target === e.currentTarget) setQrModal(null); }}
-          className="vision-modal-backdrop fixed inset-0 z-[500] flex items-center justify-center p-4 transition-colors animate-in fade-in duration-150"
-        >
+        <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+          <div
+            onClick={() => setQrModal(null)}
+            className="vision-modal-backdrop absolute inset-0 transition-colors animate-in fade-in duration-150"
+          />
           <div
             className={`vision-modal-shell vision-modal-enter relative w-full max-w-sm rounded-[26px] p-6 overflow-hidden ${
               isLight ? "text-slate-800" : "text-zinc-100"

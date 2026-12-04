@@ -135,6 +135,15 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     onInitialAppliedRef.current?.();
   }, [initialCategory, focusOcrModels]);
 
+  // 切换分类时将主滚动容器复位到顶部，避免从长面板切到短面板出现空白区
+  useEffect(() => {
+    if (focusOcrModels) return;
+    const mainEl = navRef.current?.closest('main');
+    if (mainEl) {
+      mainEl.scrollTop = 0;
+    }
+  }, [activeCategory, focusOcrModels]);
+
   // 引导跳转：切到指定分类后滚动到 OCR 模型卡片，用户可直接一键下载
   useEffect(() => {
     if (!focusOcrModels || isLoading) return;
@@ -228,21 +237,21 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     {
       id: 'appearance' as const,
       label: '外观与个性化',
-      desc: '自定义视觉主题、高斯模糊透明度与全局字体排版',
+      desc: '主题、极光磨砂与字体排版',
       group: '视觉与交互',
       icon: Palette,
     },
     {
       id: 'hotkey' as const,
       label: '快捷键与 AI 模型',
-      desc: '录制全局划词热键、取词模式与多厂商大模型配置池',
+      desc: '全局热键与多厂商模型池',
       group: '视觉与交互',
       icon: Zap,
     },
     {
       id: 'online' as const,
       label: '在线引擎',
-      desc: '管理公开在线翻译渠道开关、自有 API Key 与凭据校验',
+      desc: '在线渠道开关与秘钥校验',
       group: '引擎与词库',
       badge: activeOnlineCount,
       icon: Globe,
@@ -250,28 +259,28 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
     {
       id: 'glossary' as const,
       label: '专属术语库',
-      desc: '个人术语强干预词条管理、表格导入导出与 Anki 同步',
+      desc: '术语强干预与 Anki 同步',
       group: '引擎与词库',
       icon: BookOpen,
     },
     {
       id: 'dicts' as const,
       label: '专业词库 / OCR',
-      desc: 'CG 领域专业术语预设、通用词典与离线高精度 OCR 模型',
+      desc: 'CG 词库与离线 OCR 模型',
       group: '引擎与词库',
       icon: Layers,
     },
     {
       id: 'preference' as const,
       label: '偏好与优先级',
-      desc: '调度优先级排序、代理网络诊断、开机自启与窗口行为',
+      desc: '引擎调度、代理与窗口行为',
       group: '系统与数据',
       icon: Sliders,
     },
     {
       id: 'backup' as const,
       label: '备份与同步',
-      desc: '按所选范围导出、恢复 ZIP 备份，或通过 WebDAV 同步',
+      desc: '本地快照与 WebDAV 同步',
       group: '系统与数据',
       icon: CloudUpload,
     },
@@ -283,7 +292,7 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
 
   return (
     <div
-      className={`flex flex-col min-[720px]:flex-row items-start gap-4 font-sans pb-10 ${
+      className={`w-full flex flex-col min-[720px]:flex-row items-start gap-4 font-sans pb-10 ${
         isLight ? 'text-slate-800' : 'text-zinc-200'
       }`}
     >

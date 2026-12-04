@@ -290,13 +290,14 @@ export const AnkiSyncModal: React.FC<AnkiSyncModalProps> = ({
   };
 
   const modalNode = (
-    <div
-      className="fixed inset-0 z-[520] flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm animate-fade-in"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-[520] flex items-center justify-center p-4">
+      <div
+        className="vision-modal-backdrop absolute inset-0 animate-fade-in"
+        onClick={onClose}
+      />
       <div
         data-testid="anki-sync-modal"
-        className="vision-modal-shell animate-modal-pop w-full max-w-lg rounded-[22px] overflow-hidden flex flex-col"
+        className="vision-modal-shell animate-modal-pop relative w-full max-w-lg rounded-[22px] overflow-hidden flex flex-col"
         style={{ maxHeight: '90vh', color: 'var(--g-text-1)' }}
         onClick={(e) => e.stopPropagation()}
       >

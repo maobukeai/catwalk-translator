@@ -186,11 +186,12 @@ export const CheatSheetModal: React.FC<CheatSheetModalProps> = ({ isOpen, onClos
   if (!isOpen) return null;
 
   return (
-    <div
-      className="vision-modal-backdrop fixed inset-0 z-[300] flex items-center justify-center p-4 transition-colors animate-in fade-in duration-150"
-      onClick={onClose}
-      data-testid="cheatsheet-modal-overlay"
-    >
+    <div className="fixed inset-0 z-[300] flex items-center justify-center p-4">
+      <div
+        className="vision-modal-backdrop absolute inset-0 transition-colors animate-in fade-in duration-150"
+        onClick={onClose}
+        data-testid="cheatsheet-modal-overlay"
+      />
       <div
         ref={modalRef}
         className="vision-modal-shell vision-modal-enter relative w-full max-w-3xl max-h-[86vh] flex flex-col p-6 space-y-4 transition-all overflow-hidden rounded-[26px]"

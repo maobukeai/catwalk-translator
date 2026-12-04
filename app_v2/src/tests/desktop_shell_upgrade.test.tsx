@@ -141,7 +141,7 @@ describe("Desktop Shell Upgrade Test Suite", () => {
     expect(alpha40).toBeLessThan(alpha85);
     expect(alpha85).toBeLessThan(alpha100);
     expect(alphaDisabled).toBeGreaterThanOrEqual(0.9);
-    expect(rootEl.style.backdropFilter).toContain("blur(24px)");
+    expect(rootEl.style.getPropertyValue("--glass-blur")).toBe("24px");
   });
 
   it("App handles Ctrl+K, Ctrl+,, Alt+1..5 and does not hijack F4 when capture hotkey is rebound", async () => {

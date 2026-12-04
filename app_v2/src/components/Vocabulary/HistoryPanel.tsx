@@ -2472,14 +2472,13 @@ export const HistoryPanel: React.FC = () => {
 
       {/* ── 回放弹窗：原位卡片重演 + 文本对照 ─────────────────────────────── */}
       {replay && typeof document !== "undefined" && createPortal(
-        <div
-          className={`fixed inset-0 z-[500] flex items-center justify-center p-6 transition-colors ${
-            isLight ? 'bg-black/25 backdrop-blur-sm' : 'bg-black/60 backdrop-blur-md'
-          }`}
-          onClick={() => setReplay(null)}
-        >
+        <div className="fixed inset-0 z-[500] flex items-center justify-center p-6">
           <div
-            className="vision-modal-shell animate-modal-pop rounded-[22px] w-full max-w-3xl max-h-[85vh] overflow-y-auto scrollbar-thin"
+            className="vision-modal-backdrop absolute inset-0 transition-colors animate-fade-in"
+            onClick={() => setReplay(null)}
+          />
+          <div
+            className="vision-modal-shell animate-modal-pop relative rounded-[22px] w-full max-w-3xl max-h-[85vh] overflow-y-auto scrollbar-thin"
             style={{ color: 'var(--g-text-1)' }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -2621,12 +2620,13 @@ export const HistoryPanel: React.FC = () => {
 
       {/* 跨平台安全确认弹窗 */}
       {confirmModal && typeof document !== "undefined" && createPortal(
-        <div
-          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in"
-          onClick={() => setConfirmModal(null)}
-        >
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
           <div
-            className="vision-modal-shell animate-modal-pop w-full max-w-sm rounded-[22px] p-5 space-y-4"
+            className="vision-modal-backdrop absolute inset-0 animate-fade-in"
+            onClick={() => setConfirmModal(null)}
+          />
+          <div
+            className="vision-modal-shell animate-modal-pop relative w-full max-w-sm rounded-[22px] p-5 space-y-4"
             style={{ color: "var(--g-text-1)" }}
             onClick={(e) => e.stopPropagation()}
           >

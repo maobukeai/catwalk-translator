@@ -146,14 +146,13 @@ export const OnboardingModal: React.FC<{ isOpen: boolean; onClose: () => void }>
   const isLast = step === STEPS.length - 1;
 
   return (
-    <div
-      className="vision-modal-backdrop fixed inset-0 z-[400] flex items-center justify-center animate-in fade-in duration-150"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <div className="fixed inset-0 z-[400] flex items-center justify-center">
       <div
-        className={`vision-modal-shell vision-modal-enter w-full max-w-lg mx-4 rounded-[26px] overflow-hidden ${
+        className="vision-modal-backdrop absolute inset-0 animate-in fade-in duration-150"
+        onClick={onClose}
+      />
+      <div
+        className={`vision-modal-shell vision-modal-enter relative w-full max-w-lg mx-4 rounded-[26px] overflow-hidden ${
           isLight ? 'text-slate-800' : 'text-zinc-100'
         }`}
         role="dialog"

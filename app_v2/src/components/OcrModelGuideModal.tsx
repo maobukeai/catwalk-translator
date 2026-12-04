@@ -184,7 +184,7 @@ export const OcrModelGuideModal: React.FC<{ onGoDownload: () => void; suppressed
 
   return (
     <div className="fixed inset-0 z-[500] flex items-center justify-center p-4" data-testid="ocr-model-guide">
-      <div className="vision-modal-backdrop absolute inset-0" onClick={close} />
+      <div className="vision-modal-backdrop absolute inset-0 animate-in fade-in duration-150" onClick={close} />
       <div
         className={`vision-modal-shell vision-modal-enter relative w-full max-w-md rounded-[26px] p-6 overflow-hidden ${
           isLight ? 'text-slate-800' : 'text-zinc-100'

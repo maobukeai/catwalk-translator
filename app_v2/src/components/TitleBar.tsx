@@ -354,12 +354,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                   role="menu"
                   aria-label="选择强调色"
                   onClick={(e) => e.stopPropagation()}
-                  className="tooltip-pop absolute right-0 top-[calc(100%+8px)] z-[120] flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 backdrop-blur-xl"
-                  style={{
-                    background: 'var(--g-dock-bg)',
-                    borderColor: 'var(--g-dock-border)',
-                    boxShadow: 'var(--g-dock-shadow)',
-                  }}
+                  className="vision-popover-frost tooltip-pop absolute right-0 top-[calc(100%+8px)] z-[120] flex items-center gap-1.5 rounded-full px-2.5 py-1.5"
                 >
                   {ACCENT_PALETTES.map((palette) => {
                     const isSelected = palette.id === accent;

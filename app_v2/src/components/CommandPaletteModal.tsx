@@ -720,11 +720,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   if (!isOpen || typeof document === "undefined") return null;
 
   const modalContent = (
-    <div
-      data-testid="command-palette-backdrop"
-      className="vision-modal-backdrop fixed inset-0 z-[360] flex items-start justify-center px-4 pt-[11vh] pb-8 transition-colors animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-[360] flex items-start justify-center px-4 pt-[11vh] pb-8">
+      <div
+        data-testid="command-palette-backdrop"
+        className="vision-modal-backdrop absolute inset-0 transition-colors animate-in fade-in duration-150"
+        onClick={onClose}
+      />
       <div
         data-testid="command-palette-modal"
         role="dialog"

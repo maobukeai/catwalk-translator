@@ -104,10 +104,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose, updat
   const isInstalling = progress?.stage === 'installing' || (progress?.percentage ?? 0) >= 100;
 
   return (
-    <div
-      className="vision-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-4 animate-in fade-in duration-200"
-      data-testid="update-modal-backdrop"
-    >
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+      <div
+        className="vision-modal-backdrop absolute inset-0 animate-in fade-in duration-200"
+        data-testid="update-modal-backdrop"
+      />
       <div
         className={`vision-modal-shell vision-modal-enter relative w-full max-w-lg rounded-[26px] overflow-hidden transition-all ${
           isLight ? 'text-slate-800' : 'text-zinc-100'

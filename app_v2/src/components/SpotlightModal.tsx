@@ -783,35 +783,23 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
   const quickSuggestions = recentTerms.length > 0 ? recentTerms : SPOTLIGHT_FALLBACK_TERMS;
 
   return (
-    <div
-      className={`fixed inset-0 z-[300] flex flex-col items-center justify-start pt-[14vh] p-4 transition-colors animate-fade-in ${
-        isLight ? "bg-slate-900/20 backdrop-blur-sm" : "bg-black/60 backdrop-blur-md"
-      }`}
-      onClick={() => {
-        if (settings.miniWindowCloseAction !== "minimize") {
-          onClose();
-        }
-      }}
-    >
+    <div className="fixed inset-0 z-[300] flex flex-col items-center justify-start pt-[14vh] p-4">
+      <div
+        className="vision-modal-backdrop absolute inset-0 transition-colors animate-fade-in"
+        onClick={() => {
+          if (settings.miniWindowCloseAction !== "minimize") {
+            onClose();
+          }
+        }}
+      />
       {/* 方案 C：未查词时为悬浮单行灵动胶囊，查词或触发算式/换算后弹性向下展开 */}
       <div
         data-testid="spotlight-shell"
-        className={`spotlight-shell animate-spotlight-in w-full border transition-all duration-200 ${
+        className={`spotlight-shell vision-modal-shell animate-spotlight-in relative w-full transition-all duration-200 ${
           isExpanded
             ? "max-w-2xl rounded-[24px] p-5 space-y-4"
             : "max-w-xl rounded-full px-4 py-2"
         }`}
-        style={{
-          background: isLight
-            ? "linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 250, 252, 0.88) 100%)"
-            : "linear-gradient(180deg, rgba(28, 31, 45, 0.94) 0%, rgba(18, 20, 30, 0.92) 100%)",
-          borderColor: isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.12)",
-          boxShadow: isLight
-            ? "0 24px 64px -16px rgba(15, 23, 42, 0.22), 0 8px 24px -8px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.9)"
-            : "0 28px 72px -12px rgba(0, 0, 0, 0.68), 0 8px 28px -6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10)",
-          backdropFilter: "blur(var(--glass-blur)) saturate(180%)",
-          WebkitBackdropFilter: "blur(var(--glass-blur)) saturate(180%)",
-        }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶部搜索输入行 */}
@@ -1263,7 +1251,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       {/* 剪贴板快捷查词胶囊（仅非空且 <= 120 字符时展示） */}
       {!isExpanded && clipboardText && (
         <div
-          className="mt-2.5 max-w-xl w-full flex justify-center animate-fade-in"
+          className="relative mt-2.5 max-w-xl w-full flex justify-center animate-fade-in"
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -1290,7 +1278,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       {!isExpanded && !query.trim() && savedRecentTerms.length > 0 && (
         <div
           data-testid="spotlight-recent-bar"
-          className="mt-2.5 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"
+          className="relative mt-2.5 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"
           onClick={(e) => e.stopPropagation()}
         >
           <span
@@ -1338,7 +1326,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       {!isExpanded && savedRecentTerms.length === 0 && (
         <div
           data-testid="spotlight-quick-chips"
-          className="mt-3 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"
+          className="relative mt-3 max-w-xl w-full flex flex-wrap items-center justify-center gap-1.5 animate-fade-in"
           onClick={(e) => e.stopPropagation()}
         >
           <span
