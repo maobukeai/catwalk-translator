@@ -744,8 +744,8 @@ function App() {
           {/* 主内容区：悬浮玻璃卡岛（宽屏自适应，底部为 Dock 让位留足呼吸空间） */}
           <main
             ref={mainRef}
-            className="relative flex-1 min-w-0 overflow-y-auto scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]"
-            style={{ transform: 'translateZ(0)', overscrollBehavior: 'contain' }}
+            className="relative flex-1 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-thin px-4 sm:px-6 pt-2 pb-[116px]"
+            style={{ overscrollBehavior: 'contain' }}
           >
             <div hidden={activeTab !== "translate"} className={`${pageAnimClass} mx-auto w-full max-w-[1600px]`}>
               <DualPaneTranslator
@@ -759,9 +759,9 @@ function App() {
               <Suspense fallback={<div role="status" className="p-4 text-sm text-[var(--g-text-3)]">正在加载页面…</div>}>
                 <div
                   key={activeTab}
-                  className={`${pageAnimClass} mx-auto w-full ${
+                  className={`${pageAnimClass} w-full ${
                     activeTab === "ai" ? "h-full" : ""
-                  } max-w-[1600px]`}
+                  } ${activeTab === "settings" ? "" : "mx-auto max-w-[1600px]"}`}
                 >
                   {activeTab === "ai" && <AiChatPanel onOpenSettings={() => handleTabChange("settings")} />}
                   {activeTab === "vocabulary" && <HistoryPanel />}

@@ -342,6 +342,22 @@
     border-bottom-width: 2px;
     border-radius: 5px;
   }
+
+  /* 默认相对定位放入 @layer base，确保 Tailwind @layer utilities 的 fixed/absolute/sticky 永远生效 */
+  :where(
+    .lg-surface,
+    .lg-panel,
+    .translator-pane,
+    .chat-composer-shell,
+    .pin-vision-shell,
+    .lookup-vision-shell,
+    .pin-dock-capsule,
+    .vision-modal-shell,
+    .vision-toast-shell,
+    .vision-gallery-card
+  ) {
+    position: relative;
+  }
 }
 
 /* Native Window Drag Header Support for Tauri / WebView2 */
@@ -360,7 +376,6 @@ button, input, textarea, a, select {
 
 /* 主玻璃面：内容卡 / 面板容器 */
 .lg-surface {
-  position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.85)) saturate(185%) contrast(105%) brightness(104%);
   border: 1px solid var(--g-border);
@@ -379,7 +394,6 @@ button, input, textarea, a, select {
 }
 
 .lg-panel {
-  position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(180%) contrast(104%) brightness(103%);
   border: 1px solid var(--g-border);
@@ -860,7 +874,6 @@ button, input, textarea, a, select {
 
 /* ── 第 2 站：主翻译器双浮岛与微动效 ────────────────────────────────── */
 .translator-pane {
-  position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(175%);
   border: 1px solid var(--g-border);
@@ -999,7 +1012,6 @@ button, input, textarea, a, select {
 
 /* 第 4 站：AI 智能对话 Vision 悬浮玻璃对话舱 */
 .chat-composer-shell {
-  position: relative;
   background: var(--g-surface-2);
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), var(--g-shadow-soft);
@@ -1552,7 +1564,6 @@ button, input, textarea, a, select {
 
 .pin-vision-shell,
 .lookup-vision-shell {
-  position: relative;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
 }
 
@@ -1641,7 +1652,6 @@ button, input, textarea, a, select {
 }
 
 .pin-dock-capsule {
-  position: relative;
   overflow: hidden;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
   transition: width 0.25s var(--ease-spring), background 0.2s ease, box-shadow 0.22s ease;
@@ -1740,12 +1750,10 @@ button, input, textarea, a, select {
 
 .vision-modal-shell,
 .vision-toast-shell {
-  position: relative;
   backdrop-filter: blur(32px) saturate(190%);
 }
 
 .vision-gallery-card {
-  position: relative;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
 }
 

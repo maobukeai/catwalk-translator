@@ -262,4 +262,25 @@ describe('Wave 6 UX Audit Fixes Regression Suite', () => {
     expect(indexCssRaw).not.toMatch(/^\s*-webkit-backdrop-filter:/m);
     expect(indexCssRaw).toContain('backdrop-filter: blur(32px)');
   });
+
+  it('6. SettingsDashboard portals toastMessage to document.body so it never occupies left flex column before sidebar', () => {
+    useSettingsStore.setState({
+      settings: { ...DEFAULT_SETTINGS },
+      hasLoadedSettings: true,
+      isLoading: false,
+      isDirty: false,
+      toastMessage: '设置已保存',
+      toastKind: 'success',
+    });
+
+    const { container } = render(<SettingsDashboard />);
+    const sidebar = screen.getByTestId('settings-workspace-sidebar');
+    const toast = screen.getByTestId('settings-toast');
+
+    // Toast must NOT be a sibling inside SettingsDashboard's flex container
+    expect(sidebar.previousElementSibling).toBeNull();
+    expect(container.contains(toast)).toBe(false);
+    expect(document.body.contains(toast)).toBe(true);
+    expect(toast.className).toContain('fixed');
+  });
 });

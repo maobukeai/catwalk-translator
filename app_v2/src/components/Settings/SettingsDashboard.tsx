@@ -1,4 +1,5 @@
 ﻿import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   RotateCcw,
@@ -290,29 +291,34 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
   const activeMeta = categories.find((c) => c.id === activeCategory) || categories[0];
   const ActiveIcon = activeMeta.icon;
 
-  return (
+  const toastNode = toastMessage ? (
     <div
-      className={`w-full flex flex-col min-[720px]:flex-row items-start gap-4 font-sans pb-10 ${
-        isLight ? 'text-slate-800' : 'text-zinc-200'
+      role={toastKind === 'error' ? 'alert' : 'status'}
+      data-testid="settings-toast"
+      className={`vision-modal-shell vision-modal-enter fixed bottom-24 right-6 z-[200] flex items-center space-x-2.5 rounded-2xl px-4 py-3 text-xs border ${
+        toastKind === 'error' ? 'border-rose-500/50' : 'border-emerald-500/40'
       }`}
+      style={{ color: 'var(--g-text-1)' }}
     >
-      {/* Toast 操作通知 */}
-      {toastMessage && (
-        <div
-          role={toastKind === 'error' ? 'alert' : 'status'}
-          className={`vision-modal-shell animate-toast-in fixed bottom-24 right-6 z-50 flex items-center space-x-2.5 rounded-2xl px-4 py-3 text-xs border ${
-            toastKind === 'error' ? 'border-rose-500/50' : 'border-emerald-500/40'
-          }`}
-          style={{ color: 'var(--g-text-1)' }}
-        >
-          {toastKind === 'error' ? (
-            <AlertCircle className="h-4 w-4 text-rose-500 shrink-0" />
-          ) : (
-            <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
-          )}
-          <span className="font-medium">{toastMessage}</span>
-        </div>
+      {toastKind === 'error' ? (
+        <AlertCircle className="h-4 w-4 text-rose-500 shrink-0" />
+      ) : (
+        <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
       )}
+      <span className="font-medium">{toastMessage}</span>
+    </div>
+  ) : null;
+
+  return (
+    <>
+      {/* Toast 操作通知：Portal 挂载至 document.body，绝对不进入左侧 Flex 布局流 */}
+      {toastNode && typeof document !== 'undefined' ? createPortal(toastNode, document.body) : toastNode}
+
+      <div
+        className={`w-full flex flex-col min-[720px]:flex-row items-start gap-4 font-sans pb-10 ${
+          isLight ? 'text-slate-800' : 'text-zinc-200'
+        }`}
+      >
 
       {/* 左侧粘性磨砂控制栏（方案 A） */}
       <aside
@@ -608,5 +614,6 @@ export const SettingsDashboard: React.FC<SettingsDashboardProps> = ({
         </div>
       </div>
     </div>
+    </>
   );
 };
