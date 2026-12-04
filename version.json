@@ -1,21 +1,21 @@
 {
-  "version": "0.4.1",
+  "version": "0.4.2",
   "name": "猫步翻译",
-  "release_date": "2026-12-02",
+  "release_date": "2026-12-04",
   "download_url": "https://github.com/maobukeai/catwalk-translator/releases",
-  "release_notes": "1. 截图翻译显示全面升级：修复原位卡片划选防误拖、高对比阴影与动态边界避让；新增按住 Alt 透视原图与工具栏微调选区入口；有道面板升级为逐行成对排版并支持单段重试；长图导出支持换行与英文按词折行且解除 12 段静默截断；\n2. OCR 识别与擦除精度提升：修复批处理缓冲零填充、竖排 1.6x 旋转阈值、窄条检测缩放钳制、高分屏大标题行距与英文标点空格；背景采样改用外圈中位数并修复深色左边缘擦除回退；\n3. 核心翻译管线与多引擎加固：修复火山翻译 v4 HMAC-SHA256 签名、DeepL Free/Pro 路由、Bing Token 缓存与 CJK 防护；LLM 批处理升级数字 ID JSON 协议与按模型/风格/词库隔离缓存；打通 AI 对话真实 SSE 流式中止与图片翻译目标语种透传；\n4. 质量保障：修复既有设置面板遗留测试并新增前后端专项回归，前端 79/79 套件与后端全量 Rust 单元测试 100% 通过。",
+  "release_notes": "1. 双栏翻译驾驶舱与极速广播：原文/译文工具栏重构为紧凑单行；新增多语种并发广播矩阵（默认极速快通道 + 可选 AI 精译 + 毫秒延迟徽章 + i18n JSON/Markdown 导出）、一键回译保真度校验、编号双语对齐精读、常用短语收藏夹，以及 36+ 种文本/字幕/代码格式直接拖入导入；\n2. 截图原位翻译与悬浮交互：新增 4 档复杂场景自适应底板（无痕/毛玻璃/高对比/描边，紧凑微胶囊切换）、空间行列聚类一键复制 Markdown/TSV 表格、区域实时盯梢 Watch HUD、Spotlight 零 eval 算式/进制/单位换算与贴图小窗双模对话；\n3. AI 双模型竞技场与生词学习闭环：AI 对话新增双模型同台并发对比竞技场、文档附件解析与智能追问胶囊；生词本新增四选一闪电测验、词条笔记、Anki 3D 翻面预览与查词词根词形卡；\n4. 全系统磨砂模糊质感、防闪烁与小窗适配：修复 LightningCSS 编译剥离 backdrop-filter 问题，全系统 14+ 处弹窗/菜单升级真实半透明磨砂模糊；消除 WebView2 下滑闪烁、设置页右偏与切换空白；完美适配 760×580 小窗布局并精简全设置页文案。",
   "assets": [
     {
-      "name": "MaobuTranslator_0.4.1_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/MaobuTranslator_0.4.1_x64-setup.exe",
-      "size": 9290673,
-      "sha256": "40f8e1380d01bf5c2d5da061437b8d5a2ece96971f7b94acda16b9561ea84437"
+      "name": "MaobuTranslator_0.4.2_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.2/MaobuTranslator_0.4.2_x64-setup.exe",
+      "size": 9416960,
+      "sha256": "c937bf3adc17daec6d76296d3f38c6e94a1776642a3d31ec189c03aebfa12b06"
     },
     {
-      "name": "猫步翻译_0.4.1_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.1/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.1_x64-setup.exe",
-      "size": 9290673,
-      "sha256": "40f8e1380d01bf5c2d5da061437b8d5a2ece96971f7b94acda16b9561ea84437"
+      "name": "猫步翻译_0.4.2_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.2/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.2_x64-setup.exe",
+      "size": 9416960,
+      "sha256": "c937bf3adc17daec6d76296d3f38c6e94a1776642a3d31ec189c03aebfa12b06"
     }
   ]
 }
