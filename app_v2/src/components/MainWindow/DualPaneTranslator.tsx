@@ -5794,7 +5794,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 key={copyAnimKey}
                 type="button"
                 onClick={() => handleCopy(currentTranslationText)}
-                className={`lg-btn lg-btn-primary h-7 px-2.5 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 ${copyAnimKey > 0 ? 'animate-copy-pop' : ''}`}
+                className={`lg-btn lg-btn-primary lg-btn-compact h-7 rounded-lg whitespace-nowrap shrink-0 ${copyAnimKey > 0 ? 'animate-copy-pop' : ''}`}
               >
                 {copied ? (
                   <>
@@ -5804,7 +5804,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 ) : (
                   <>
                     <Copy className="h-3 w-3" />
-                    <span>复制译文</span>
+                    <span>复制<span className="sr-only 2xl:not-sr-only">译文</span></span>
                   </>
                 )}
               </button>
@@ -5815,7 +5815,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 onClick={() =>
                   setOutputViewMode((prev) => (prev === 'bilingual' ? 'translation' : 'bilingual'))
                 }
-                className={`lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 ${
+                className={`lg-btn lg-btn-compact h-7 rounded-lg whitespace-nowrap shrink-0 ${
                   outputViewMode === 'bilingual' ? 'font-semibold' : ''
                 }`}
                 style={
@@ -5838,7 +5838,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 data-testid="back-translate-btn"
                 disabled={backTranslateState?.status === 'loading'}
                 onClick={() => void handleBackTranslate()}
-                className="lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 disabled:opacity-60"
+                className="lg-btn lg-btn-compact h-7 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-60"
                 style={
                   backTranslateState
                     ? {
@@ -5866,7 +5866,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={handleAskAi}
-                className="lg-btn h-7 px-2 py-0 rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                className="lg-btn lg-btn-compact h-7 rounded-lg whitespace-nowrap shrink-0"
                 style={{
                   background: 'var(--accent-soft)',
                   borderColor: 'var(--accent-border)',
@@ -5876,15 +5876,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 data-testid="ask-ai-button"
               >
                 <Sparkles className="h-3 w-3" />
-                <span>AI 追问</span>
+                <span><span className="sr-only 2xl:not-sr-only">AI </span>追问</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
                 onClick={handlePinTranslation}
-                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                className="lg-btn lg-btn-icon h-7 w-7 2xl:w-auto flex items-center justify-center rounded-lg text-[11.5px] whitespace-nowrap shrink-0"
                 title="贴图到桌面"
                 data-testid="pin-translation-button"
               >
@@ -5895,7 +5895,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 type="button"
                 onClick={() => void handleExportImage()}
                 disabled={exportingImage}
-                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="lg-btn lg-btn-icon h-7 w-7 2xl:w-auto flex items-center justify-center rounded-lg text-[11.5px] disabled:opacity-60 whitespace-nowrap shrink-0"
                 title="导出分享图片"
                 data-testid="export-image-button"
               >
@@ -5905,7 +5905,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 onClick={handleExportText}
-                className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0"
+                className="lg-btn lg-btn-icon h-7 w-7 2xl:w-auto flex items-center justify-center rounded-lg text-[11.5px] whitespace-nowrap shrink-0"
                 title="导出双语 Markdown"
                 data-testid="export-text-button"
               >
@@ -5928,7 +5928,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       handleOpenQuickAddTerm();
                     }
                   }}
-                  className="lg-btn h-7 w-7 2xl:w-auto 2xl:px-2 p-0 flex items-center justify-center rounded-lg text-[11.5px] gap-1 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="lg-btn lg-btn-icon h-7 w-7 2xl:w-auto flex items-center justify-center rounded-lg text-[11.5px] whitespace-nowrap shrink-0 disabled:opacity-50"
                   title="记入专属术语库"
                 >
                   {quickTermSavedNotice ? (

@@ -447,7 +447,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       </span>
                     </div>
                     <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                      在线引擎先出初译，大模型后台精翻后平滑替换
+                      截图划词后在线引擎并发竞速秒出首版译文，大模型后台精翻后平滑替换
                     </p>
                   </div>
                 </div>

@@ -213,7 +213,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
   const quickWindowValue = settings.quickWindowHotkey || DEFAULT_HOTKEYS.quickWindow;
 
   const itemCardBase = (hoverLight: string, hoverDark: string) =>
-    `flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 p-3 rounded-xl border transition-all ${
+    `flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5 p-3 rounded-xl border transition-all ${
       isLight
         ? `bg-white/80 border-slate-200/90 shadow-2xs ${hoverLight}`
         : `bg-white/[0.04] border-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] ${hoverDark}`

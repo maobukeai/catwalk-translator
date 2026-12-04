@@ -254,7 +254,6 @@
   [data-glass="off"] .glass-card,
   [data-glass="off"] .glass-input {
     backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
   }
 
   html, body, #root {
@@ -364,7 +363,6 @@ button, input, textarea, a, select {
   position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.85)) saturate(185%) contrast(105%) brightness(104%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.85)) saturate(185%) contrast(105%) brightness(104%);
   border: 1px solid var(--g-border);
   border-radius: var(--g-radius-lg);
   box-shadow: var(--g-shadow);
@@ -384,7 +382,6 @@ button, input, textarea, a, select {
   position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(180%) contrast(104%) brightness(103%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(180%) contrast(104%) brightness(103%);
   border: 1px solid var(--g-border);
   border-radius: var(--g-radius);
   box-shadow: var(--g-shadow-soft);
@@ -433,6 +430,24 @@ button, input, textarea, a, select {
   transform: none;
 }
 
+.lg-btn-compact {
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.lg-btn-icon {
+  padding: 0;
+  gap: 0;
+}
+
+@media (min-width: 1536px) {
+  .lg-btn-icon {
+    padding: 0 8px;
+    gap: 4px;
+  }
+}
+
 /* 主按钮：苹果蓝实心胶囊 */
 .lg-btn-primary {
   color: #fff;
@@ -467,7 +482,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border-strong);
   border-radius: var(--g-radius-sm);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.6)) saturate(160%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.6)) saturate(160%);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
 }
@@ -494,7 +508,6 @@ button, input, textarea, a, select {
   color: var(--g-text-2);
   background: var(--g-surface-2);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.4));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.4));
   border: 1px solid var(--g-border);
   border-radius: 9999px;
   box-shadow: var(--g-inset-top);
@@ -507,7 +520,6 @@ button, input, textarea, a, select {
   padding: 3px;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.6)) saturate(160%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.6)) saturate(160%);
   border: 1px solid var(--g-hairline);
   border-radius: var(--g-radius-sm);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
@@ -549,7 +561,6 @@ button, input, textarea, a, select {
   padding: 8px 12px;
   background: var(--g-dock-bg);
   backdrop-filter: blur(48px) saturate(220%) contrast(106%) brightness(104%);
-  -webkit-backdrop-filter: blur(48px) saturate(220%) contrast(106%) brightness(104%);
   border: 1px solid var(--g-dock-border);
   border-radius: 20px;
   box-shadow: var(--g-dock-shadow);
@@ -688,7 +699,6 @@ button, input, textarea, a, select {
   color: var(--g-text-1);
   background: var(--g-dock-bg);
   backdrop-filter: blur(32px) saturate(195%);
-  -webkit-backdrop-filter: blur(32px) saturate(195%);
   border: 1px solid var(--g-dock-border);
   border-radius: 9px;
   box-shadow: var(--g-dock-shadow);
@@ -716,7 +726,6 @@ button, input, textarea, a, select {
   padding: 6px;
   background: var(--g-dock-bg);
   backdrop-filter: blur(32px) saturate(195%);
-  -webkit-backdrop-filter: blur(32px) saturate(195%);
   border: 1px solid var(--g-dock-border);
   border-radius: 14px;
   box-shadow: var(--g-dock-shadow);
@@ -729,7 +738,6 @@ button, input, textarea, a, select {
 .glass-panel {
   background: var(--g-surface);
   backdrop-filter: blur(var(--glass-blur, 22px)) saturate(150%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 22px)) saturate(150%);
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), 0 8px 32px rgba(0, 0, 0, 0.35);
 }
@@ -737,7 +745,6 @@ button, input, textarea, a, select {
 .glass-card {
   background: var(--g-surface-2);
   backdrop-filter: blur(calc(var(--glass-blur, 22px) * 0.72)) saturate(140%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 22px) * 0.72)) saturate(140%);
   border: 1px solid var(--g-border);
   border-radius: 14px;
   box-shadow: var(--g-inset-top), 0 4px 20px rgba(0, 0, 0, 0.25);
@@ -754,7 +761,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border-strong);
   color: var(--g-text-1);
   backdrop-filter: blur(calc(var(--glass-blur, 22px) * 0.5)) saturate(140%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 22px) * 0.5)) saturate(140%);
 }
 
 .glass-input:focus {
@@ -857,7 +863,6 @@ button, input, textarea, a, select {
   position: relative;
   background: var(--g-surface);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(175%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.75)) saturate(175%);
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), var(--g-shadow-soft);
   transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
@@ -870,7 +875,6 @@ button, input, textarea, a, select {
 
 [data-glass="off"] .translator-pane {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 .seg-pill-indicator {
@@ -936,7 +940,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), var(--g-shadow-soft);
   backdrop-filter: blur(var(--glass-blur)) saturate(160%);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%);
   transition: border-color 0.2s ease, box-shadow 0.22s ease, background 0.2s ease;
 }
 
@@ -954,7 +957,6 @@ button, input, textarea, a, select {
 [data-glass="off"] .search-hero-shell,
 [data-glass="off"] .spotlight-shell {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 @keyframes star-bounce {
@@ -1002,7 +1004,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), var(--g-shadow-soft);
   backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.8)) saturate(170%);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 24px) * 0.8)) saturate(170%);
   transition: border-color 0.2s ease, box-shadow 0.22s ease, background 0.2s ease;
 }
 
@@ -1016,13 +1017,11 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), 0 22px 48px -12px rgba(15, 23, 42, 0.28);
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
 }
 
 [data-glass="off"] .chat-composer-shell,
 [data-glass="off"] .chat-drawer-shell {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 @keyframes chat-msg-in {
@@ -1110,12 +1109,10 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border-strong);
   box-shadow: var(--g-inset-top), 0 12px 30px -8px rgba(15, 23, 42, 0.28);
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
 }
 
 [data-glass="off"] .overlay-vision-pill {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 @keyframes fade-in {
@@ -1374,7 +1371,6 @@ button, input, textarea, a, select {
 .vision-select-popover {
   color: var(--g-text-1);
   backdrop-filter: blur(32px) saturate(195%);
-  -webkit-backdrop-filter: blur(32px) saturate(195%);
 }
 
 .vision-select-popover {
@@ -1416,7 +1412,6 @@ button, input, textarea, a, select {
 [data-glass="off"] .dock-menu,
 [data-glass="off"] .dock-tip {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   background: var(--g-surface-solid);
 }
 
@@ -1486,7 +1481,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), var(--g-shadow-soft);
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
   border-radius: 22px;
 }
 
@@ -1495,7 +1489,6 @@ button, input, textarea, a, select {
   border: 1px solid var(--g-border);
   box-shadow: var(--g-inset-top), 0 10px 26px -10px rgba(15, 23, 42, 0.16);
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
   border-radius: 20px;
 }
 
@@ -1515,7 +1508,6 @@ button, input, textarea, a, select {
 [data-glass="off"] .settings-sidebar-glass,
 [data-glass="off"] .settings-sticky-header {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 @keyframes settings-pane-in {
@@ -1562,7 +1554,6 @@ button, input, textarea, a, select {
 .lookup-vision-shell {
   position: relative;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
 }
 
 [data-theme="light"] .pin-vision-shell,
@@ -1653,7 +1644,6 @@ button, input, textarea, a, select {
   position: relative;
   overflow: hidden;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(180%);
   transition: width 0.25s var(--ease-spring), background 0.2s ease, box-shadow 0.22s ease;
 }
 
@@ -1737,31 +1727,26 @@ button, input, textarea, a, select {
 [data-theme="light"] .vision-modal-backdrop {
   background: rgba(15, 23, 42, 0.34);
   backdrop-filter: blur(14px) saturate(150%);
-  -webkit-backdrop-filter: blur(14px) saturate(150%);
 }
 
 [data-theme="dark"] .vision-modal-backdrop {
   background: rgba(2, 6, 23, 0.66);
   backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
 }
 
 [data-glass="off"] .vision-modal-backdrop {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 .vision-modal-shell,
 .vision-toast-shell {
   position: relative;
   backdrop-filter: blur(32px) saturate(190%);
-  -webkit-backdrop-filter: blur(32px) saturate(190%);
 }
 
 .vision-gallery-card {
   position: relative;
   backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(175%);
 }
 
 [data-theme="light"] .vision-modal-shell,
@@ -1870,7 +1855,6 @@ button, input, textarea, a, select {
 [data-glass="off"] .vision-gallery-card,
 [data-glass="off"] .vision-toast-shell {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   background: var(--g-surface-solid);
 }
 
