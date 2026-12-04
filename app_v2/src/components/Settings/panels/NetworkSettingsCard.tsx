@@ -198,7 +198,7 @@ export const NetworkSettingsCard: React.FC = () => {
           </span>
         </div>
         <span className="text-[11px] text-[var(--g-text-2)]">
-          统一管控在线翻译、大模型 API、词典源与更新通道
+          统一管理在线翻译、AI、词典与更新网络
         </span>
       </div>
 
@@ -216,18 +216,18 @@ export const NetworkSettingsCard: React.FC = () => {
           }}
         >
           {/* 代理模式下拉 */}
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-[var(--g-text-1)]">
                 代理模式
               </div>
               <div className="text-[11px] mt-0.5 text-[var(--g-text-2)]">
                 {effectiveProxyMode === 'system' &&
-                  '自动跟随 Windows 系统代理；若代理软件已退出则自动切换直连'}
+                  '跟随 Windows 系统代理，退出时自动直连'}
                 {effectiveProxyMode === 'direct' &&
-                  '强制全局直连，不经过任何系统代理或环境变量代理（挂梯子导致翻译异常时推荐）'}
+                  '强制全局直连，跳过所有系统代理'}
                 {effectiveProxyMode === 'manual' &&
-                  '使用下方指定的 HTTP / SOCKS5 代理服务器转发境外请求'}
+                  '通过下方 HTTP / SOCKS5 代理转发境外请求'}
               </div>
             </div>
 
@@ -342,7 +342,7 @@ export const NetworkSettingsCard: React.FC = () => {
                     </button>
                   </div>
                   <div className="text-[11px] mt-0.5 text-[var(--g-text-2)]">
-                    百度、有道、腾讯、彩云、DeepSeek、硅基流动、千问、智谱等国内节点强制直连，避免绕行境外代理导致超时
+                    百度、有道、DeepSeek 等国内节点自动直连
                   </div>
                 </div>
 
@@ -394,7 +394,7 @@ export const NetworkSettingsCard: React.FC = () => {
         </div>
 
         <div
-          className="rounded-xl border p-3.5 flex items-center justify-between gap-3"
+          className="rounded-xl border p-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
           style={{
             background: 'var(--g-surface-2)',
             borderColor: 'var(--g-border)',
@@ -409,13 +409,13 @@ export const NetworkSettingsCard: React.FC = () => {
             </div>
             <div className="text-[11px] mt-0.5 text-[var(--g-text-2)]">
               {effectiveRetryPreset === 'balanced' &&
-                '遇到网络瞬断、连接重置或 429/502/503 时自动重试最多 2 次（500ms → 1000ms 指数退避）'}
+                '异常自动重试最多 2 次（指数退避）'}
               {effectiveRetryPreset === 'fast' &&
-                '低延迟优先：遇到瞬时丢包仅快速重试 1 次（300ms），适合高频截图与取词'}
+                '低延迟优先：瞬时丢包仅重试 1 次'}
               {effectiveRetryPreset === 'resilient' &&
-                '弱网/跨境代理增强：最多重试 3 次（800ms 指数退避）并将连接与读取超时放宽 1.5 倍'}
+                '弱网增强：最多重试 3 次并放宽超时'}
               {effectiveRetryPreset === 'none' &&
-                '不进行单通道重试：一旦报错或超时立即失败并切换至下一备选翻译层级'}
+                '不进行单通道重试，报错立即切换备选'}
             </div>
           </div>
 

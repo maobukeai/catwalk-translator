@@ -217,7 +217,7 @@ export const AppearancePanel: React.FC = () => {
               <span>外观与视觉美学工作台</span>
             </div>
             <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              自定义视觉主题、全局强调色与极光流光、一键美学预设、磨砂透明度及全局字体
+              主题、强调色、极光、磨砂与全局字体设置
             </p>
           </div>
 
@@ -480,7 +480,7 @@ export const AppearancePanel: React.FC = () => {
             </div>
             <div
               data-testid="appearance-style-presets"
-              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2"
+              className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2"
             >
               {APPEARANCE_STYLE_PRESETS.map((preset) => {
                 const active = isPresetActive(preset);
@@ -560,7 +560,7 @@ export const AppearancePanel: React.FC = () => {
             </div>
             <div
               data-testid="appearance-accent-picker"
-              className="grid grid-cols-3 sm:grid-cols-6 gap-2"
+              className="grid grid-cols-3 lg:grid-cols-6 gap-2"
             >
               {ACCENT_PALETTES.map((item) => {
                 const isSelected = accent === item.id;
@@ -672,7 +672,7 @@ export const AppearancePanel: React.FC = () => {
                     data-active={isSelected ? 'true' : 'false'}
                     aria-pressed={isSelected}
                     onClick={() => setAuroraIntensity(opt.id)}
-                    className={`relative z-10 flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                    className={`relative z-10 flex-1 py-1.5 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                       isSelected
                         ? auroraSlider.isReady
                           ? 'text-white font-bold'
@@ -790,7 +790,7 @@ export const AppearancePanel: React.FC = () => {
                   开启背景磨砂玻璃材质
                 </div>
                 <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                  启用或禁用软件主界面与控制面板的高斯模糊磨砂效果
+                  开启或关闭主界面与面板的高斯模糊磨砂
                 </div>
               </div>
 
@@ -845,7 +845,7 @@ export const AppearancePanel: React.FC = () => {
                   开启窗口透明背景
                 </div>
                 <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                  关闭后窗口将切换为不透明实底，适合高对比度阅读或远程桌面环境
+                  关闭后切换为不透明实底，适合高对比阅读
                 </div>
               </div>
 
@@ -902,7 +902,7 @@ export const AppearancePanel: React.FC = () => {
             <label className={`block text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
               字体样式 (Font Family)
             </label>
-            <div ref={fontFamilySlider.containerRef} className="relative grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div ref={fontFamilySlider.containerRef} className="relative grid grid-cols-2 lg:grid-cols-5 gap-2">
               <SlidingHighlight
                 rect={fontFamilySlider.rect}
                 isReady={fontFamilySlider.isReady}
@@ -1031,7 +1031,7 @@ export const AppearancePanel: React.FC = () => {
                     ref={fontSizeSlider.registerItem(s.id)}
                     type="button"
                     onClick={() => setFontSizeOption(s.id as FontSizeOption)}
-                    className={`relative z-10 flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+                    className={`relative z-10 flex-1 py-1.5 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                       isSelected
                         ? fontSizeSlider.isReady
                           ? 'text-white font-bold'
@@ -1055,13 +1055,13 @@ export const AppearancePanel: React.FC = () => {
 
           {/* 9. Window Geometry & Sizing Controls */}
           <div className={`space-y-2 pt-3 border-t ${isLight ? 'border-slate-200' : 'border-white/10'}`}>
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
                 <label className={`block text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
                   窗口尺寸恢复 (Window Geometry)
                 </label>
                 <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  如果窗口意外变大或拉伸变形，可一键将其重置为出厂标准大小并屏幕居中
+                  一键重置窗口为标准尺寸并屏幕居中
                 </p>
               </div>
               <button
@@ -1074,7 +1074,7 @@ export const AppearancePanel: React.FC = () => {
                     setGeometryError(`恢复窗口尺寸失败：${String(e)}`);
                   }
                 }}
-                className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border shadow-xs transition-colors cursor-pointer ${
+                className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border shadow-xs transition-colors cursor-pointer shrink-0 ${
                   isLight
                     ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-700 active:bg-slate-100'
                     : 'bg-zinc-800 hover:bg-zinc-700 border-white/10 text-zinc-200 active:bg-zinc-600'

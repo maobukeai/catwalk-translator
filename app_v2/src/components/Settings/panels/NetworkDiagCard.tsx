@@ -100,7 +100,7 @@ export const NetworkDiagCard: React.FC = () => {
           <Activity className="h-4 w-4 text-emerald-500 shrink-0" />
           <span className={`text-sm font-bold shrink-0 ${isLight ? 'text-slate-800' : 'text-white'}`}>网络诊断</span>
           <span className={`text-[10px] truncate ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-            翻译全挂？先看这里区分网络问题与配置问题
+            一键检测各节点连通性与延迟
           </span>
         </div>
         <button

@@ -429,7 +429,7 @@ export const OnlinePanel: React.FC = () => {
                   </span>
                 </div>
                 <p className={`mt-0.5 text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  对当前全部已开启在线引擎发起真实并发请求，按往返延迟与译文质量实时排名，支持一键优选最快前 3 通道
+                  并发测试已开启引擎延迟与译文，支持一键保留最快前 3 项
                 </p>
               </div>
 
@@ -474,7 +474,7 @@ export const OnlinePanel: React.FC = () => {
                 htmlFor="online-bench-sample-input"
                 className={`block text-[10.5px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}
               >
-                测速例句（可自由编辑，默认英文 CG 专业句 → 中文）
+                测速例句（可编辑，默认英文 → 中文）
               </label>
               <input
                 id="online-bench-sample-input"
@@ -644,7 +644,7 @@ export const OnlinePanel: React.FC = () => {
                   </span>
                 </div>
                 <p className={`mt-0.5 text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  支持多引擎免 Key 极速并发查询，开启的引擎将在双栏翻译与多源对照面板中呈现
+                  开启的引擎将用于双栏与多源对照翻译
                 </p>
               </div>
 
@@ -686,7 +686,7 @@ export const OnlinePanel: React.FC = () => {
                 <div className="flex items-center gap-1.5 mb-1.5 text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
                   <span>🇨🇳 国内免代理直连 (极速响应)</span>
                 </div>
-                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-1.5 sm:gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-1.5 sm:gap-2">
                   {ONLINE_ENGINE_DEFS.filter((e) => e.region === 'domestic' || e.id === 'bing').map((eng) => {
                     const isEnabled = (online as Record<string, boolean | undefined>)[eng.id] ?? false;
                     return (
@@ -737,7 +737,7 @@ export const OnlinePanel: React.FC = () => {
                 <div className="flex items-center gap-1.5 mb-1.5 text-[11px] font-bold text-violet-600 dark:text-violet-400">
                   <span>🌐 国际/海外通道 (需代理或海外网络)</span>
                 </div>
-                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-1.5 sm:gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-1.5 sm:gap-2">
                   {ONLINE_ENGINE_DEFS.filter((e) => e.region === 'foreign' && e.id !== 'bing').map((eng) => {
                     const isEnabled = (online as Record<string, boolean | undefined>)[eng.id] ?? false;
                     return (
@@ -801,8 +801,8 @@ export const OnlinePanel: React.FC = () => {
                   管理控制台 →
                 </a>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className={!online.baidu && online.baiduLlm ? 'sm:col-span-1' : ''}>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className={!online.baidu && online.baiduLlm ? 'lg:col-span-1' : ''}>
                   <label className={`block text-[10px] font-medium mb-1 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>AppID（应用 ID）</label>
                   <input
                     type="text"
@@ -831,7 +831,7 @@ export const OnlinePanel: React.FC = () => {
                 )}
 
                 {online.baiduLlm && (
-                  <div className={online.baidu ? 'sm:col-span-2' : ''}>
+                  <div className={online.baidu ? 'lg:col-span-2' : ''}>
                     <div className="flex items-center justify-between mb-1">
                       <label className={`block text-[10px] font-medium ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
                         大模型版专用 API Key（Bearer Token）
@@ -905,7 +905,7 @@ export const OnlinePanel: React.FC = () => {
                 )}
               </div>
               <p className={`text-[10px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                前往 <a href="https://fanyi-api.baidu.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2">fanyi-api.baidu.com</a> 开通对应服务。注意：「通用翻译」使用开发者信息中的 32 位密钥，而「大模型文本翻译」需在控制台「API Key 管理」中单独创建专用 API Key。如需将文心千帆大模型作为 AI 精翻与会话引擎，可在下方 LLM 模型池中直接添加「百度文心 (千帆)」。
+                前往 <a href="https://fanyi-api.baidu.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2">fanyi-api.baidu.com</a> 开通服务；通用版与大模型版密钥需分别配置。
               </p>
             </div>
           )}
@@ -955,7 +955,7 @@ export const OnlinePanel: React.FC = () => {
                 />
               </div>
               <p className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                填写官方 API Key 直连 DeepL 免费通道；或填写自建 DeepLX 地址（两者都填时优先使用自建地址）。
+                支持官方免费 Key 或自建 DeepLX（同时填写优先自建）
               </p>
             </div>
           )}
@@ -976,7 +976,7 @@ export const OnlinePanel: React.FC = () => {
                   前往火山引擎控制台 →
                 </a>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                 <div>
                   <label className={`block text-[10px] font-medium mb-1 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>AccessKey ID（访问密钥 ID）</label>
                   <input
@@ -1003,7 +1003,7 @@ export const OnlinePanel: React.FC = () => {
                 </div>
               </div>
               <p className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                前往 <a href="https://console.volcengine.com/translate" target="_blank" rel="noreferrer" className="underline underline-offset-2">volcengine.com</a> 开通机器翻译服务并在访问控制获取 AccessKey / SecretKey。
+                前往 <a href="https://console.volcengine.com/translate" target="_blank" rel="noreferrer" className="underline underline-offset-2">volcengine.com</a> 开通机器翻译并获取密钥
               </p>
             </div>
           )}
@@ -1024,7 +1024,7 @@ export const OnlinePanel: React.FC = () => {
                   Yandex.Cloud 注册 →
                 </a>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                 <div>
                   <label className={`block text-[10px] font-medium mb-1 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>API Key（或 IAM Token）</label>
                   <input
@@ -1051,7 +1051,7 @@ export const OnlinePanel: React.FC = () => {
                 </div>
               </div>
               <p className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                前往 <a href="https://cloud.yandex.com/services/translate" target="_blank" rel="noreferrer" className="underline underline-offset-2">cloud.yandex.com</a> 创建服务账号并生成 API 密钥。
+                前往 <a href="https://cloud.yandex.com/services/translate" target="_blank" rel="noreferrer" className="underline underline-offset-2">cloud.yandex.com</a> 创建服务账号并生成密钥
               </p>
             </div>
           )}

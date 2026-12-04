@@ -172,8 +172,7 @@ export const GeneralDictCard: React.FC = () => {
       </div>
 
       <p className="text-[11px] leading-relaxed text-[var(--g-text-2)]">
-        收录 ECDICT（MIT 协议）高频英汉词条。安装后查询普通英文单词无需联网——
-        CG 专业词库未命中时自动走该词典，查词页与划词翻译均生效。首次安装需下载完整词库并本地精简，之后不再消耗流量。
+        ECDICT 高频离线英汉词典，CG 专业词库未命中时免联网秒查
       </p>
 
       {/* 可折叠离线秒查测试沙盒 */}

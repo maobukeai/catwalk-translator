@@ -144,17 +144,10 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
     >
       {/* 顶部标题与全局操作 */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <div className={`flex flex-wrap items-center gap-2 text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>
-            <Bot className="h-4 w-4 text-indigo-500" />
-            <span>AI 大语言模型服务配置 (LLM)</span>
-            <span
-              className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
-                isLight ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-indigo-500/15 text-indigo-300 border-indigo-400/30'
-              }`}
-            >
-              1 供应商多模型体系
-            </span>
+            <Bot className="h-4 w-4 text-indigo-500 shrink-0" />
+            <span>AI 模型服务</span>
             <span
               data-testid="llm-fleet-summary"
               className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border inline-flex items-center gap-1.5 ${
@@ -178,14 +171,15 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
             </span>
           </div>
           <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-            凭据（API Key 与 Base URL）按供应商配置一次，共享给该供应商下的所有模型；各模型可独立启停与选择
+            同一供应商共享 API Key，各模型可独立启停
           </p>
         </div>
 
         {/* 测试连通性与拉取模型按钮组 */}
-        <div className="flex items-center gap-2 flex-nowrap shrink-0 whitespace-nowrap">
+        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0 whitespace-nowrap">
           <button
             type="button"
+            aria-label="拉取所有可用模型"
             onClick={handleFetchModels}
             disabled={isFetchingModels || isTestingLlm || !currentProvider?.endpoint}
             className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40 transition flex items-center gap-1.5 cursor-pointer ${
@@ -193,10 +187,10 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                 ? 'bg-white/90 border-slate-300 text-blue-700 hover:bg-blue-50/70 hover:border-blue-300'
                 : 'bg-white/[0.06] border-white/12 text-sky-300 hover:bg-white/[0.12] hover:text-white'
             }`}
-            title="向当前供应商的 endpoint/models 发起 GET 请求拉取所有可用模型"
+            title="从当前供应商拉取所有可用模型"
           >
             <RotateCcw className={`h-3.5 w-3.5 ${isFetchingModels ? 'animate-spin' : ''}`} />
-            <span>{isFetchingModels ? '拉取模型中...' : '拉取所有可用模型'}</span>
+            <span>{isFetchingModels ? '拉取中...' : '拉取模型'}</span>
           </button>
 
           <button
@@ -270,9 +264,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
           <div className="space-y-1.5 max-w-lg mx-auto">
             <h3 className="text-sm sm:text-base font-bold">暂未添加任何 AI 大语言模型</h3>
             <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              猫步翻译开箱即用，默认基于专业 CG 术语词库与多引擎在线机翻（Google、微软 Bing、网易有道等）毫秒级直出。
-              <br />
-              如需使用 AI 进行学术润色、长文本精翻或在对话面板中与大模型交互，请点击下方常用预设服务商一键添加：
+              默认已启用 CG 词库与在线机翻；如需 AI 精翻或对话，点击下方预设一键添加：
             </p>
           </div>
 
@@ -642,7 +634,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
             </div>
 
             {/* 凭据表单 (Base URL + API Key) */}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {/* Base URL */}
               <div>
                 <label className={`mb-1.5 block text-xs font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
@@ -656,7 +648,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                   className={`w-full rounded-xl border px-3.5 py-2 text-xs font-mono transition ${inputBaseCls}`}
                 />
                 <p className={`mt-1 text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  标准 OpenAI 兼容路径（以 /v1 或 /v2 结尾）
+                  OpenAI 兼容地址，以 /v1 或 /v2 结尾
                 </p>
               </div>
 
@@ -684,7 +676,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                   </button>
                 </div>
                 <p className={`mt-1 text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  密钥在此配置一次，该供应商下的所有模型自动共享
+                  当前供应商下所有模型共享此密钥
                 </p>
               </div>
             </div>
@@ -702,7 +694,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                     <span>已挂载模型 ({currentModels.length} 个)</span>
                   </div>
                   <p className={`text-[10px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    点击卡片可设为默认模型，点击开关可停用/启用单模型
+                    点击卡片设为默认，右侧开关可单独启停
                   </p>
                 </div>
 
@@ -752,7 +744,7 @@ export const LlmProviderConfigCard: React.FC<LlmProviderConfigCardProps> = ({ is
                         data-testid="llm-remote-model-filter"
                         value={remoteModelFilter}
                         onChange={(e) => setRemoteModelFilter(e.target.value)}
-                        placeholder={`实时过滤 ${fetchedModels.length} 个远端模型（支持中转站百级模型秒筛）...`}
+                        placeholder={`筛选 ${fetchedModels.length} 个远端模型（支持关键词秒筛）...`}
                         className={`w-full pl-8.5 pr-8 py-1.5 rounded-xl border text-xs font-mono transition ${inputBaseCls}`}
                       />
                       {remoteModelFilter && (

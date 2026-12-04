@@ -852,10 +852,9 @@ export const GlossaryPanel: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 leading-relaxed">
-                万能格式导入与智能大模型注入引擎。单词查词时享{' '}
+                单词享{' '}
                 <span className="font-semibold text-blue-500">Tier 0.5 优先命中</span>
-                ；长句/划词翻译时自动扫描并提取文中出现的专属术语，动态注入 System Prompt 强制 AI
-                遵循统一译法。
+                ，长句自动注入 AI 强制统一译法
               </p>
             </div>
           </div>
@@ -926,24 +925,24 @@ export const GlossaryPanel: React.FC = () => {
                 <span>下载标准 CSV 模板</span>
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-[11px]">
               <div className="p-2.5 rounded-lg border bg-white/60 dark:bg-black/30 border-blue-300/30 space-y-1">
                 <div className="font-semibold text-blue-500">1. Excel (.xlsx / .xls)</div>
                 <div className="text-slate-500 dark:text-zinc-400">
-                  支持第一行为表头（如: 原词 / 译文 / 分类 / 备注），或前两列直接填写原词与译文。
+                  首行支持表头（原词/译文/分类/备注），或前两列直接填写
                 </div>
               </div>
               <div className="p-2.5 rounded-lg border bg-white/60 dark:bg-black/30 border-blue-300/30 space-y-1">
                 <div className="font-semibold text-emerald-500">2. CSV / TSV 文件</div>
                 <div className="text-slate-500 dark:text-zinc-400">
-                  标准逗号或制表符分隔文件。支持 UTF-8 编码，轻松从各类词典软件一键导出迁移。
+                  标准逗号或制表符分隔，支持 UTF-8 编码
                 </div>
               </div>
               <div className="p-2.5 rounded-lg border bg-white/60 dark:bg-black/30 border-blue-300/30 space-y-1">
                 <div className="font-semibold text-amber-500">3. 纯文本 (.txt)</div>
                 <div className="text-slate-500 dark:text-zinc-400">
-                  支持每行一个术语对，如: <code className="font-mono">Roughness = 粗糙度</code> 或{' '}
-                  <code className="font-mono">IOR -&gt; 折射率</code>。
+                  每行一条，如 <code className="font-mono">Roughness = 粗糙度</code> 或{' '}
+                  <code className="font-mono">IOR -&gt; 折射率</code>
                 </div>
               </div>
             </div>
@@ -952,7 +951,7 @@ export const GlossaryPanel: React.FC = () => {
 
         {/* 2. 万能拖拽导入区 */}
         <div className="mt-4 space-y-3">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-700 dark:text-zinc-300 flex items-center gap-1.5">
               <Upload className="h-3.5 w-3.5 text-blue-500" />
               <span>拖拽导入术语表</span>
@@ -1026,7 +1025,7 @@ export const GlossaryPanel: React.FC = () => {
                     : '拖拽 Excel (.xlsx) 或 CSV / TSV / TXT 文件至此处，或点击浏览'}
                 </p>
                 <p className="text-[11px] text-slate-400 dark:text-zinc-500">
-                  支持 .xlsx, .xls, .csv, .tsv, .txt · 秒级解析十万级术语库
+                  支持 Excel 与纯文本，快速解析术语表
                 </p>
               </div>
             </div>
@@ -1103,7 +1102,7 @@ export const GlossaryPanel: React.FC = () => {
                 )}
               </div>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                实时验证大小写与标点剥离匹配效果，预览模拟替换结果及注入大模型的术语强制约束片段
+                实时验证术语匹配与替换效果，预览 AI 强制约束片段
               </p>
             </div>
           </div>
@@ -1619,25 +1618,25 @@ export const GlossaryPanel: React.FC = () => {
           isLight ? 'text-slate-800' : 'text-zinc-100'
         }`}
       >
-        <div className="flex items-center justify-between border-b pb-3 border-slate-200 dark:border-white/10">
-          <div className="flex items-center space-x-2.5">
-            <div className="p-2 rounded-xl bg-purple-500/15 text-purple-500">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3 border-slate-200 dark:border-white/10">
+          <div className="flex items-center space-x-2.5 min-w-0">
+            <div className="p-2 rounded-xl bg-purple-500/15 text-purple-500 shrink-0">
               <GraduationCap className="h-5 w-5" />
             </div>
-            <div>
-              <h3 className="text-sm font-bold flex items-center gap-1.5">
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold flex flex-wrap items-center gap-1.5">
                 <span>AnkiConnect 本地联动设置</span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-400 font-mono">
                   插件 2055492159
                 </span>
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                配置生词本直连同步端口与收藏自动推流策略
+                配置生词本直连端口与收藏自动同步
               </p>
             </div>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center space-x-2 shrink-0">
             <button
               type="button"
               onClick={testAnkiConnection}
@@ -1683,7 +1682,7 @@ export const GlossaryPanel: React.FC = () => {
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           <div className="space-y-1.5">
             <label className="font-semibold text-slate-700 dark:text-zinc-300">
               AnkiConnect 服务地址
@@ -1725,7 +1724,7 @@ export const GlossaryPanel: React.FC = () => {
               ⭐ 点亮收藏生词时自动同步
             </div>
             <div className="text-[11px] text-slate-500 dark:text-zinc-400">
-              开启后，在主界面或划词卡片中点击 ⭐ 收藏生词将直接自动添加至 Anki
+              收藏生词时自动同步至 Anki 指定牌组
             </div>
           </div>
           <button
@@ -1748,12 +1747,14 @@ export const GlossaryPanel: React.FC = () => {
 
       {/* 新增/编辑词条弹窗 */}
       {editEntry && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+        <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
           <div
-            className={`w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden flex flex-col ${
-              isLight
-                ? 'bg-white text-slate-800 border-slate-200'
-                : 'bg-zinc-900 text-zinc-100 border-white/10'
+            className="vision-modal-backdrop absolute inset-0"
+            onClick={() => setEditEntry(null)}
+          />
+          <div
+            className={`vision-modal-shell vision-modal-enter relative w-full max-w-md rounded-[26px] overflow-hidden flex flex-col ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
             }`}
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-white/10 shrink-0">
@@ -1867,13 +1868,15 @@ export const GlossaryPanel: React.FC = () => {
       {showPasteModal && (
         <div
           data-testid="glossary-paste-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+          className="fixed inset-0 z-[500] flex items-center justify-center p-4"
         >
           <div
-            className={`vision-modal-shell w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden flex flex-col max-h-[88vh] ${
-              isLight
-                ? 'bg-white/95 text-slate-800 border-slate-200'
-                : 'bg-zinc-900/95 text-zinc-100 border-white/10'
+            className="vision-modal-backdrop absolute inset-0"
+            onClick={() => setShowPasteModal(false)}
+          />
+          <div
+            className={`vision-modal-shell vision-modal-enter relative w-full max-w-2xl rounded-[26px] overflow-hidden flex flex-col max-h-[88vh] ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
             }`}
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-white/10 shrink-0">
@@ -2026,10 +2029,14 @@ export const GlossaryPanel: React.FC = () => {
 
       {/* 清空全部确认弹窗 */}
       {showClearConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+        <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
           <div
-            className={`w-full max-w-sm rounded-2xl border shadow-2xl p-5 space-y-4 ${
-              isLight ? 'bg-white text-slate-800 border-slate-200' : 'bg-zinc-900 text-zinc-100 border-white/10'
+            className="vision-modal-backdrop absolute inset-0"
+            onClick={() => setShowClearConfirm(false)}
+          />
+          <div
+            className={`vision-modal-shell vision-modal-enter relative w-full max-w-sm rounded-[26px] p-5 space-y-4 overflow-hidden ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
             }`}
           >
             <div className="flex items-center space-x-2.5 text-rose-500 font-bold text-sm">

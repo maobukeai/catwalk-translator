@@ -48,7 +48,7 @@ const VERSION_CONFIGS: VersionTabConfig[] = [
     badge: '均衡 · 精度优先',
     badgeLight: 'bg-amber-50 text-amber-700 border-amber-300/90',
     badgeDark: 'bg-amber-500/15 text-amber-300 border-amber-400/35',
-    desc: '精度优先 · 约 31MB；复杂界面仍可能漏字，必要时与 Tiny / 系统 OCR 局部互补',
+    desc: '精度优先 · 约 31MB，日常与复杂界面首选',
     recommendNote: '精度优先',
   },
   {
@@ -57,7 +57,7 @@ const VERSION_CONFIGS: VersionTabConfig[] = [
     badge: '最快 · 6MB',
     badgeLight: 'bg-cyan-50 text-cyan-700 border-cyan-300/90',
     badgeDark: 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35',
-    desc: '速度优先 · 约 6MB；密排小字可能漏读，必要时由 Small / 系统 OCR 局部复查',
+    desc: '速度优先 · 约 6MB，轻量秒出结果',
     recommendNote: '速度优先',
   },
   {
@@ -66,7 +66,7 @@ const VERSION_CONFIGS: VersionTabConfig[] = [
     badge: '可选 · 密集文字',
     badgeLight: 'bg-violet-50 text-violet-700 border-violet-300/90',
     badgeDark: 'bg-violet-500/15 text-violet-300 border-violet-400/35',
-    desc: '约 139MB；终端密集文字可能更准，但 CPU 速度明显慢，其他截图不一定优于 Small。仅建议按需启用。',
+    desc: '约 139MB · 密集文字更准，CPU 速度明显慢，按需启用',
     recommendNote: '高精度试用',
   },
 ];
@@ -296,7 +296,7 @@ export const OcrModelsCard: React.FC = () => {
               </span>
             </div>
             <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              基于 Rust 原生 ONNX Runtime 推理，纯离线零外网依赖，支持多版本热切换
+              本地 ONNX 离线推理，免联网并支持多版本热切换
             </p>
           </div>
         </div>
@@ -316,7 +316,7 @@ export const OcrModelsCard: React.FC = () => {
       </div>
 
       {/* ── Version Tabs (with Sliding Card Highlight) ── */}
-      <div ref={versionTabSlider.containerRef} className="relative grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+      <div ref={versionTabSlider.containerRef} className="relative grid grid-cols-1 lg:grid-cols-3 gap-2.5">
         <SlidingHighlight
           rect={versionTabSlider.rect}
           isReady={versionTabSlider.isReady}

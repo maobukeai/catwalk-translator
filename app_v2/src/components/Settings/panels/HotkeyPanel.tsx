@@ -213,7 +213,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
   const quickWindowValue = settings.quickWindowHotkey || DEFAULT_HOTKEYS.quickWindow;
 
   const itemCardBase = (hoverLight: string, hoverDark: string) =>
-    `flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-all ${
+    `flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 p-3 rounded-xl border transition-all ${
       isLight
         ? `bg-white/80 border-slate-200/90 shadow-2xs ${hoverLight}`
         : `bg-white/[0.04] border-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] ${hoverDark}`
@@ -231,7 +231,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                 <span>全局划词快捷键</span>
               </div>
               <p className={`mt-0.5 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                按下快捷键后瞬间截取桌面背景并调出高精度划词选区蒙版；点击键帽可直接重录，偏离默认值时可一键恢复默认。
+                点击键帽可直接重录，偏离默认值可一键恢复
               </p>
             </div>
 
@@ -243,11 +243,11 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
               </div>
             )}
 
-            {/* 全局快捷键控制中心 - 紧凑型 2x2 网格 */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {/* 全局快捷键控制中心 - 窄屏单列宽松，2xl 双列 */}
+            <div className="grid grid-cols-1 2xl:grid-cols-2 gap-2.5">
               {/* 1. 全局划词选区 */}
               <div className={itemCardBase('hover:border-blue-300', 'hover:border-blue-400/35')}>
-                <div className="flex items-center space-x-2 min-w-0 mr-1">
+                <div className="flex items-center gap-2.5 min-w-[140px] flex-1">
                   <span className={`text-xs p-1.5 rounded-lg shrink-0 select-none ${
                     isLight ? 'bg-blue-50 text-blue-600 border border-blue-200/80' : 'bg-blue-500/15 text-blue-400 border border-blue-500/30'
                   }`}>📸</span>
@@ -257,7 +257,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <kbd
                     onClick={() => setRecordingTarget(recordingTarget === 'capture' ? null : 'capture')}
                     className={getKeycapClass('blue', recordingTarget === 'capture', settings.captureHotkeyEnabled ?? true)}
@@ -307,7 +307,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
 
               {/* 2. Spotlight 居中查词 */}
               <div className={itemCardBase('hover:border-purple-300', 'hover:border-purple-400/35')}>
-                <div className="flex items-center space-x-2 min-w-0 mr-1">
+                <div className="flex items-center gap-2.5 min-w-[140px] flex-1">
                   <span className={`text-xs p-1.5 rounded-lg shrink-0 select-none ${
                     isLight ? 'bg-purple-50 text-purple-600 border border-purple-200/80' : 'bg-purple-500/15 text-purple-400 border border-purple-500/30'
                   }`}>🔍</span>
@@ -317,7 +317,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <kbd
                     onClick={() => setRecordingTarget(recordingTarget === 'spotlight' ? null : 'spotlight')}
                     className={getKeycapClass('purple', recordingTarget === 'spotlight', settings.spotlightHotkeyEnabled ?? false)}
@@ -367,17 +367,17 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
 
               {/* 3. 剪贴板静默翻译 */}
               <div className={itemCardBase('hover:border-emerald-300', 'hover:border-emerald-400/35')}>
-                <div className="flex items-center space-x-2 min-w-0 mr-1">
+                <div className="flex items-center gap-2.5 min-w-[140px] flex-1">
                   <span className={`text-xs p-1.5 rounded-lg shrink-0 select-none ${
                     isLight ? 'bg-emerald-50 text-emerald-600 border border-emerald-200/80' : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
                   }`}>📋</span>
                   <div className="min-w-0">
                     <div className={`text-xs font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'} truncate`}>剪贴板静默翻译</div>
-                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>读取剪贴板右下角弹出</div>
+                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>剪贴板译文右下角弹出</div>
                   </div>
                 </div>
 
-                <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <kbd
                     onClick={() => setRecordingTarget(recordingTarget === 'clipboard' ? null : 'clipboard')}
                     className={getKeycapClass('emerald', recordingTarget === 'clipboard', settings.clipboardHotkeyEnabled ?? false)}
@@ -427,17 +427,17 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
 
               {/* 4. 唤醒 / 隐藏主程序 */}
               <div className={itemCardBase('hover:border-amber-300', 'hover:border-amber-400/35')}>
-                <div className="flex items-center space-x-2 min-w-0 mr-1">
+                <div className="flex items-center gap-2.5 min-w-[140px] flex-1">
                   <span className={`text-xs p-1.5 rounded-lg shrink-0 select-none ${
                     isLight ? 'bg-amber-50 text-amber-600 border border-amber-200/80' : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
                   }`}>⚡</span>
                   <div className="min-w-0">
                     <div className={`text-xs font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'} truncate`}>唤醒 / 隐藏主程序</div>
-                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>托盘后台与前台秒切</div>
+                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>托盘与主窗口一键切换</div>
                   </div>
                 </div>
 
-                <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <kbd
                     onClick={() => setRecordingTarget(recordingTarget === 'toggleWindow' ? null : 'toggleWindow')}
                     className={getKeycapClass('amber', recordingTarget === 'toggleWindow', settings.toggleWindowHotkeyEnabled ?? false)}
@@ -487,17 +487,17 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
 
               {/* 5. 桌面贴图悬浮窗 */}
               <div className={itemCardBase('hover:border-indigo-300', 'hover:border-indigo-400/35')}>
-                <div className="flex items-center space-x-2 min-w-0 mr-1">
+                <div className="flex items-center gap-2.5 min-w-[140px] flex-1">
                   <span className={`text-xs p-1.5 rounded-lg shrink-0 select-none ${
                     isLight ? 'bg-indigo-50 text-indigo-600 border border-indigo-200/80' : 'bg-indigo-500/15 text-indigo-400 border border-indigo-500/30'
                   }`}>📌</span>
                   <div className="min-w-0">
                     <div className={`text-xs font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'} truncate`}>桌面贴图悬浮窗</div>
-                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>光标处弹出桌面贴图并支持贴边收纳</div>
+                    <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'} truncate mt-0.5`}>光标处弹出贴图并可贴边</div>
                   </div>
                 </div>
 
-                <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <kbd
                     onClick={() => setRecordingTarget(recordingTarget === 'quickWindow' ? null : 'quickWindow')}
                     className={getKeycapClass('indigo', recordingTarget === 'quickWindow', settings.quickWindowHotkeyEnabled ?? false)}
@@ -575,19 +575,19 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                 );
               })()}
               <p className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                框选截图后将直接调用所选 AI 模型进行识别翻译，也可在划词浮层顶部随时秒切。
+                框选截图默认走此通道，浮层顶部可随时切换
               </p>
             </div>
 
             {/* 截图翻译体验：松手行为 + 区域监控间隔 */}
             <div className={`pt-2 border-t space-y-3 ${isLight ? 'border-slate-200/80' : 'border-white/10'}`}>
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <label className={`block text-xs font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
                     划框松手后的行为
                   </label>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    「先调整」松手后选区保留 8 个控制点，可缩放/移动/方向键微调，按 Enter 再识别；「立即识别」保留旧版松手即译。
+                    「先调整」微调选区后按 Enter 识别；「立即识别」松手即译
                   </p>
                 </div>
                 <div
@@ -636,7 +636,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                     剪贴板被动监听（复制即翻译）
                   </label>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    后台监听剪贴板变化，复制外文文本自动弹出译文 Toast。数字/重复内容自动忽略，划词期间静默。
+                    复制外文自动弹出译文 Toast，忽略数字与重复项
                   </p>
                 </div>
                 <button
@@ -662,7 +662,7 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                     划词即弹窗（选中即翻译）
                   </label>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    在任意软件中拖选或双击选中文字，自动弹出翻译浮窗；取词后自动恢复剪贴板原内容。
+                    拖选或双击文字自动弹出浮窗，取词后恢复剪贴板
                   </p>
                 </div>
                 <button
@@ -682,13 +682,13 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <label className={`block text-xs font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
                     修饰键悬停取词
                   </label>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    按住修饰键并把鼠标停在屏幕文字上，自动识别并弹出词卡（OCR 实时取词，全应用通用）。
+                    按住修饰键悬停屏幕文字，OCR 实时弹出词卡
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -723,13 +723,13 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <label className={`block text-xs font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>
                     区域监控刷新间隔 (W 键)
                   </label>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    盯游戏数值 / 直播弹幕时每隔几秒自动重新识别翻译。
+                    监控游戏数值或弹幕时的自动重译周期
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -760,11 +760,11 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
               <ul className={`space-y-1 leading-relaxed ${isLight ? 'text-blue-800' : 'text-zinc-400'}`}>
                 <li className="flex items-center space-x-2">
                   <span className="h-1.5 w-1.5 rounded-full bg-blue-500 shrink-0"></span>
-                  <span>推荐使用如 <kbd className="text-blue-700 dark:text-sky-300 bg-white/90 dark:bg-white/10 border border-blue-300 dark:border-white/15 border-b-2 px-1.5 py-0.5 rounded-md font-mono text-[11px]">F8</kbd> 或 <kbd className="text-blue-700 dark:text-sky-300 bg-white/90 dark:bg-white/10 border border-blue-300 dark:border-white/15 border-b-2 px-1.5 py-0.5 rounded-md font-mono text-[11px]">Ctrl+Shift+D</kbd> 等不与主程序冲突的组合键。</span>
+                  <span>推荐 <kbd className="text-blue-700 dark:text-sky-300 bg-white/90 dark:bg-white/10 border border-blue-300 dark:border-white/15 border-b-2 px-1.5 py-0.5 rounded-md font-mono text-[11px]">F8</kbd> 或 <kbd className="text-blue-700 dark:text-sky-300 bg-white/90 dark:bg-white/10 border border-blue-300 dark:border-white/15 border-b-2 px-1.5 py-0.5 rounded-md font-mono text-[11px]">Ctrl+Shift+D</kbd> 等无冲突组合键</span>
                 </li>
                 <li className="flex items-center space-x-2">
                   <span className="h-1.5 w-1.5 rounded-full bg-blue-500 shrink-0"></span>
-                  <span>划词模式开启后，可在全屏选区顶部气泡工具栏直接下拉秒切 AI 模型与通道。</span>
+                  <span>划词浮层顶部支持随时切换 AI 模型与通道</span>
                 </li>
               </ul>
             </div>
@@ -807,16 +807,23 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
         </div>
 
       {recordingTarget && typeof document !== 'undefined' && createPortal(
-        <div
-          onClick={(e) => { if (e.target === e.currentTarget) setRecordingTarget(null); }}
-          className="fixed inset-0 z-[600] flex items-center justify-center bg-black/65 backdrop-blur-md animate-in fade-in duration-150"
-        >
-          <div className="bg-slate-900 border-2 border-blue-500/80 rounded-2xl p-6 shadow-2xl max-w-md w-full text-center space-y-4 animate-in zoom-in-95 duration-150">
-            <div className="h-12 w-12 rounded-full bg-blue-500/20 border border-blue-400 flex items-center justify-center mx-auto text-2xl animate-bounce">
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+          <div
+            className="vision-modal-backdrop absolute inset-0"
+            onClick={() => setRecordingTarget(null)}
+          />
+          <div
+            className={`vision-modal-shell vision-modal-enter relative rounded-[26px] p-6 max-w-md w-full text-center space-y-4 overflow-hidden ${
+              isLight ? 'text-slate-900' : 'text-zinc-100'
+            }`}
+          >
+            <div className={`h-12 w-12 rounded-full border flex items-center justify-center mx-auto text-2xl animate-bounce ${
+              isLight ? 'bg-blue-50 border-blue-200' : 'bg-blue-500/20 border-blue-400/50'
+            }`}>
               ⌨️
             </div>
-            <div className="space-y-1">
-              <h3 className="text-base font-bold text-white">
+            <div className="space-y-1.5">
+              <h3 className={`text-base font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
                 正在录制【
                 {recordingTarget === 'capture'
                   ? '全局划词选区'
@@ -829,15 +836,21 @@ export const HotkeyPanel: React.FC<HotkeyPanelProps> = ({
                   : '唤醒 / 隐藏主程序'}
                 】快捷键
               </h3>
-              <p className="text-xs text-blue-300 leading-relaxed">
-                请直接在键盘上按下您想设定的按键或组合键（如 <kbd className="bg-blue-900 px-1.5 py-0.5 rounded text-white font-mono font-bold">F1</kbd>、<kbd className="bg-blue-900 px-1.5 py-0.5 rounded text-white font-mono font-bold">Alt+Space</kbd> 或 <kbd className="bg-blue-900 px-1.5 py-0.5 rounded text-white font-mono font-bold">1</kbd>）
+              <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-blue-200/90'}`}>
+                请直接按下按键或组合键（如{' '}
+                <kbd className={`px-1.5 py-0.5 rounded font-mono font-bold ${isLight ? 'bg-slate-100 text-blue-700 border border-slate-300' : 'bg-blue-500/25 text-white border border-blue-400/30'}`}>F1</kbd>、
+                <kbd className={`px-1.5 py-0.5 rounded font-mono font-bold ${isLight ? 'bg-slate-100 text-blue-700 border border-slate-300' : 'bg-blue-500/25 text-white border border-blue-400/30'}`}>Alt+Space</kbd>）
               </p>
             </div>
-            <div className="pt-2">
+            <div className="pt-1">
               <button
                 type="button"
                 onClick={() => setRecordingTarget(null)}
-                className="px-5 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-bold border border-rose-500/40 transition cursor-pointer"
+                className={`px-5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                  isLight
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border-rose-200'
+                    : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border-rose-500/40'
+                }`}
               >
                 取消录制 (Esc)
               </button>

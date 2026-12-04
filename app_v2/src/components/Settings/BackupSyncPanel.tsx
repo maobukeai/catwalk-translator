@@ -701,8 +701,8 @@ export const BackupSyncPanel: React.FC = () => {
               </div>
               <p className={`text-[11px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
                 {currentIncludedItems.includes('api_keys')
-                  ? '当前清单含敏感引擎密钥，分享配置或排查问题时建议使用右侧脱敏快拷。'
-                  : '当前清单已排除引擎密钥，支持安全迁移或快速导出脱敏配置 JSON。'}
+                  ? '清单含引擎密钥，分享配置请用右侧脱敏复制'
+                  : '清单已排除密钥，可安全迁移或复制脱敏 JSON'}
               </p>
             </div>
           </div>
@@ -754,7 +754,7 @@ export const BackupSyncPanel: React.FC = () => {
               </span>
             </div>
             <p className={`mt-0.5 text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              自定义云端备份与离线导出时包含的数据模块
+              选择云端与离线备份包含的数据模块
             </p>
           </div>
 
@@ -827,7 +827,7 @@ export const BackupSyncPanel: React.FC = () => {
         </div>
 
         {/* 5 项勾选卡片网格 */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
           {BACKUP_SCOPE_ITEMS.map((item) => {
             const active = currentIncludedItems.includes(item.id);
             const Icon = item.icon;
@@ -921,7 +921,7 @@ export const BackupSyncPanel: React.FC = () => {
               <span>WebDAV 云端备份与同步</span>
             </div>
             <p className={`mt-0.5 text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              通过坚果云等 WebDAV 服务在多台设备间同步配置并保留云端备份（备份包通常 &lt;1MB）
+              通过 WebDAV 在多设备同步配置与云端备份
             </p>
           </div>
           {webdavReady && (
@@ -993,8 +993,8 @@ export const BackupSyncPanel: React.FC = () => {
           )}
         </div>
 
-        <fieldset disabled={busy !== null} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="sm:col-span-2">
+        <fieldset disabled={busy !== null} className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="lg:col-span-2">
             <label className={labelCls}>服务地址</label>
             <input
               type="url"
@@ -1209,13 +1209,13 @@ export const BackupSyncPanel: React.FC = () => {
           <Download className="h-4 w-4 text-emerald-500 shrink-0" />
           <span>离线数据迁移</span>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div className={subCardCls}>
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className={`font-bold ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>数据导出</div>
                 <p className={`mt-1 text-[10px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                  按上方勾选的清单打包（已选 {currentIncludedItems.length}/5 项{currentIncludedItems.includes('api_keys') ? '，含引擎密钥' : '，已排除密钥'}），导出为 zip 文件，便于换机离线迁移或归档。
+                  按清单打包（已选 {currentIncludedItems.length}/5 项）为 zip，便于换机迁移
                 </p>
               </div>
               <button
@@ -1234,7 +1234,7 @@ export const BackupSyncPanel: React.FC = () => {
               <div className="min-w-0">
                 <div className={`font-bold ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>数据导入</div>
                 <p className={`mt-1 text-[10px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                  从导出的 zip 备份包恢复数据，系统将精准合并所含项目。
+                  从 zip 备份包精准合并恢复数据
                 </p>
               </div>
               <button
@@ -1260,10 +1260,14 @@ export const BackupSyncPanel: React.FC = () => {
 
       {/* 确认弹窗（Tauri WebView 不支持 window.confirm，使用 React Portal 挂载到 body，确保 100% 全屏蒙层覆盖） */}
       {confirmState && typeof document !== 'undefined' && createPortal(
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
           <div
-            className={`w-full max-w-sm rounded-2xl border p-5 space-y-4 shadow-2xl ${
-              isLight ? 'bg-white border-slate-200 text-slate-800' : 'bg-zinc-900 border-white/10 text-zinc-100'
+            className="vision-modal-backdrop absolute inset-0"
+            onClick={() => setConfirmState(null)}
+          />
+          <div
+            className={`vision-modal-shell vision-modal-enter relative w-full max-w-sm rounded-[26px] p-5 space-y-4 overflow-hidden ${
+              isLight ? 'text-slate-800' : 'text-zinc-100'
             }`}
           >
             <div className="flex items-start space-x-2.5">

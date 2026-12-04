@@ -229,7 +229,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                   <span>🎯 场景化工作流一键预设</span>
                 </div>
                 <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  按使用场景一键联动配置翻译引擎优先级、默认词库与快慢双流渐进精翻策略
+                  一键联动引擎优先级、默认词库与双流精翻
                 </p>
               </div>
               {appliedPresetFeedback && (
@@ -247,7 +247,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
               {WORKFLOW_PRESETS.map((preset) => {
                 const active = isWorkflowPresetActive(preset);
                 return (
@@ -353,7 +353,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 <span>翻译引擎匹配优先级</span>
               </div>
               <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                翻译时将自上而下匹配，排在第 1 位的引擎优先查询，若未匹配则自动回退至下一层级
+                自上而下依次匹配，未命中自动回退下一级
               </p>
             </div>
 
@@ -447,7 +447,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       </span>
                     </div>
                     <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                      截图划词后在线引擎并发竞速秒出首版译文，大模型在后台异步深度精翻，推导完成后自动平滑替换卡片
+                      在线引擎先出初译，大模型后台精翻后平滑替换
                     </p>
                   </div>
                 </div>
@@ -482,7 +482,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       </span>
                     </div>
                     <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                      划词或查词时自动识别专业术语并标星入生词本（默认关闭，由您手动点击 ⭐ 精准收藏）
+                      查词时自动标星专业术语入生词本（默认关闭）
                     </p>
                   </div>
                 </div>
@@ -501,7 +501,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
             {/* 软件常规偏好信息 */}
             <div className={`pt-4 border-t space-y-3 ${isLight ? 'border-slate-200' : 'border-white/[0.06]'}`}>
               <h3 className={`text-xs font-bold ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>界面与系统偏好</h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <div className={`rounded-xl border p-3 text-xs ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
@@ -535,7 +535,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       : '跟随系统 (System)'}
                   </div>
                 </div>
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className="flex items-center justify-between">
@@ -555,13 +555,13 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* OCR 识别引擎选择器 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className={`font-medium mb-2 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
                     OCR 识别引擎
                   </div>
-                  <div ref={ocrEngineSlider.containerRef} className="relative grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <div ref={ocrEngineSlider.containerRef} className="relative grid grid-cols-1 lg:grid-cols-3 gap-1.5">
                     <SlidingHighlight
                       rect={ocrEngineSlider.rect}
                       isReady={ocrEngineSlider.isReady}
@@ -620,7 +620,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* OCR 内容过滤 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className="flex items-center justify-between mb-2">
@@ -629,7 +629,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                         OCR 内容过滤
                       </div>
                       <div className={`mt-0.5 text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                        命中规则的识别块（时间戳/网址/角标等）不参与翻译；数字默认保留。留空使用默认规则集。
+                        命中的识别块不参与翻译，留空使用默认规则
                       </div>
                     </div>
                     <button
@@ -661,7 +661,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                   />
                   <div className="mt-1.5 flex items-center justify-between">
                     <span className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                      一条正则一行;无效正则自动跳过。保存后整体替换默认规则。
+                      每行一条正则，保存后替换默认规则
                     </span>
                     <button
                       type="button"
@@ -679,7 +679,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* 首选翻译引擎选择器 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className={`font-medium mb-2 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
@@ -729,7 +729,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* 关闭窗口行为选择器 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className="flex items-center justify-between mb-2">
@@ -742,7 +742,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       系统控制
                     </span>
                   </div>
-                  <div ref={closeActionSlider.containerRef} className="relative grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div ref={closeActionSlider.containerRef} className="relative grid grid-cols-1 lg:grid-cols-3 gap-2">
                     <SlidingHighlight
                       rect={closeActionSlider.rect}
                       isReady={closeActionSlider.isReady}
@@ -803,7 +803,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* Spotlight 查词小窗口行为 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className="flex items-center justify-between mb-2">
@@ -816,7 +816,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                       快捷悬浮窗
                     </span>
                   </div>
-                  <div ref={miniCloseSlider.containerRef} className="relative grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div ref={miniCloseSlider.containerRef} className="relative grid grid-cols-1 lg:grid-cols-2 gap-2">
                     <SlidingHighlight
                       rect={miniCloseSlider.rect}
                       isReady={miniCloseSlider.isReady}
@@ -872,7 +872,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                 </div>
 
                 {/* 系统偏好：开机自启 / 窗口置顶 / 朗读语速 / 手动代理 */}
-                <div className={`rounded-xl border p-3 text-xs sm:col-span-2 ${
+                <div className={`rounded-xl border p-3 text-xs lg:col-span-2 ${
                   isLight ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/50 border-white/[0.05]'
                 }`}>
                   <div className="flex items-center justify-between mb-3">
@@ -888,12 +888,12 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
 
                   <div className="space-y-3">
                     {/* 开机自启 + 主窗口置顶：两个并排开关 */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>开机自动启动</div>
                           <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                            登录 Windows 后自动常驻后台（托盘待命）
+                            开机后自动常驻托盘待命
                           </div>
                         </div>
                         <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -914,7 +914,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                         <div className="min-w-0">
                           <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>主窗口置顶显示</div>
                           <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                            主翻译窗口始终悬浮于其他窗口之上
+                            主窗口始终悬浮于顶层
                           </div>
                         </div>
                         <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -931,12 +931,12 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                     </div>
 
                     {/* 自动检查更新与静默升级 */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-slate-200/60 dark:border-white/[0.06]">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1 border-t border-slate-200/60 dark:border-white/[0.06]">
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>启动时自动检查更新</div>
                           <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                            软件启动后静默探测新版本，发现新版弹窗提醒
+                            启动时自动检测新版本并提醒
                           </div>
                         </div>
                         <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -955,7 +955,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                         <div className="min-w-0">
                           <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>全自动静默无感升级</div>
                           <div className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600 font-medium' : 'text-zinc-400'}`}>
-                            下载后无需点击下一步，自动安装并重启进入最新版
+                            下载后自动安装并重启更新
                           </div>
                         </div>
                         <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -1019,7 +1019,7 @@ export const PreferencePanel: React.FC<PreferencePanelProps> = ({ onOpenAbout })
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-400 font-bold">v{APP_VERSION}</span>
                         </div>
                         <p className={`text-[11px] mt-0.5 truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          基于 React 19 + Rust Tauri v2 · 专为 3D/CG 与多语种打造的下一代翻译利器
+                          专为 3D/CG 与多语种打造的桌面翻译工具
                         </p>
                       </div>
                     </div>

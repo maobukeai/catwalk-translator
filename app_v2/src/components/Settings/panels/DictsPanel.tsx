@@ -693,7 +693,7 @@ export const DictsPanel: React.FC = () => {
                   </span>
                 </div>
                 <p className={`mt-0.5 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  输入英文或中文跨 6 套内置 DCC 词库与个人自定义词典秒级检索；支持一键复制或克隆至自定义词典覆盖微调。
+                  跨 6 套内置词库与自定义词典秒搜，支持复制或克隆微调
                 </p>
               </div>
             </div>
@@ -958,7 +958,7 @@ export const DictsPanel: React.FC = () => {
                   <span>系统内置专业词库 ({enabledPresetCount}/6 套核心 CG 引擎已激活)</span>
                 </div>
                 <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  划词翻译与对译引擎将优先检索命中的专业术语。点击“浏览”可检索单套内置映射表。
+                  划词与查词优先匹配内置术语，点击“浏览”可检索单套词表
                 </p>
               </div>
 
@@ -993,7 +993,7 @@ export const DictsPanel: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {PRESET_DICT_META.map((dict) => {
                 const enabled = settings.presetDicts[dict.keyt];
                 const count = Object.keys(PRESET_DICTS_DATA[dict.keyt]?.terms || {}).length;
@@ -1095,8 +1095,7 @@ export const DictsPanel: React.FC = () => {
                   </span>
                 </div>
                 <p className={`mt-1 text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  添加您工作流程中的专属英文缩写、品牌名称或 CG 术语，翻译时将享有第一最高优先级匹配！
-                  词条同时作为<span className="font-semibold">术语强制表</span>：精确命中直接出结果，未命中的句子也会把相关术语注入 AI 翻译，保证术语始终按您的译法输出。
+                  自定义缩写与术语享最高优先级，并自动注入 AI 强制译法
                 </p>
                 <div
                   className="mt-2 p-2.5 rounded-xl border flex items-center justify-between text-[11px] font-medium"
@@ -1106,7 +1105,7 @@ export const DictsPanel: React.FC = () => {
                     color: isLight ? '#0051a8' : '#b5dbff',
                   }}
                 >
-                  <span>💡 提示：如需拖拽导入 Excel (.xlsx)、TSV、TXT 文本或配置 Anki 联动，请直接点击顶部导航栏中的<strong>「专属术语库」</strong>选项卡。</span>
+                  <span>💡 拖拽导入 Excel / TSV / TXT 或配置 Anki 请前往<strong>「专属术语库」</strong></span>
                 </div>
               </div>
 
@@ -1179,7 +1178,7 @@ export const DictsPanel: React.FC = () => {
                     <FileSpreadsheet className="h-10 w-10 opacity-75" style={{ color: 'var(--accent)' }} />
                     <div>
                       <p className={`text-xs font-bold ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>暂无自定义词条</p>
-                      <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>点击右上角“添加词条”、批量导入 CSV，或在上方跨库检索台一键克隆内置术语。</p>
+                      <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>点击“添加词条”、导入 CSV，或在上方检索台克隆内置术语</p>
                     </div>
                     <button
                       type="button"
@@ -1267,14 +1266,13 @@ export const DictsPanel: React.FC = () => {
 
           {/* 3. 系统内置词库检索 Pop-up Modal */}
           {presetViewerDictKey && PRESET_DICTS_DATA[presetViewerDictKey] && typeof document !== 'undefined' && createPortal(
-            <div
-              onClick={(e) => { if (e.target === e.currentTarget) setPresetViewerDictKey(null); }}
-              className={`fixed inset-0 z-[500] flex items-center justify-center p-4 transition-colors animate-in fade-in duration-150 ${
-                isLight ? 'bg-black/20 backdrop-blur-sm' : 'bg-black/60 backdrop-blur-md'
-              }`}
-            >
-              <div className={`w-full max-w-2xl h-[560px] max-h-[85vh] rounded-2xl border p-5 flex flex-col shadow-2xl animate-in zoom-in-95 duration-150 ${
-                isLight ? 'bg-white/95 backdrop-blur-xl text-slate-800 border-slate-200' : 'bg-[#151823]/95 backdrop-blur-xl text-zinc-100 border-white/15'
+            <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+              <div
+                className="vision-modal-backdrop absolute inset-0"
+                onClick={() => setPresetViewerDictKey(null)}
+              />
+              <div className={`vision-modal-shell vision-modal-enter relative w-full max-w-2xl h-[560px] max-h-[85vh] rounded-[26px] p-5 flex flex-col overflow-hidden ${
+                isLight ? 'text-slate-800' : 'text-zinc-100'
               }`}>
                 {/* Modal Header */}
                 <div className="flex items-center justify-between border-b pb-3 border-slate-200/80 dark:border-white/10 shrink-0">
@@ -1382,18 +1380,15 @@ export const DictsPanel: React.FC = () => {
 
           {/* 4. 新增 / 编辑自定义词条 Modal */}
           {showAddEditModal && typeof document !== 'undefined' && createPortal(
-            <div
-              onClick={(e) => { if (e.target === e.currentTarget) setShowAddEditModal(false); }}
-              className={`fixed inset-0 z-[500] flex items-center justify-center p-4 transition-colors animate-in fade-in duration-150 ${
-                isLight ? 'bg-black/20 backdrop-blur-sm' : 'bg-black/60 backdrop-blur-md'
-              }`}
-            >
+            <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+              <div
+                className="vision-modal-backdrop absolute inset-0"
+                onClick={() => setShowAddEditModal(false)}
+              />
               <form
                 onSubmit={handleSaveCustomTerm}
-                className={`w-full max-w-lg max-h-[90vh] flex flex-col rounded-3xl border p-6 space-y-4 shadow-2xl transition-all animate-in zoom-in-95 duration-200 overflow-y-auto scrollbar-thin ${
-                  isLight
-                    ? 'bg-white/95 backdrop-blur-xl text-slate-900 border-slate-300 shadow-slate-900/25 ring-1 ring-slate-200'
-                    : 'bg-[#161925]/95 backdrop-blur-xl text-zinc-100 border-white/15 shadow-[0_25px_60px_rgba(0,0,0,0.85)] ring-1 ring-white/10'
+                className={`vision-modal-shell vision-modal-enter relative w-full max-w-lg max-h-[90vh] flex flex-col rounded-[26px] p-6 space-y-4 overflow-y-auto scrollbar-thin ${
+                  isLight ? 'text-slate-900' : 'text-zinc-100'
                 }`}
               >
                 <div className={`flex items-center justify-between border-b pb-3.5 shrink-0 ${
@@ -1527,8 +1522,7 @@ export const DictsPanel: React.FC = () => {
           <div className="min-w-0">
             <div className={`text-sm font-bold ${isLight ? 'text-slate-800' : 'text-white'}`}>智能词库 · 自动识别 3D 软件</div>
             <p className={`mt-1 text-[11px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              按下截图快捷键的瞬间识别前台软件（Blender / Maya / Houdini / Substance / Unity / Unreal），
-              本次划词自动切换为对应专业词库，无需手动选择。
+              截图瞬间自动识别前台 3D/CG 软件并切换对应专业词库
             </p>
           </div>
           <label className="relative inline-flex shrink-0 cursor-pointer items-center">
