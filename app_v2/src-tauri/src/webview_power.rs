@@ -1,18 +1,33 @@
-//! Windows WebView2 后台节能与休眠管理模块。
+//! Windows WebView2 两级后台节能与零常驻销毁管理模块。
 //!
-//! 当主窗口或常驻悬浮窗隐藏到系统托盘（或 `--autostart --minimized` 静默启动）时，
-//! 仅调用 `window.hide()` 并不会自动停止 WebView2 的 Chromium 合成器与 GPU 进程。
-//! 本模块在窗口隐藏后：
-//! 1. 立即通过事件通知前端进入 `data-window-hidden="true"` 冻结 CSS 动画并暂停低优先级轮询；
-//! 2. 延迟指定毫秒后（避开截图瞬隐或用户快速重开），在主线程将 `ICoreWebView2Controller`
-//!    设为不可见 (`SetIsVisible(false)`)，切换 `COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW`，
-//!    并调用 `ICoreWebView2_3::TrySuspend()` 彻底挂起渲染/GPU 进程；
-//! 3. 任何唤起窗口或派发快捷键事件前调用 `resume_window`，立即取消挂起并恢复正常状态。
+//! 两级节能策略：
+//! - **阶段 1（隐藏立即 ~ 800ms）**：隐藏后立刻调用 `SetIsVisible(false)` +
+//!   `SetMemoryUsageTargetLevel(LOW)` 停帧降内存，延迟后调用 `TrySuspend()` 挂起进程，
+//!   兼顾短时间切回的零延迟秒开；
+//! - **阶段 2（长期闲置彻底回收）**：隐藏超过阈值（主窗口默认 180s，副窗口默认 120s，
+//!   可用 `CATWALK_WEBVIEW_DESTROY_IDLE_SECS` 覆盖，0=仅挂起不销毁）后，自动 `destroy()`
+//!   释放全部 `msedgewebview2.exe` 子进程并整理 Rust 主进程工作集，将后台常驻内存降至 ~15–20MB；
+//! - **无缝重建握手**：冷重建主窗口时通过 `PENDING_MAIN_EVENTS` + `cmd_main_webview_ready`
+//!   保证 `F4` 截图、`Alt+Space` Spotlight、托盘跳转设置等事件零丢失。
 
+use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
+
+/// 主窗口隐藏后进入深度销毁回收的默认闲置时间（秒）。
+const DEFAULT_MAIN_DESTROY_IDLE_SECS: u64 = 180;
+/// 副窗口（pin_quick / lookup_popup）隐藏后自动销毁的默认闲置时间（秒）。
+const DEFAULT_AUX_DESTROY_IDLE_SECS: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMainEvent {
+    pub event: String,
+    pub detail: Option<String>,
+}
 
 #[derive(Default)]
 struct WindowPowerBook {
@@ -32,9 +47,15 @@ impl WindowPowerBook {
 }
 
 static POWER_BOOK: OnceLock<Mutex<WindowPowerBook>> = OnceLock::new();
+static MAIN_WEBVIEW_READY: AtomicBool = AtomicBool::new(false);
+static PENDING_MAIN_EVENTS: OnceLock<Mutex<Vec<PendingMainEvent>>> = OnceLock::new();
 
 fn power_book() -> &'static Mutex<WindowPowerBook> {
     POWER_BOOK.get_or_init(|| Mutex::new(WindowPowerBook::default()))
+}
+
+fn pending_events() -> &'static Mutex<Vec<PendingMainEvent>> {
+    PENDING_MAIN_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn bump_generation(label: &str) -> u64 {
@@ -51,22 +72,88 @@ fn is_generation_current(label: &str, generation: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// 窗口隐藏后立即停止 WebView2 合成输出并切入低内存模式，延迟后挂起进程。
-/// `delay_ms` 用于给前端初始化（如静默启动）或快速切回留出缓冲。
+fn destroy_idle_delay_for_label(label: &str) -> Option<Duration> {
+    if let Ok(raw) = std::env::var("CATWALK_WEBVIEW_DESTROY_IDLE_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return (secs > 0).then(|| Duration::from_secs(secs));
+        }
+    }
+    let default_secs = if label == "main" {
+        DEFAULT_MAIN_DESTROY_IDLE_SECS
+    } else {
+        DEFAULT_AUX_DESTROY_IDLE_SECS
+    };
+    Some(Duration::from_secs(default_secs))
+}
+
+/// 标记主窗口 WebView 尚未就绪（新建或销毁主窗口时调用）。
+pub fn mark_main_webview_unready() {
+    MAIN_WEBVIEW_READY.store(false, Ordering::SeqCst);
+}
+
+/// 主窗口前端 React 事件监听器是否已经挂载完毕，可直接实时收发事件。
+pub fn is_main_webview_ready() -> bool {
+    MAIN_WEBVIEW_READY.load(Ordering::SeqCst)
+}
+
+/// 将事件暂存到待派发队列（按 event+detail 去重），待主窗口冷启动完成立即消费。
+pub fn enqueue_pending_main_event(event: impl Into<String>, detail: Option<String>) {
+    let item = PendingMainEvent {
+        event: event.into(),
+        detail,
+    };
+    if let Ok(mut queue) = pending_events().lock() {
+        if !queue.iter().any(|existing| existing == &item) {
+            queue.push(item);
+        }
+    }
+}
+
+/// 原子标记主窗口已就绪，并取出全部待派发事件。
+pub fn mark_main_webview_ready_and_drain() -> Vec<PendingMainEvent> {
+    MAIN_WEBVIEW_READY.store(true, Ordering::SeqCst);
+    pending_events()
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// 前端 `App.tsx` 完成全局监听器挂载后调用，拉取冷重建期间暂存的快捷键/托盘事件。
+#[tauri::command]
+pub fn cmd_main_webview_ready() -> Vec<PendingMainEvent> {
+    mark_main_webview_ready_and_drain()
+}
+
+/// 提示 Windows 内存管理器回收当前进程不再活跃的只读/冷工作集页。
+#[cfg(target_os = "windows")]
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_process_working_set() {}
+
+/// 窗口隐藏后调度两级节能：
+/// 1. 立即 `SetIsVisible(false)` + 低内存模式，延迟 `delay_ms` 后 `TrySuspend()`；
+/// 2. 持续隐藏超过闲置阈值后自动 `destroy()` 销毁 WebView2，释放全部浏览器子进程内存。
 pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
     let label = window.label().to_string();
-    // 截图覆盖层期间主窗口会短暂 hide 120ms 再全屏 show，严禁触发休眠。
+    // 截图覆盖层期间主窗口会短暂 hide 120ms 再全屏 show，严禁触发休眠或销毁。
     if label == "main" && crate::commands::is_overlay_active() {
         return;
     }
 
     let generation = bump_generation(&label);
     let _ = window.emit_to(&label, "catwalk:window-visibility", false);
-    // 原生窗口已隐藏：立刻置 IsVisible(false) + LOW 内存，无需等待延迟才停帧
     apply_webview_low_power_invisible(window, generation);
 
     let win_clone = window.clone();
+    let app_handle = window.app_handle().clone();
     tauri::async_runtime::spawn(async move {
+        // 阶段 1：延迟后 TrySuspend 挂起 WebView2（保留秒开）
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
@@ -80,6 +167,46 @@ pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
             return;
         }
         apply_webview_suspend(&win_clone, generation);
+        trim_process_working_set();
+
+        // 阶段 2：长期闲置后销毁 WebView2 窗口，归还全部 Chromium 子进程内存
+        let Some(destroy_after) = destroy_idle_delay_for_label(&label) else {
+            return;
+        };
+        let remaining = destroy_after.saturating_sub(Duration::from_millis(delay_ms));
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining).await;
+        }
+        if !is_generation_current(&label, generation) {
+            return;
+        }
+        if label == "main" && crate::commands::is_overlay_active() {
+            return;
+        }
+        let Some(live_win) = app_handle.get_webview_window(&label) else {
+            return;
+        };
+        if live_win.is_visible().unwrap_or(false) {
+            return;
+        }
+
+        if label == "main" {
+            mark_main_webview_unready();
+        }
+        match live_win.destroy() {
+            Ok(()) => {
+                eprintln!(
+                    "[WebViewPower] WebView2 '{}' destroyed after {}s idle (zero-WebView2 tray mode)",
+                    label,
+                    destroy_after.as_secs()
+                );
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                trim_process_working_set();
+            }
+            Err(err) => {
+                eprintln!("[WebViewPower] Failed to destroy idle WebView2 '{}': {}", label, err);
+            }
+        }
     });
 }
 
@@ -139,7 +266,6 @@ fn apply_webview_suspend(window: &tauri::WebviewWindow, generation: u64) {
     let label = window.label().to_string();
     let win_check = window.clone();
     let _ = window.with_webview(move |platform_webview| {
-        // 再次在 UI 线程核对代际与可见性，彻底消除竞态窗口
         if !is_generation_current(&label, generation) {
             return;
         }
@@ -152,16 +278,13 @@ fn apply_webview_suspend(window: &tauri::WebviewWindow, generation: u64) {
 
         let controller = platform_webview.controller();
         unsafe {
-            // 1. 先标记 WebView2 Controller 不可见：Chromium 立即停止帧提交与 GPU 合成
             if let Err(err) = controller.SetIsVisible(false) {
                 eprintln!("[WebViewPower] SetIsVisible(false) for '{}' failed: {:?}", label, err);
             }
             if let Ok(core) = controller.CoreWebView2() {
-                // 2. 切入低内存目标级别，主动回收闲置堆与纹理缓存
                 if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
                     let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                 }
-                // 3. 挂起 WebView2（微软规范要求在 IsVisible=false 之后调用）
                 if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
                     let lbl = label.clone();
                     let handler = TrySuspendCompletedHandler::create(Box::new(
@@ -222,7 +345,10 @@ fn apply_webview_resume(_window: &tauri::WebviewWindow) {}
 
 #[cfg(test)]
 mod tests {
-    use super::WindowPowerBook;
+    use super::{
+        enqueue_pending_main_event, is_main_webview_ready, mark_main_webview_ready_and_drain,
+        mark_main_webview_unready, PendingMainEvent, WindowPowerBook,
+    };
 
     #[test]
     fn newer_resume_or_hide_cancels_previous_suspend_generation() {
@@ -234,9 +360,35 @@ mod tests {
         assert!(!book.is_current("main", g1));
         assert!(book.is_current("main", g2));
 
-        // Independent windows track separate generations
         let p1 = book.bump("pin_quick");
         assert!(book.is_current("main", g2));
         assert!(book.is_current("pin_quick", p1));
+    }
+
+    #[test]
+    fn pending_events_deduplicate_and_drain_on_ready() {
+        mark_main_webview_unready();
+        assert!(!is_main_webview_ready());
+
+        enqueue_pending_main_event("trigger-capture", None);
+        enqueue_pending_main_event("trigger-capture", None);
+        enqueue_pending_main_event("navigate-tab", Some("settings".into()));
+
+        let drained = mark_main_webview_ready_and_drain();
+        assert!(is_main_webview_ready());
+        assert_eq!(
+            drained,
+            vec![
+                PendingMainEvent {
+                    event: "trigger-capture".into(),
+                    detail: None,
+                },
+                PendingMainEvent {
+                    event: "navigate-tab".into(),
+                    detail: Some("settings".into()),
+                },
+            ]
+        );
+        assert!(mark_main_webview_ready_and_drain().is_empty());
     }
 }

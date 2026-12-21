@@ -252,10 +252,16 @@ describe('Wave 6 UX Audit Fixes Regression Suite', () => {
     expect(screen.getByTestId('llm-fleet-summary')).toBeInTheDocument();
     cleanup();
 
-    // tauri.conf.json dragDropEnabled: false invariant
+    // 主窗口原生 dragDrop 拦截禁用不变式：若采用懒创建零 WebView2 托盘模式（tauri.conf.json windows=[]），
+    // 则校验 lib.rs 中 ensure_main_window 明确调用了 .disable_drag_drop_handler()
     const mainWin = (tauriConf as any).app?.windows?.find((w: any) => w.label === 'main');
-    expect(mainWin).toBeDefined();
-    expect(mainWin.dragDropEnabled).toBe(false);
+    if (mainWin) {
+      expect(mainWin.dragDropEnabled).toBe(false);
+    } else {
+      const libRsRaw = await readTextRelativeToTest('../../src-tauri/src/lib.rs');
+      expect(libRsRaw).toContain('ensure_main_window');
+      expect(libRsRaw).toContain('.disable_drag_drop_handler()');
+    }
 
     // index.css must not place manual -webkit-backdrop-filter lines (which cause LightningCSS to strip unprefixed backdrop-filter in Chromium/WebView2)
     const indexCssRaw = await readTextRelativeToTest('../index.css');

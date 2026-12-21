@@ -67,6 +67,24 @@ export async function cmdFetchTtsAudio(
   throw new Error('TTS IPC only available in native desktop app');
 }
 
+export interface PendingMainEvent {
+  event: string;
+  detail?: string | null;
+}
+
+/// 通知 Rust 后端主窗口前端监听器已就绪，并原子拉取冷启动重建期间暂存的事件
+export async function cmdMainWebviewReady(): Promise<PendingMainEvent[]> {
+  if (isTauri()) {
+    try {
+      const res = await invoke<PendingMainEvent[]>('cmd_main_webview_ready');
+      return Array.isArray(res) ? res : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 export async function cmdHideMainWindow(): Promise<void> {
   try {
     const { stopSpeech } = await import('./tts');

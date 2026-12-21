@@ -32,12 +32,108 @@ mod window_state;
 
 use commands::AppState;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::TrayIconBuilder,
     Emitter, Manager,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+/// 显式退出标志：仅用户主动退出时置 true，防止销毁闲置 WebView2 窗口时 Tauri 误退进程。
+static EXPLICIT_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_explicit_exit() -> bool {
+    EXPLICIT_EXIT.load(Ordering::SeqCst)
+}
+
+/// 统一显式退出入口：保存几何状态、仅在管线已初始化时持久化翻译记忆，再退出进程。
+pub fn request_app_exit(app: &tauri::AppHandle) {
+    EXPLICIT_EXIT.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        window_state::save_main_window_geometry(app, &window);
+    }
+    crate::translator::save_tm_if_initialized();
+    app.exit(0);
+}
+
+/// 确保主窗口 WebView2 存在：
+/// - 已存在时立即唤醒并返回；
+/// - 已被闲置销毁或静默自启尚未创建时，按需重建主窗口并恢复图标、毛玻璃、置顶与几何状态。
+pub fn ensure_main_window(
+    app: &tauri::AppHandle,
+    show_immediately: bool,
+) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window("main") {
+        webview_power::resume_window(&window);
+        if show_immediately {
+            bring_window_to_front(&window);
+        }
+        return Some(window);
+    }
+
+    webview_power::mark_main_webview_unready();
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("猫步翻译 - 桌面 AI 截图与划词翻译器")
+    .inner_size(960.0, 720.0)
+    .min_inner_size(760.0, 580.0)
+    .center()
+    .focused(show_immediately)
+    .visible(false)
+    .decorations(false)
+    .shadow(false)
+    .transparent(true)
+    .skip_taskbar(false)
+    .disable_drag_drop_handler();
+
+    #[cfg(target_os = "windows")]
+    {
+        // 关闭 WebView2 内置浏览器云端预测/翻译/SmartScreen 后台特性以压低常驻开销
+        builder = builder.additional_browser_args(
+            "--disable-features=msSmartScreenProtection,Translate,OptimizationHints",
+        );
+    }
+
+    let window = match builder.build() {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("[Window] 按需创建主窗口失败: {}", err);
+            return None;
+        }
+    };
+
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
+        let _ = window.set_icon(icon);
+    }
+
+    let current_settings = app
+        .try_state::<AppState>()
+        .and_then(|st| st.settings.lock().ok().map(|s| s.clone()))
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    crate::set_windows_dwm_blur(
+        &window,
+        commands::glass_enabled_for_settings(&current_settings),
+        commands::is_dark_for_settings(&current_settings),
+    );
+
+    if current_settings.always_on_top.unwrap_or(false) {
+        let _ = window.set_always_on_top(true);
+    }
+
+    window_state::restore_main_window_geometry(app, &window, show_immediately);
+
+    if show_immediately {
+        bring_window_to_front(&window);
+    }
+
+    Some(window)
+}
 
 /// 将主窗口安全唤起至前台并聚焦。
 /// 当截图覆盖层处于激活态时跳过尺寸/显隐干预，避免干扰全屏划词覆盖层。
@@ -70,10 +166,19 @@ pub fn bring_window_to_front(window: &tauri::WebviewWindow) {
 }
 
 fn wake_window_and_dispatch(app_h: tauri::AppHandle, event_name: &'static str) {
-    if let Some(window) = app_h.get_webview_window("main") {
-        bring_window_to_front(&window);
-        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-        let _ = window.eval(&eval_js);
+    let was_ready =
+        app_h.get_webview_window("main").is_some() && webview_power::is_main_webview_ready();
+    if !was_ready {
+        webview_power::enqueue_pending_main_event(event_name, None);
+    }
+    if let Some(window) = ensure_main_window(&app_h, true) {
+        if was_ready {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        }
+    }
+    if !was_ready {
+        return;
     }
     let app_clone = app_h.clone();
     tauri::async_runtime::spawn(async move {
@@ -97,7 +202,10 @@ fn wake_window_and_dispatch(app_h: tauri::AppHandle, event_name: &'static str) {
 }
 
 fn dispatch_overlay_event(app_h: tauri::AppHandle, event_name: &'static str) {
-    if let Some(window) = app_h.get_webview_window("main") {
+    let existing = app_h.get_webview_window("main");
+    let was_ready = existing.is_some() && webview_power::is_main_webview_ready();
+
+    if let Some(window) = existing {
         // 先唤醒可能处于托盘休眠态的 WebView2，再派发截图事件，确保零丢键
         webview_power::resume_window(&window);
         if !commands::is_overlay_active() {
@@ -105,9 +213,23 @@ fn dispatch_overlay_event(app_h: tauri::AppHandle, event_name: &'static str) {
                 window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
             commands::set_was_main_window_visible(was_vis);
         }
-        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-        let _ = window.eval(&eval_js);
+        if was_ready {
+            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+            let _ = window.eval(&eval_js);
+        } else {
+            webview_power::enqueue_pending_main_event(event_name, None);
+            return;
+        }
+    } else {
+        // 主窗口尚未创建或已闲置销毁：以隐藏态冷建主窗，前端挂载完成立即拉取截图事件，零闪屏
+        if !commands::is_overlay_active() {
+            commands::set_was_main_window_visible(false);
+        }
+        webview_power::enqueue_pending_main_event(event_name, None);
+        let _ = ensure_main_window(&app_h, false);
+        return;
     }
+
     let app_clone = app_h.clone();
     tauri::async_runtime::spawn(async move {
         // Pulse 1: 0ms
@@ -380,6 +502,16 @@ pub fn register_all_user_shortcuts(
 }
 
 pub fn run() {
+    // 桌面工具无需在高核数 CPU 上起满 20+ 个 Tokio 工作线程：限制为 4 worker + 8 blocking 上限，
+    // 大幅减少常驻后台线程数与栈内存占用。
+    let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("failed to build compact tokio runtime");
+    tauri::async_runtime::set(_tokio_rt.handle().clone());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -387,9 +519,7 @@ pub fn run() {
             Some(vec!["--autostart", "--minimized"]),
         ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                bring_window_to_front(&window);
-            }
+            let _ = ensure_main_window(app, true);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -522,8 +652,7 @@ pub fn run() {
                         .unwrap_or_else(|| "ask".to_string());
                     match close_action.as_str() {
                         "exit" => {
-                            crate::translator::shared_pipeline().cache.save_to_disk();
-                            app.exit(0);
+                            request_app_exit(app);
                         }
                         "minimize" => {
                             commands::set_was_main_window_visible(false);
@@ -574,8 +703,8 @@ pub fn run() {
             translator::set_tm_path(
                 commands::get_app_config_dir(app.handle()).join("translation_memory.json"),
             );
-            translator::shared_pipeline().cache.load_from_disk();
-            translator::shared_pipeline().update_credentials(translator::OnlineCredentials {
+            // 仅缓存凭据不急切初始化 shared_pipeline()，避免静默启动加载 HTTP/TLS/词典/509KB 翻译记忆
+            translator::set_online_credentials(translator::OnlineCredentials {
                 baidu_app_id: current_settings.baidu_app_id.clone(),
                 baidu_secret: current_settings.baidu_secret.clone(),
                 baidu_llm_api_key: current_settings.baidu_llm_api_key.clone(),
@@ -586,13 +715,6 @@ pub fn run() {
                 yandex_api_key: current_settings.yandex_api_key.clone(),
                 yandex_folder_id: current_settings.yandex_folder_id.clone(),
             });
-
-            // 启动时应用主窗口置顶设置
-            if current_settings.always_on_top.unwrap_or(false) {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.set_always_on_top(true);
-                }
-            }
 
             // Passive clipboard watch (off by default; purely settings-driven)
             if current_settings.clipboard_watch_enabled.unwrap_or(false) {
@@ -690,16 +812,12 @@ pub fn run() {
                     } = event
                     {
                         let app_handle = tray.app_handle();
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            bring_window_to_front(&window);
-                        }
+                        let _ = ensure_main_window(app_handle, true);
                     }
                 })
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "show_settings" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            bring_window_to_front(&window);
-                        }
+                        let _ = ensure_main_window(app_handle, true);
                     }
                     "tray_capture" => {
                         dispatch_overlay_event(app_handle.clone(), "trigger-capture");
@@ -711,58 +829,48 @@ pub fn run() {
                         wake_window_and_dispatch(app_handle.clone(), "trigger-spotlight");
                     }
                     "tray_settings" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            bring_window_to_front(&window);
-                            let _ = window.eval(
-                                "window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'settings' }))",
+                        let was_ready = app_handle.get_webview_window("main").is_some()
+                            && webview_power::is_main_webview_ready();
+                        if !was_ready {
+                            webview_power::enqueue_pending_main_event(
+                                "navigate-tab",
+                                Some("settings".to_string()),
                             );
                         }
-                        let _ = app_handle.emit("navigate-tab", "settings");
+                        if let Some(window) = ensure_main_window(app_handle, true) {
+                            if was_ready {
+                                let _ = window.eval(
+                                    "window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'settings' }))",
+                                );
+                                let _ = app_handle.emit("navigate-tab", "settings");
+                            }
+                        }
                     }
                     "reset_size" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
+                        if let Some(window) = ensure_main_window(app_handle, true) {
                             tauri::async_runtime::spawn(async move {
                                 let _ = commands::cmd_reset_window_size(window).await;
                             });
                         }
                     }
                     "quit" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            window_state::save_main_window_geometry(app_handle, &window);
-                        }
-                        crate::translator::shared_pipeline().cache.save_to_disk();
-                        app_handle.exit(0);
+                        request_app_exit(app_handle);
                     }
                     _ => {}
                 })
                 .build(app)?;
 
-            // Enable Windows OS DWM Blur Behind Window for true hardware Acrylic blur,
-            // but only when the active theme is a translucent glass theme with blur on.
-            if let Some(main_win) = app.get_webview_window("main") {
-                if let Some(ref icon) = app_icon_opt {
-                    let _ = main_win.set_icon(icon.clone());
-                }
-                #[cfg(target_os = "windows")]
-                crate::set_windows_dwm_blur(
-                    &main_win,
-                    commands::glass_enabled_for_settings(&current_settings),
-                    commands::is_dark_for_settings(&current_settings),
-                );
-                let is_silent_launch = std::env::args().any(|arg| autostart::is_silent_launch_arg(&arg));
-                window_state::restore_main_window_geometry(
-                    app.handle(),
-                    &main_win,
-                    !is_silent_launch,
-                );
-                if is_silent_launch {
-                    eprintln!("[Startup] Launched with autostart/silent flag: window will stay hidden in background tray.");
-                    commands::set_was_main_window_visible(false);
-                    // 静默自启留 5 秒窗口让前端完成初始化与更新检查，随后自动挂起 WebView2 节能
-                    webview_power::schedule_window_suspend(&main_win, 5000);
-                } else {
-                    bring_window_to_front(&main_win);
-                }
+            let is_silent_launch =
+                std::env::args().any(|arg| autostart::is_silent_launch_arg(&arg));
+            if is_silent_launch {
+                // 零 WebView2 静默驻留托盘：完全不创建主窗口，0 个 msedgewebview2 进程！
+                // 用户点击托盘或按下任意全局快捷键时再按需创建主窗口。
+                eprintln!("[Startup] Launched with autostart/silent flag: zero-WebView2 tray mode (0 browser processes).");
+                commands::set_was_main_window_visible(false);
+                webview_power::mark_main_webview_unready();
+                webview_power::trim_process_working_set();
+            } else {
+                let _ = ensure_main_window(app.handle(), true);
             }
 
             // OCR 引擎采用完全按需懒加载 + 空闲自动卸载策略：
@@ -870,9 +978,19 @@ pub fn run() {
             updater::cmd_download_and_install_update,
             autostart::cmd_get_autostart,
             autostart::cmd_set_autostart,
+            webview_power::cmd_main_webview_ready,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            // 当全部 WebView2 窗口因长期闲置被自动销毁时，阻止 Tauri 默认退出进程，
+            // 保持纯 Rust 托盘与全局热键常驻；仅显式退出请求（托盘退出/关闭退出/更新重启）才真正退出。
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() && !is_explicit_exit() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(target_os = "windows")]

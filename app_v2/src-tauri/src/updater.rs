@@ -1098,8 +1098,7 @@ pub async fn cmd_download_and_install_update(
     let app_clone = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(600));
-        crate::translator::shared_pipeline().cache.save_to_disk();
-        app_clone.exit(0);
+        crate::request_app_exit(&app_clone);
     });
 
     Ok(temp_installer.to_string_lossy().to_string())

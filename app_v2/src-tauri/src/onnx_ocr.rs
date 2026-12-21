@@ -361,6 +361,7 @@ pub fn unload_all_engines() {
         eng.unload();
     }
     crate::ocr::mark_onnx_idle();
+    crate::webview_power::trim_process_working_set();
 }
 
 /// 记录一次 OCR 活动并按需启动单一看门狗线程：连续空闲超过阈值后自动卸载全部会话并退出线程。
@@ -659,9 +660,10 @@ impl OnnxOcrEngine {
                 .map_err(|e| format!("failed to configure memory pattern: {}", e))?
                 .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
                 .map_err(|e| format!("failed to configure optimization level: {}", e))?;
+            #[allow(unused_mut)]
             let mut dml_registered = false;
             if dml {
-                #[cfg(target_os = "windows")]
+                #[cfg(all(target_os = "windows", feature = "directml"))]
                 {
                     match builder.clone().with_execution_providers([
                         ort::ep::DirectML::default().build(),
@@ -675,6 +677,10 @@ impl OnnxOcrEngine {
                             eprintln!("[OCR] DirectML EP 注册失败 ({})，回退 CPU 推理", e);
                         }
                     }
+                }
+                #[cfg(not(all(target_os = "windows", feature = "directml")))]
+                {
+                    eprintln!("[OCR] 当前构建未启用 directml 特性，采用轻量 CPU 多线程推理");
                 }
             }
             let sess = builder

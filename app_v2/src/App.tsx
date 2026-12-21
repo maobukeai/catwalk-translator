@@ -2,17 +2,10 @@ import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react"
 import { TitleBar } from "./components/TitleBar";
 import { Dock, type AppTab } from "./components/Dock";
 import { DualPaneTranslator } from "./components/MainWindow/DualPaneTranslator";
-import { CaptureOverlay } from "./components/Overlay/CaptureOverlay";
-import { CheatSheetModal } from "./components/Overlay/CheatSheetModal";
-import { SpotlightModal } from "./components/SpotlightModal";
-import { CommandPaletteModal, type SettingsCategoryKey } from "./components/CommandPaletteModal";
-import { OnboardingModal } from "./components/OnboardingModal";
-import { OcrModelGuideModal } from "./components/OcrModelGuideModal";
+import type { SettingsCategoryKey } from "./components/CommandPaletteModal";
 import { ClipboardToast, type ClipboardPayload } from "./components/ClipboardToast";
-import { CloseConfirmModal } from "./components/CloseConfirmModal";
-import { UpdateModal } from "./components/UpdateModal";
 import { WindowResizeHandles } from "./components/Common/WindowResizeHandles";
-import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdHideMainWindow, cmdShowMainWindow, cmdOpenQuickWindow, cmdCheckAppUpdate } from "./services/tauri";
+import { isTauri, cmdQueryText, cmdSetWindowBlur, cmdExitApp, cmdHideMainWindow, cmdShowMainWindow, cmdOpenQuickWindow, cmdCheckAppUpdate, cmdMainWebviewReady } from "./services/tauri";
 import type { UpdateInfo } from "./services/types";
 import { matchesHotkey } from "./services/hotkeys";
 import { useSettingsStore } from "./stores/useSettingsStore";
@@ -26,6 +19,15 @@ const SearchPanel = lazy(() => import("./components/MainWindow/SearchPanel").the
 const AiChatPanel = lazy(() => import("./components/MainWindow/AiChatPanel").then(m => ({ default: m.AiChatPanel })));
 const HistoryPanel = lazy(() => import("./components/Vocabulary/HistoryPanel").then(m => ({ default: m.HistoryPanel })));
 const SettingsDashboard = lazy(() => import("./components/Settings/SettingsDashboard").then(m => ({ default: m.SettingsDashboard })));
+// 低频/重型弹层按需懒加载且仅在打开时挂载，显著降低 WebView2 首屏与常驻 V8 堆占用
+const CaptureOverlay = lazy(() => import("./components/Overlay/CaptureOverlay").then(m => ({ default: m.CaptureOverlay })));
+const CheatSheetModal = lazy(() => import("./components/Overlay/CheatSheetModal").then(m => ({ default: m.CheatSheetModal })));
+const SpotlightModal = lazy(() => import("./components/SpotlightModal").then(m => ({ default: m.SpotlightModal })));
+const CommandPaletteModal = lazy(() => import("./components/CommandPaletteModal").then(m => ({ default: m.CommandPaletteModal })));
+const OnboardingModal = lazy(() => import("./components/OnboardingModal").then(m => ({ default: m.OnboardingModal })));
+const OcrModelGuideModal = lazy(() => import("./components/OcrModelGuideModal").then(m => ({ default: m.OcrModelGuideModal })));
+const CloseConfirmModal = lazy(() => import("./components/CloseConfirmModal").then(m => ({ default: m.CloseConfirmModal })));
+const UpdateModal = lazy(() => import("./components/UpdateModal").then(m => ({ default: m.UpdateModal })));
 
 const TAB_ORDER: Record<AppTab, number> = {
   translate: 0,
@@ -550,6 +552,37 @@ function App() {
           fromWatch: true,
         });
       }).then(trackUnlisten);
+
+      // 主窗口冷重建握手：监听器就绪后拉取并回放重建期间暂存的快捷键/托盘事件
+      void cmdMainWebviewReady().then((pending) => {
+        if (disposed || !pending.length) return;
+        for (const item of pending) {
+          switch (item.event) {
+            case 'trigger-capture':
+              triggerCapture();
+              break;
+            case 'trigger-spotlight':
+              triggerSpotlight();
+              break;
+            case 'trigger-clipboard':
+              triggerClipboard();
+              break;
+            case 'trigger-hover':
+              triggerHover();
+              break;
+            case 'request-close-confirm':
+              setIsCloseConfirmOpen(true);
+              break;
+            case 'navigate-tab':
+              if (item.detail && VALID_TABS.has(item.detail)) {
+                handleTabChange(item.detail as AppTab);
+              }
+              break;
+            default:
+              break;
+          }
+        }
+      });
     }
 
     return () => {
@@ -853,72 +886,104 @@ function App() {
           </div>
       </div>
 
-      {/* Screen Selection & Translation Overlay — renders full-screen when open */}
-      <CaptureOverlay
-        isOpen={isOverlayOpen}
-        openInHoverMode={openInHoverMode}
-        onClose={() => {
-          setIsOverlayOpen(false);
-          setOpenInHoverMode(false);
-        }}
-        onSendToMainWindow={(text) => {
-          setTransferred((t) => ({ text, seq: t.seq + 1 }));
-          handleTabChange("translate");
-        }}
-      />
+      {/* Screen Selection & Translation Overlay — 仅在打开时按需挂载，关闭即释放 */}
+      {isOverlayOpen && (
+        <Suspense fallback={null}>
+          <CaptureOverlay
+            isOpen={isOverlayOpen}
+            openInHoverMode={openInHoverMode}
+            onClose={() => {
+              setIsOverlayOpen(false);
+              setOpenInHoverMode(false);
+            }}
+            onSendToMainWindow={(text) => {
+              setTransferred((t) => ({ text, seq: t.seq + 1 }));
+              handleTabChange("translate");
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* 首次使用引导 */}
-      <OnboardingModal isOpen={isOnboardingOpen} onClose={closeOnboarding} />
+      {isOnboardingOpen && (
+        <Suspense fallback={null}>
+          <OnboardingModal isOpen={isOnboardingOpen} onClose={closeOnboarding} />
+        </Suspense>
+      )}
 
       {/* 离线 OCR 模型未安装时的新手引导（待首次引导关闭后再弹出，避免双弹窗叠加） */}
-      <OcrModelGuideModal onGoDownload={goDownloadOcrModels} suppressed={isOnboardingOpen} />
+      <Suspense fallback={null}>
+        <OcrModelGuideModal onGoDownload={goDownloadOcrModels} suppressed={isOnboardingOpen} />
+      </Suspense>
 
       {/* Spotlight Instant Search Float Window */}
-      <SpotlightModal
-        isOpen={isSpotlightOpen}
-        onClose={() => setIsSpotlightOpen(false)}
-        settings={settings}
-      />
+      {isSpotlightOpen && (
+        <Suspense fallback={null}>
+          <SpotlightModal
+            isOpen={isSpotlightOpen}
+            onClose={() => setIsSpotlightOpen(false)}
+            settings={settings}
+          />
+        </Suspense>
+      )}
 
       {/* 全局命令面板（Ctrl+Shift+P / F2 唤出） */}
-      <CommandPaletteModal
-        isOpen={isCommandPaletteOpen}
-        onClose={() => setIsCommandPaletteOpen(false)}
-        settings={settings}
-        onNavigateTab={handleTabChange}
-        onTriggerCapture={triggerCapture}
-        onTriggerHover={triggerHover}
-        onTriggerSpotlight={triggerSpotlight}
-        onTriggerClipboard={triggerClipboard}
-        onOpenQuickWindow={handleOpenQuickWindow}
-        onOpenCheatSheet={() => setIsCheatSheetOpen(true)}
-      />
+      {isCommandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPaletteModal
+            isOpen={isCommandPaletteOpen}
+            onClose={() => setIsCommandPaletteOpen(false)}
+            settings={settings}
+            onNavigateTab={handleTabChange}
+            onTriggerCapture={triggerCapture}
+            onTriggerHover={triggerHover}
+            onTriggerSpotlight={triggerSpotlight}
+            onTriggerClipboard={triggerClipboard}
+            onOpenQuickWindow={handleOpenQuickWindow}
+            onOpenCheatSheet={() => setIsCheatSheetOpen(true)}
+          />
+        </Suspense>
+      )}
 
       {/* 全局快捷键速查表（? / F1 唤出） */}
-      <CheatSheetModal
-        isOpen={isCheatSheetOpen}
-        onClose={() => setIsCheatSheetOpen(false)}
-      />
+      {isCheatSheetOpen && (
+        <Suspense fallback={null}>
+          <CheatSheetModal
+            isOpen={isCheatSheetOpen}
+            onClose={() => setIsCheatSheetOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Clipboard Instant Translate Toast */}
-      <ClipboardToast
-        payload={clipboardPayload}
-        onClose={(dismissed) => setClipboardPayload((current) => current === dismissed ? null : current)}
-        onDisableWatch={() => setClipboardWatchEnabled(false)}
-      />
+      {clipboardPayload && (
+        <ClipboardToast
+          payload={clipboardPayload}
+          onClose={(dismissed) => setClipboardPayload((current) => current === dismissed ? null : current)}
+          onDisableWatch={() => setClipboardWatchEnabled(false)}
+        />
+      )}
 
       {/* 关闭窗口行为确认弹窗 */}
-      <CloseConfirmModal
-        isOpen={isCloseConfirmOpen}
-        onClose={() => setIsCloseConfirmOpen(false)}
-      />
+      {isCloseConfirmOpen && (
+        <Suspense fallback={null}>
+          <CloseConfirmModal
+            isOpen={isCloseConfirmOpen}
+            onClose={() => setIsCloseConfirmOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* 自动检查更新与升级弹窗 */}
-      <UpdateModal
-        isOpen={updateModalOpen}
-        onClose={() => setUpdateModalOpen(false)}
-        updateInfo={pendingUpdate}
-      />
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdateModal
+            isOpen={updateModalOpen}
+            onClose={() => setUpdateModalOpen(false)}
+            updateInfo={pendingUpdate}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

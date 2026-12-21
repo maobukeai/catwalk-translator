@@ -48,10 +48,7 @@ pub async fn cmd_save_capture_session(
     if session.blocks.is_empty() {
         return Ok(());
     }
-    let mut guard = state
-        .capture_sessions
-        .lock()
-        .map_err(|e| format!("Failed to lock capture sessions: {}", e))?;
+    let mut guard = state.lock_capture_sessions()?;
     let mut lock = guard.clone();
     lock.retain(|s| s.id != session.id);
     lock.insert(0, session);
@@ -65,10 +62,7 @@ pub async fn cmd_save_capture_session(
 pub async fn cmd_get_capture_sessions(
     state: State<'_, AppState>,
 ) -> Result<Vec<CaptureSession>, String> {
-    let lock = state
-        .capture_sessions
-        .lock()
-        .map_err(|e| format!("Failed to lock capture sessions: {}", e))?;
+    let lock = state.lock_capture_sessions()?;
     Ok(lock.clone())
 }
 
@@ -77,10 +71,7 @@ pub async fn cmd_clear_capture_sessions(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut guard = state
-        .capture_sessions
-        .lock()
-        .map_err(|e| format!("Failed to lock capture sessions: {}", e))?;
+    let mut guard = state.lock_capture_sessions()?;
     let mut lock = guard.clone();
     lock.clear();
     save_capture_sessions_file(&app_handle, &[])?;
@@ -90,10 +81,7 @@ pub async fn cmd_clear_capture_sessions(
 
 #[tauri::command]
 pub async fn cmd_get_history(state: State<'_, AppState>) -> Result<Vec<HistoryItem>, String> {
-    let lock = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let lock = state.lock_history()?;
     Ok(lock.clone())
 }
 
@@ -103,10 +91,7 @@ pub async fn cmd_add_history(
     state: State<'_, AppState>,
     item: HistoryItem,
 ) -> Result<(), String> {
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     insert_history(&mut lock, item);
     save_history_file(&app_handle, &lock)?;
@@ -120,10 +105,7 @@ pub async fn cmd_toggle_favorite(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, String> {
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     for item in lock.iter_mut() {
         if item.id == id {
@@ -143,10 +125,7 @@ pub async fn cmd_delete_history(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     lock.retain(|item| item.id != id);
     save_history_file(&app_handle, &lock)?;
@@ -159,10 +138,7 @@ pub async fn cmd_clear_history(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     lock.clear();
     save_history_file(&app_handle, &lock)?;
@@ -176,10 +152,7 @@ pub async fn cmd_clear_unfavorited_history(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     let before_len = lock.len();
     lock.retain(|item| item.is_favorite);
@@ -200,10 +173,7 @@ pub async fn cmd_delete_history_entries(
         return Ok(0);
     }
     let id_set: std::collections::HashSet<String> = ids.into_iter().collect();
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     let before_len = lock.len();
     lock.retain(|item| !id_set.contains(&item.id));
@@ -225,10 +195,7 @@ pub async fn cmd_batch_set_favorite(
         return Ok(0);
     }
     let id_set: std::collections::HashSet<String> = ids.into_iter().collect();
-    let mut guard = state
-        .history
-        .lock()
-        .map_err(|e| format!("Failed to lock history: {}", e))?;
+    let mut guard = state.lock_history()?;
     let mut lock = guard.clone();
     let mut count = 0;
     for item in lock.iter_mut() {

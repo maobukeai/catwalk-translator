@@ -150,7 +150,11 @@ pub fn save_history_file(app_handle: &tauri::AppHandle, history: &[HistoryItem])
 }
 
 pub fn load_history_file(app_handle: &tauri::AppHandle) -> Vec<HistoryItem> {
-    let path = get_app_config_dir(app_handle).join("history.json");
+    load_history_from_dir(&get_app_config_dir(app_handle))
+}
+
+fn load_history_from_dir(config_dir: &std::path::Path) -> Vec<HistoryItem> {
+    let path = config_dir.join("history.json");
     if path.exists() {
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(hist) = serde_json::from_str::<Vec<HistoryItem>>(&content) {
@@ -166,8 +170,8 @@ pub fn save_capture_sessions_file(app_handle: &tauri::AppHandle, sessions: &[Cap
     crate::persistence::write_json(&path, sessions)
 }
 
-fn load_capture_sessions_file(app_handle: &tauri::AppHandle) -> Vec<CaptureSession> {
-    let path = get_app_config_dir(app_handle).join("capture_sessions.json");
+fn load_capture_sessions_from_dir(config_dir: &std::path::Path) -> Vec<CaptureSession> {
+    let path = config_dir.join("capture_sessions.json");
     if path.exists() {
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(s) = serde_json::from_str::<Vec<CaptureSession>>(&content) {
@@ -183,13 +187,14 @@ pub struct AppState {
     pub history: Mutex<Vec<HistoryItem>>,
     pub capture_sessions: Mutex<Vec<CaptureSession>>,
     pub glossary_store: crate::glossary::GlossaryStore,
+    config_dir: std::path::PathBuf,
+    history_loaded: std::sync::atomic::AtomicBool,
+    sessions_loaded: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
     pub fn load_from_disk(app_handle: &tauri::AppHandle) -> Self {
         let settings = load_settings_file(app_handle);
-        let history = load_history_file(app_handle);
-        let capture_sessions = load_capture_sessions_file(app_handle);
         let config_dir = get_app_config_dir(app_handle);
         let glossary_store = crate::glossary::GlossaryStore::new(&config_dir);
 
@@ -211,12 +216,45 @@ impl AppState {
             let _ = glossary_store.import_entries(migrated, "merge");
         }
 
+        // history.json 与 capture_sessions.json 采用首次访问按需懒加载，
+        // 避免静默启动到托盘时白白解析 1MB+ 历史记录并长期占用堆内存。
         Self {
             settings: Mutex::new(settings),
-            history: Mutex::new(history),
-            capture_sessions: Mutex::new(capture_sessions),
+            history: Mutex::new(Vec::new()),
+            capture_sessions: Mutex::new(Vec::new()),
             glossary_store,
+            config_dir,
+            history_loaded: std::sync::atomic::AtomicBool::new(false),
+            sessions_loaded: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn lock_history(&self) -> Result<std::sync::MutexGuard<'_, Vec<HistoryItem>>, String> {
+        let mut guard = self
+            .history
+            .lock()
+            .map_err(|e| format!("Failed to lock history: {}", e))?;
+        if !self.history_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            *guard = load_history_from_dir(&self.config_dir);
+            self.history_loaded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(guard)
+    }
+
+    pub fn lock_capture_sessions(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Vec<CaptureSession>>, String> {
+        let mut guard = self
+            .capture_sessions
+            .lock()
+            .map_err(|e| format!("Failed to lock capture sessions: {}", e))?;
+        if !self.sessions_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            *guard = load_capture_sessions_from_dir(&self.config_dir);
+            self.sessions_loaded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(guard)
     }
 }
 
@@ -228,6 +266,9 @@ impl Default for AppState {
             history: Mutex::new(vec![]),
             capture_sessions: Mutex::new(vec![]),
             glossary_store: crate::glossary::GlossaryStore::new(&fallback_dir),
+            config_dir: fallback_dir,
+            history_loaded: std::sync::atomic::AtomicBool::new(true),
+            sessions_loaded: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -465,7 +506,7 @@ pub fn apply_settings_side_effects(
         yandex_api_key: settings.yandex_api_key.clone(),
         yandex_folder_id: settings.yandex_folder_id.clone(),
     };
-    crate::translator::shared_pipeline().update_credentials(creds);
+    crate::translator::set_online_credentials(creds);
 
     // 主窗口置顶跟随设置
     if let Some(win) = window {
@@ -610,11 +651,7 @@ impl EnvironmentChecker {
 
 #[tauri::command]
 pub fn cmd_exit_app(app: tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        crate::window_state::save_main_window_geometry(&app, &win);
-    }
-    crate::translator::shared_pipeline().cache.save_to_disk();
-    app.exit(0);
+    crate::request_app_exit(&app);
 }
 
 #[tauri::command]
@@ -631,9 +668,7 @@ pub fn cmd_hide_main_window(app: tauri::AppHandle) {
 
 #[tauri::command]
 pub fn cmd_show_main_window(app: tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        crate::bring_window_to_front(&win);
-    }
+    let _ = crate::ensure_main_window(&app, true);
 }
 
 #[tauri::command]

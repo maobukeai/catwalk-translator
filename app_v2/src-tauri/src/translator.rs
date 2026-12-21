@@ -1375,10 +1375,42 @@ impl TranslationCache {
 /// 全局唯一翻译管线：此前 commands / commands_capture / clipboard_watch /
 /// execute_universal_translate 各自 OnceLock 造了多份实例（多份 HTTP 客户端
 /// + 多份互不相通的缓存），统一为一份，翻译记忆才能整体持久化复用。
+/// 懒初始化：启动阶段不创建 reqwest/TLS/词典与翻译记忆，直到首次翻译调用才初始化。
 static SHARED_PIPELINE: OnceLock<MultiTierPipeline> = OnceLock::new();
+static PENDING_CREDENTIALS: OnceLock<std::sync::RwLock<Option<OnlineCredentials>>> = OnceLock::new();
+
+fn pending_credentials_lock() -> &'static std::sync::RwLock<Option<OnlineCredentials>> {
+    PENDING_CREDENTIALS.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// 缓存并在管线已初始化时同步在线翻译凭据（不触发冷启动初始化）。
+pub fn set_online_credentials(creds: OnlineCredentials) {
+    if let Ok(mut guard) = pending_credentials_lock().write() {
+        *guard = Some(creds.clone());
+    }
+    if let Some(pipeline) = SHARED_PIPELINE.get() {
+        pipeline.update_credentials(creds);
+    }
+}
+
+/// 仅当全局翻译管线已经初始化时才将翻译记忆落盘（避免退出静默后台时反向初始化）。
+pub fn save_tm_if_initialized() {
+    if let Some(pipeline) = SHARED_PIPELINE.get() {
+        pipeline.cache.save_to_disk();
+    }
+}
 
 pub fn shared_pipeline() -> &'static MultiTierPipeline {
-    SHARED_PIPELINE.get_or_init(MultiTierPipeline::new)
+    SHARED_PIPELINE.get_or_init(|| {
+        let pipeline = MultiTierPipeline::new();
+        pipeline.cache.load_from_disk();
+        if let Ok(guard) = pending_credentials_lock().read() {
+            if let Some(creds) = guard.clone() {
+                pipeline.update_credentials(creds);
+            }
+        }
+        pipeline
+    })
 }
 
 #[derive(Debug, Clone, Default)]

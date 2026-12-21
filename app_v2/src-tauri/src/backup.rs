@@ -626,8 +626,8 @@ pub fn restore_from_bytes(
 
     let config_dir = commands::get_app_config_dir(app_handle);
     let mut settings_guard = state.settings.lock().map_err(|e| format!("锁定 settings 失败：{e}"))?;
-    let mut history_guard = state.history.lock().map_err(|e| format!("锁定 history 失败：{e}"))?;
-    let mut sessions_guard = state.capture_sessions.lock()
+    let mut history_guard = state.lock_history().map_err(|e| format!("锁定 history 失败：{e}"))?;
+    let mut sessions_guard = state.lock_capture_sessions()
         .map_err(|e| format!("锁定 capture_sessions 失败：{e}"))?;
     let mut restored_items = Vec::new();
     let mut batch = crate::persistence::WriteBatch::default();

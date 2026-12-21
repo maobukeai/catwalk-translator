@@ -50,7 +50,7 @@ import {
   ArrowUpRight,
 } from "lucide-react";
 import * as tauriService from "../../services/tauri";
-import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
+import { isTauri, cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
 import { tryDownloadText } from "../../services/textExport";
 import { BilingualExportButton } from "./BilingualExportButton";
@@ -1154,7 +1154,33 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const settings = propsSettings || storeSettings || DEFAULT_SETTINGS;
   const autoFavoriteRef = useRef(settings.autoFavoriteQualityTerms);
   autoFavoriteRef.current = settings.autoFavoriteQualityTerms;
-  const [sourceText, setSourceTextState] = useState(initialText);
+  const [sourceText, setSourceTextState] = useState(() => {
+    if (initialText) return initialText;
+    if (isTauri()) {
+      try {
+        return localStorage.getItem('catwalk_translator_draft_v1') || '';
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  });
+  // 仅在桌面端持久化草稿：主窗口因托盘长期闲置被自动销毁并重建后，用户输入内容无缝恢复
+  useEffect(() => {
+    if (!isTauri()) return;
+    const timer = window.setTimeout(() => {
+      try {
+        if (sourceText.trim()) {
+          localStorage.setItem('catwalk_translator_draft_v1', sourceText.slice(0, 50_000));
+        } else {
+          localStorage.removeItem('catwalk_translator_draft_v1');
+        }
+      } catch {
+        /* 忽略存储受限异常 */
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [sourceText]);
   const documentImportSeqRef = useRef(0);
   const setSourceText = useCallback((text: string) => {
     // A later edit or replacement supersedes any file still being read.
