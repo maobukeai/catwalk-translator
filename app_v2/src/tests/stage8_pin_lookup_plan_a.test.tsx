@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { listen, type Event } from "@tauri-apps/api/event";
 import { PinWindowApp } from "../components/Pin/PinWindow";
 import { LookupPopupApp } from "../components/Lookup/LookupPopup";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import { speakText } from "../services/tts";
+import { cmdGetPinPayload, cmdTranslatePhrasesStyled, cmdUniversalTranslate } from "../services/tauri";
+import type { PinPayload, UniversalTranslationResponse } from "../services/types";
 
 const mockState = vi.hoisted(() => ({
   isTauriEnv: false,
@@ -105,6 +108,7 @@ describe("Stage 8 · 贴图悬浮窗与取词浮窗 (方案 A: Vision 液态棱�
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     window.location.hash = "";
     localStorage.clear();
     vi.clearAllMocks();
@@ -142,6 +146,48 @@ describe("Stage 8 · 贴图悬浮窗与取词浮窗 (方案 A: Vision 液态棱�
     expect(screen.getByTestId("pin-chat-model-select")).toBeInTheDocument();
     expect(screen.getByTestId("pin-preset-slider")).toHaveClass("vision-sliding-indicator");
     expect(screen.getByTestId("context-term-banner")).toHaveTextContent("Subsurface Scattering");
+  });
+
+  it("保留新收到的原生贴图，丢弃随后返回的初始化内容和旧查询结果", async () => {
+    mockState.isTauriEnv = true;
+    vi.stubGlobal("__TAURI_INTERNALS__", {
+      metadata: { currentWindow: { label: "stage8_pin_1" } },
+      transformCallback: () => 1,
+      invoke: async () => 1,
+    });
+    vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", { unregisterListener: () => {} });
+    let loadInitial!: (payload: PinPayload) => void;
+    let finishTranslation!: (response: UniversalTranslationResponse) => void;
+    vi.mocked(cmdGetPinPayload).mockImplementationOnce(() => new Promise(resolve => { loadInitial = resolve; }));
+    vi.mocked(cmdTranslatePhrasesStyled).mockResolvedValueOnce([]);
+    vi.mocked(cmdUniversalTranslate).mockImplementationOnce(() => new Promise(resolve => { finishTranslation = resolve; }));
+
+    render(<PinWindowApp />);
+    const receive = await waitFor(() => {
+      const callback = vi.mocked(listen).mock.calls.find(([event]) => event === "pin-updated")?.[1];
+      expect(callback).toBeDefined();
+      return callback!;
+    });
+    const pushPin = (original: string, translated: string) => {
+      const updated = { ...MOCK_PIN_PAYLOAD, blocks: [{ original, translated, sourceTier: "OCR" }] };
+      receive({ event: "pin-updated", id: 1, payload: updated } satisfies Event<PinPayload>);
+    };
+
+    await act(async () => pushPin("Still", "先收到的贴图"));
+    expect(await screen.findByText("先收到的贴图")).toBeInTheDocument();
+    await act(async () => loadInitial(MOCK_PIN_PAYLOAD));
+    expect(screen.queryByText("次表面散射")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("quick-window-input"), { target: { value: "Old query" } });
+    fireEvent.submit(screen.getByTestId("quick-window-submit"));
+    await waitFor(() => expect(finishTranslation).toBeDefined());
+    await act(async () => pushPin("New source", "最新原生贴图"));
+    await act(async () => finishTranslation({
+      original: "Old query", detectedLang: "en", mainTranslation: "旧查询回复", engines: [],
+    }));
+    expect(screen.getByText("最新原生贴图")).toBeInTheDocument();
+    expect(screen.queryByText("旧查询回复")).toBeNull();
+    expect(screen.queryByText("正在多引擎竞赛翻译中…")).toBeNull();
   });
 
   it("LookupPopup 悬停词卡展示 Vision 棱镜壳层、可点击 US/UK 音标胶囊与 CG 领域注释", async () => {

@@ -128,6 +128,140 @@ describe('PinWindow 贴图窗口与快捷查词悬浮窗', () => {
     expect(screen.queryByText('晚到快译')).toBeNull();
   });
 
+  it('保留完整查询失败后返回的有效快译', async () => {
+    window.location.hash = '#pin=quick';
+    const { cmdTranslatePhrasesStyled, cmdUniversalTranslate } = await import('../services/tauri');
+    let finishFlash!: () => void;
+    vi.mocked(cmdTranslatePhrasesStyled).mockImplementationOnce(() => new Promise(resolve => {
+      finishFlash = () => resolve([{ original: 'Bevel', translated: '倒角快译', sourceTier: 'Flash' }]);
+    }));
+    vi.mocked(cmdUniversalTranslate).mockRejectedValueOnce(new Error('完整查询失败'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { readText: async () => 'Bevel' },
+    });
+
+    render(<PinWindowApp />);
+    await waitFor(() => expect(finishFlash).toBeDefined());
+    expect(screen.getByText('正在多引擎竞赛翻译中…')).toBeInTheDocument();
+    expect(screen.queryByText(/翻译未响应或无结果/)).toBeNull();
+    await act(async () => finishFlash());
+    expect(await screen.findByText('倒角快译')).toBeInTheDocument();
+    expect(screen.queryByText('正在多引擎竞赛翻译中…')).toBeNull();
+  });
+
+  it.each([true, false])('完整查询超时后结束等待（快译成功：%s）', async (hasFlashResult) => {
+    const { cmdTranslatePhrasesStyled, cmdUniversalTranslate } = await import('../services/tauri');
+    const { LLM_TRANSLATION_TIMEOUT_MS } = await import('../services/progressiveTranslation');
+    let finishFull!: (value: Awaited<ReturnType<typeof cmdUniversalTranslate>>) => void;
+    vi.mocked(cmdUniversalTranslate).mockImplementationOnce(() => new Promise(resolve => {
+      finishFull = resolve;
+    }));
+    vi.mocked(cmdTranslatePhrasesStyled).mockResolvedValueOnce(hasFlashResult
+      ? [{ original: 'Bevel', translated: '倒角快译', sourceTier: 'Flash' }]
+      : []);
+
+    render(<PinWindowApp />);
+    await screen.findByText('粗糙度');
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(screen.getByTestId('quick-window-input'), { target: { value: 'Bevel' } });
+      await act(async () => fireEvent.submit(screen.getByTestId('quick-window-submit')));
+      expect(screen.getByText('正在多引擎竞赛翻译中…')).toBeInTheDocument();
+      await act(async () => vi.advanceTimersByTimeAsync(LLM_TRANSLATION_TIMEOUT_MS));
+      expect(screen.queryByText('正在多引擎竞赛翻译中…')).toBeNull();
+      if (hasFlashResult) {
+        expect(screen.getByText('倒角快译')).toBeInTheDocument();
+        expect(screen.queryByRole('alert')).toBeNull();
+      } else {
+        expect(screen.getByRole('alert')).toHaveTextContent('Bevel');
+      }
+
+      await act(async () => finishFull({
+        original: 'Bevel', detectedLang: 'en', mainTranslation: '迟到的译文', engines: [],
+      }));
+      expect(screen.queryByText('迟到的译文')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('上一条查询仍在进行时可以提交下一条并忽略旧结果', async () => {
+    const { cmdUniversalTranslate } = await import('../services/tauri');
+    let finishPrevious!: () => void;
+    vi.mocked(cmdUniversalTranslate).mockImplementationOnce(() => new Promise(resolve => {
+      finishPrevious = () => resolve({
+        original: 'Bevel', detectedLang: 'en', mainTranslation: '迟到的倒角译文', engines: [],
+      });
+    }));
+
+    render(<PinWindowApp />);
+    await screen.findByText('粗糙度');
+    const input = screen.getByTestId('quick-window-input');
+    const submit = screen.getByTestId('quick-window-submit');
+    fireEvent.change(input, { target: { value: 'Bevel' } });
+    fireEvent.click(submit);
+    await screen.findByText('快译: Bevel');
+    expect(screen.getByText('正在多引擎竞赛翻译中…')).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: 'Surface' } });
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    expect(await screen.findByText('精翻: Surface')).toBeInTheDocument();
+    await act(async () => finishPrevious());
+    expect(screen.getByText('快译: Bevel')).toBeInTheDocument();
+    expect(screen.queryByText('迟到的倒角译文')).toBeNull();
+  });
+
+  it('已有译文时仍显示失败查询并支持原词重试', async () => {
+    const { cmdTranslatePhrasesStyled, cmdUniversalTranslate } = await import('../services/tauri');
+    vi.mocked(cmdTranslatePhrasesStyled).mockResolvedValueOnce([]);
+    vi.mocked(cmdUniversalTranslate).mockResolvedValueOnce({
+      original: 'Bevel', detectedLang: 'en', mainTranslation: 'Bevel', engines: [
+        { engineName: 'Failed engine', translated: 'Bevel', sourceTier: '翻译失败·点击重试' },
+      ],
+    });
+
+    render(<PinWindowApp />);
+    await screen.findByText('粗糙度');
+    const input = screen.getByTestId('quick-window-input');
+    fireEvent.change(input, { target: { value: 'Bevel' } });
+    fireEvent.submit(screen.getByTestId('quick-window-submit'));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Bevel');
+    expect(screen.getByText('粗糙度')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('精翻: Bevel')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('延迟的剪贴板读取不会覆盖已经输入的查询', async () => {
+    window.location.hash = '#pin=quick';
+    const { cmdUniversalTranslate } = await import('../services/tauri');
+    let finishRead!: (value: string) => void;
+    const readText = vi.fn(() => new Promise<string>(resolve => { finishRead = resolve; }));
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+
+    render(<PinWindowApp />);
+    await waitFor(() => expect(readText).toHaveBeenCalledOnce());
+    const input = screen.getByTestId('quick-window-input');
+    fireEvent.change(input, { target: { value: '用户新输入' } });
+    await act(async () => finishRead('过期剪贴板内容'));
+    expect(input).toHaveValue('用户新输入');
+    expect(cmdUniversalTranslate).not.toHaveBeenCalled();
+  });
+
+  it('缓存按原始大小写区分不同查询', async () => {
+    const { cmdUniversalTranslate } = await import('../services/tauri');
+    render(<PinWindowApp />);
+    await screen.findByText('粗糙度');
+    for (const query of ['US', 'us']) {
+      fireEvent.change(screen.getByTestId('quick-window-input'), { target: { value: query } });
+      fireEvent.submit(screen.getByTestId('quick-window-submit'));
+      expect(await screen.findByText(`精翻: ${query}`)).toBeInTheDocument();
+    }
+    expect(cmdUniversalTranslate).toHaveBeenCalledTimes(2);
+  });
+
   it('快捷查词模式：剪贴板为空时自动聚焦输入框，手动输入并按 Enter 即翻', async () => {
     window.location.hash = '#pin=quick';
     const readText = vi.fn(() => Promise.resolve(''));

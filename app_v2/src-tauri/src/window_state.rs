@@ -85,7 +85,8 @@ impl MainWindowState {
                 if show_main {
                     w.show().map_err(|e| e.to_string())?;
                     w.unminimize().map_err(|e| e.to_string())?;
-                    w.set_focus().map_err(|e| e.to_string())?;
+                    // Focus can be denied even when the window is restored.
+                    let _ = w.set_focus();
                 } else {
                     w.hide().map_err(|e| e.to_string())?;
                 }
@@ -94,6 +95,28 @@ impl MainWindowState {
             let _ = send.send(result);
         }).map_err(|e| e.to_string())?;
         receive.await.map_err(|e| e.to_string())?
+    }
+
+    /// Last resort if native placement fails repeatedly. Attempt visibility
+    /// even when a style operation failed, and never surface a tray window.
+    pub(crate) fn recover(
+        &self,
+        window: &tauri::WebviewWindow,
+        show_main: bool,
+    ) -> Result<(), String> {
+        use tauri::Manager;
+        let _ = window.set_fullscreen(false);
+        let _ = window.unmaximize();
+        let _ = window.set_resizable(self.resizable);
+        let _ = window.set_always_on_top(self.always_on_top);
+        restore_main_window_geometry(window.app_handle(), window, show_main);
+        if !show_main {
+            return window.hide().map_err(|e| e.to_string());
+        }
+        window.show().map_err(|e| e.to_string())?;
+        window.unminimize().map_err(|e| e.to_string())?;
+        let _ = window.set_focus();
+        Ok(())
     }
 }
 

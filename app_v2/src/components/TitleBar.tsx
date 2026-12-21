@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useRef } from "react";
 import { X, Minus, Square, Command, Info, Pin, Sun, Moon, Monitor, Check } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isTauri } from "../services/tauri";
+import { isTauri, cmdHideMainWindow } from "../services/tauri";
 import { useAppTheme } from "../hooks/useAppTheme";
 import { useAppAccent, ACCENT_PALETTES } from "../hooks/useAppAccent";
 import { useOcrStatus } from "../hooks/useOcrStatus";
 import { useSettingsStore } from "../stores/useSettingsStore";
-import appIcon from "../assets/app_icon_v2.png";
+import appIcon from "../../src-tauri/icons/128x128.png";
 
 type CycleThemeMode = "light" | "dark" | "system";
 
@@ -142,11 +142,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       return;
     }
     if (isTauri()) {
-      try {
-        getCurrentWindow().hide();
-      } catch (err) {
-        console.warn('Window close error:', err);
-      }
+      void cmdHideMainWindow().catch(() => {
+        try {
+          getCurrentWindow().hide();
+        } catch (err) {
+          console.warn('Window close error:', err);
+        }
+      });
     } else {
       console.log('[Browser Mode] Window close clicked');
     }

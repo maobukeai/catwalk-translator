@@ -2,6 +2,7 @@
 //! 保存、悬停取词、智能框选、颜色采样,以及 overlay 窗口切换与区域监控(watch)。
 
 use crate::commands::AppState;
+use crate::capture::{CaptureData, LogicalRect};
 use crate::models::{
     BoundingBox, ColorSample, LlmConfig, OcrResult, OverlayBlock, OverlayResult, PhysicalRect,
     TextBlock,
@@ -11,14 +12,13 @@ use crate::commands::{glass_enabled_for_settings, is_dark_for_settings};
 use crate::sampler::ColorSampler;
 use tauri::{Manager, State};
 
-static CAPTURE_TARGET_HWND: std::sync::atomic::AtomicIsize =
-    std::sync::atomic::AtomicIsize::new(0);
-static CAPTURE_VIRTUAL_ORIGIN: std::sync::Mutex<(i32, i32)> =
-    std::sync::Mutex::new((0, 0));
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WatchOcrCacheKey {
+    capture_generation: u64,
+    selection: PhysicalRect,
     rect: PhysicalRect,
+    scale_x: u64,
+    scale_y: u64,
     image_hash: [u8; 16],
     ocr_engine: Option<String>,
     ocr_model_version: String,
@@ -57,39 +57,82 @@ fn store_watch_cached_blocks(key: WatchOcrCacheKey, blocks: &[OverlayBlock]) {
     }
 }
 
-/// Convert a logical (overlay CSS px) selection rect to physical BMP pixels.
-/// The BMP covers the whole virtual screen and the overlay window also covers
-/// the whole virtual screen, so the physical-per-logical scale is simply
-/// bmp_size / window_viewport_size. This stays correct across mixed-DPI
-/// multi-monitor setups where devicePixelRatio / GetDeviceCaps would disagree.
-fn logical_selection_to_physical(
-    selection: PhysicalRect,
-    bmp_w: u32,
-    bmp_h: u32,
-    stored_scale: f64,
-    scale_factor: Option<f64>,
-    overlay_width: Option<f64>,
-    overlay_height: Option<f64>,
-) -> PhysicalRect {
-    let fallback_sf = scale_factor.unwrap_or(stored_scale);
-    let sf_x = overlay_width
-        .filter(|w| *w > 1.0)
-        .map(|w| bmp_w as f64 / w)
-        .unwrap_or(fallback_sf);
-    let sf_y = overlay_height
-        .filter(|h| *h > 1.0)
-        .map(|h| bmp_h as f64 / h)
-        .unwrap_or(fallback_sf);
+/// Overlay CSS pixels and bitmap-local physical pixels share the captured
+/// desktop's top-left corner, even when its screen origin is negative.
+#[derive(Clone, Copy)]
+struct CaptureCoordinates {
+    width: u32,
+    height: u32,
+    scale_x: f64,
+    scale_y: f64,
+}
 
-    let x = (selection.x as f64 * sf_x).round().clamp(0.0, bmp_w as f64) as i32;
-    let y = (selection.y as f64 * sf_y).round().clamp(0.0, bmp_h as f64) as i32;
-    let max_w = bmp_w.saturating_sub(x.max(0) as u32);
-    let max_h = bmp_h.saturating_sub(y.max(0) as u32);
-    PhysicalRect {
-        x,
-        y,
-        width: ((selection.width as f64 * sf_x).round() as u32).min(max_w),
-        height: ((selection.height as f64 * sf_y).round() as u32).min(max_h),
+impl CaptureCoordinates {
+    fn new(
+        desktop: PhysicalRect,
+        stored_scale: f64,
+        scale_factor: Option<f64>,
+        overlay_width: Option<f64>,
+        overlay_height: Option<f64>,
+    ) -> Self {
+        let valid = |scale: &f64| scale.is_finite() && *scale > 0.0
+            && (f64::from(u32::MAX) / scale).is_finite();
+        let fallback = scale_factor.filter(valid)
+            .or_else(|| Some(stored_scale).filter(valid))
+            .unwrap_or(1.0);
+        let from_viewport = |size: u32, viewport: Option<f64>| {
+            viewport.filter(|v| v.is_finite() && *v > 1.0)
+                .map(|v| f64::from(size) / v).filter(valid).unwrap_or(fallback)
+        };
+        Self {
+            width: desktop.width,
+            height: desktop.height,
+            scale_x: from_viewport(desktop.width, overlay_width),
+            scale_y: from_viewport(desktop.height, overlay_height),
+        }
+    }
+
+    fn selection_to_physical(self, selection: PhysicalRect) -> PhysicalRect {
+        // Round the two shared edges, not the origin plus an independently
+        // rounded size. Adjacent selections then meet on the same pixel.
+        let axis = |start: i32, length: u32, scale: f64, limit: u32| {
+            let edge = |value: f64| (value * scale).round().clamp(0.0, f64::from(limit)) as u32;
+            let left = edge(f64::from(start));
+            let right = edge(f64::from(start) + f64::from(length));
+            (left as i32, right - left)
+        };
+        let (x, width) = axis(selection.x, selection.width, self.scale_x, self.width);
+        let (y, height) = axis(selection.y, selection.height, self.scale_y, self.height);
+        PhysicalRect { x, y, width, height }
+    }
+
+    fn point_to_physical(self, x: f64, y: f64) -> Option<(i32, i32)> {
+        let x = x * self.scale_x;
+        let y = y * self.scale_y;
+        ((0.0..f64::from(self.width)).contains(&x) && (0.0..f64::from(self.height)).contains(&y))
+            .then(|| (x.floor() as i32, y.floor() as i32))
+    }
+
+    fn rect_to_logical(self, rect: PhysicalRect) -> LogicalRect {
+        LogicalRect {
+            x: f64::from(rect.x) / self.scale_x,
+            y: f64::from(rect.y) / self.scale_y,
+            width: f64::from(rect.width) / self.scale_x,
+            height: f64::from(rect.height) / self.scale_y,
+        }
+    }
+
+    fn padded_rect_to_logical(self, rect: PhysicalRect, pad: i32) -> LogicalRect {
+        let x = rect.x.saturating_sub(pad).clamp(0, self.width as i32);
+        let y = rect.y.saturating_sub(pad).clamp(0, self.height as i32);
+        let right = (i64::from(rect.x) + i64::from(rect.width) + i64::from(pad)).min(i64::from(self.width));
+        let bottom = (i64::from(rect.y) + i64::from(rect.height) + i64::from(pad)).min(i64::from(self.height));
+        self.rect_to_logical(PhysicalRect {
+            x,
+            y,
+            width: (right - i64::from(x)).max(0) as u32,
+            height: (bottom - i64::from(y)).max(0) as u32,
+        })
     }
 }
 
@@ -637,6 +680,7 @@ fn run_ocr_with_tiny_region_rescue(
 }
 
 fn region_ocr_layout(
+    capture: CaptureData,
     selection: PhysicalRect,
     scale_factor: Option<f64>,
     overlay_width: Option<f64>,
@@ -645,39 +689,17 @@ fn region_ocr_layout(
     ocr_filter: Option<Vec<String>>,
     app_preset: Option<String>,
 ) -> Result<Vec<OverlayBlock>, String> {
-    if selection.width == 0 || selection.height == 0 {
+    let desktop = capture.desktop;
+    let (bmp_w, bmp_h) = (desktop.width, desktop.height);
+    let bmp_data = &capture.bmp;
+    let coordinates = CaptureCoordinates::new(desktop, capture.scale_factor, scale_factor, overlay_width, overlay_height);
+    let phys = coordinates.selection_to_physical(selection);
+    if phys.width == 0 || phys.height == 0 {
         return Ok(vec![]);
     }
 
-    // 1. Get clean desktop screenshot captured when window was hidden in cmd_begin_capture
-    let (bmp_data, bmp_w, bmp_h, stored_scale) =
-        crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
-
-    // 2. Exact geometric mapping onto the virtual-screen BMP (logical → physical px)
-    let phys = logical_selection_to_physical(
-        selection,
-        bmp_w,
-        bmp_h,
-        stored_scale,
-        scale_factor,
-        overlay_width,
-        overlay_height,
-    );
-
-    // Same physical-per-logical scales used above, needed again to map OCR'd
-    // block coordinates back into overlay CSS pixels.
-    let fallback_sf = scale_factor.unwrap_or(stored_scale);
-    let sf_x = overlay_width
-        .filter(|w| *w > 1.0)
-        .map(|w| bmp_w as f64 / w)
-        .unwrap_or(fallback_sf);
-    let sf_y = overlay_height
-        .filter(|h| *h > 1.0)
-        .map(|h| bmp_h as f64 / h)
-        .unwrap_or(fallback_sf);
-
     // 4. Instant sub-millisecond memory crop of the selected region from the clean desktop image
-    let crop_bmp = crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, phys)
+    let crop_bmp = crate::ocr::crop_bmp(bmp_data, bmp_w, bmp_h, phys)
         .ok_or("Selection out of desktop bounds")?;
 
     // 5 & 5.5 Feed clean region BMP to the OCR engine (routed by user setting),
@@ -692,10 +714,8 @@ fn region_ocr_layout(
     // UIA is an optional second text source for native controls. Limit it to
     // the foreground application captured at session start and the selected
     // pixels; custom-rendered canvases naturally continue through image OCR.
-    let target_hwnd = CAPTURE_TARGET_HWND.load(Ordering::SeqCst);
-    if target_hwnd != 0 {
-        let origin = CAPTURE_VIRTUAL_ORIGIN.lock().map(|value| *value).unwrap_or((0, 0));
-        let native_text = crate::uia_ocr::read_region_text(target_hwnd, origin, phys);
+    if capture.target_hwnd != 0 {
+        let native_text = crate::uia_ocr::read_region_text(capture.target_hwnd, (desktop.x, desktop.y), phys);
         confident_blocks = merge_native_text_blocks(confident_blocks, native_text);
     }
 
@@ -756,20 +776,11 @@ fn region_ocr_layout(
         .collect();
 
     for (block_idx, block) in merged_blocks.iter().enumerate() {
-        let block_phys_x = block.box_rect.x;
-        let block_phys_y = block.box_rect.y;
-        let block_phys_w = block.box_rect.width as i32;
-        let block_phys_h = block.box_rect.height as i32;
-
-        // Integer CSS pixels: fractional logical coordinates render as blurry
-        // subpixel text and pixel-misaligned patch seams. Min-size floors stay
-        // small so tiny UI text is not artificially inflated.
-        let logical_x = ((block_phys_x as f64 / sf_x) + (selection.x as f64)).round();
-        let logical_y = ((block_phys_y as f64 / sf_y) + (selection.y as f64)).round();
-        let logical_w = ((block_phys_w as f64) / sf_x).round().max(12.0);
-        let logical_h = ((block_phys_h as f64) / sf_y).round().max(10.0);
-
         let abs_phys = abs_rects[block_idx];
+        let logical = coordinates.rect_to_logical(PhysicalRect {
+            x: abs_phys.x, y: abs_phys.y,
+            width: block.box_rect.width, height: block.box_rect.height,
+        });
         let neighbors: Vec<BoundingBox> = abs_rects
             .iter()
             .enumerate()
@@ -777,29 +788,25 @@ fn region_ocr_layout(
             .map(|(_, r)| *r)
             .collect();
         let erase_phys = if terminal_scene {
-            crate::inpaint::extend_terminal_tail_bbox(&bmp_data, bmp_w, bmp_h, abs_phys, &neighbors)
+            crate::inpaint::extend_terminal_tail_bbox(bmp_data, bmp_w, bmp_h, abs_phys, &neighbors)
         } else { abs_phys };
-        let bg_rgb = ColorSampler::sample_from_full_bmp(&bmp_data, bmp_w, bmp_h, abs_phys, 4);
+        let bg_rgb = ColorSampler::sample_from_full_bmp(bmp_data, bmp_w, bmp_h, abs_phys, 4);
 
         // Real glyph colour: median of the "ink" pixels inside the box, falling
         // back to a high-contrast black/white when no clear ink exists.
-        let ink_rgb = crate::inpaint::sample_text_color(&bmp_data, bmp_w, bmp_h, abs_phys);
+        let ink_rgb = crate::inpaint::sample_text_color(bmp_data, bmp_w, bmp_h, abs_phys);
         let fg_css = format!("rgb({},{},{})", ink_rgb[0], ink_rgb[1], ink_rgb[2]);
 
         // Erased patch: padded OCR box with glyphs removed via background
         // interpolation, encoded as PNG. The card uses it as background so the
         // original text disappears and the card edges continue the real screen.
         let (patch_png, patch_rect) =
-            match crate::inpaint::build_erased_patch_png_with_rect(&bmp_data, bmp_w, bmp_h, erase_phys, &neighbors) {
+            match crate::inpaint::build_erased_patch_png_with_rect(bmp_data, bmp_w, bmp_h, erase_phys, &neighbors) {
                 Some((b64, x0, y0, pw, ph)) => {
-                    let lx =
-                        (selection.x as f64 + ((x0 - phys.x) as f64 / sf_x)).round();
-                    let ly =
-                        (selection.y as f64 + ((y0 - phys.y) as f64 / sf_y)).round();
-                    (
-                        Some(b64),
-                        (lx, ly, (pw as f64 / sf_x).round(), (ph as f64 / sf_y).round()),
-                    )
+                    // Keep pixel patches aligned at fractional DPI. Unlike a
+                    // text card, rounding their CSS coordinates moves real pixels.
+                    let rect = coordinates.rect_to_logical(PhysicalRect { x: x0, y: y0, width: pw, height: ph });
+                    (Some(b64), (rect.x, rect.y, rect.width, rect.height))
                 }
                 None => (None, (0.0, 0.0, 0.0, 0.0)),
             };
@@ -809,14 +816,14 @@ fn region_ocr_layout(
             original: block.text.clone(),
             translated: String::new(),
             source_tier: "OCR".to_string(),
-            logical_x,
-            logical_y,
-            logical_w,
-            logical_h,
+            logical_x: logical.x.round(),
+            logical_y: logical.y.round(),
+            logical_w: logical.width.round().max(12.0),
+            logical_h: logical.height.round().max(10.0),
             bg_css,
             fg_css,
             preserve_leading_bullet: crate::inpaint::has_unerased_leading_bullet(
-                &bmp_data, bmp_w, bmp_h, abs_phys, &block.text),
+                bmp_data, bmp_w, bmp_h, abs_phys, &block.text),
             patch_png,
             patch_x: patch_rect.0,
             patch_y: patch_rect.1,
@@ -849,7 +856,12 @@ pub async fn cmd_region_ocr_layout(
     // OCR 是 CPU 密集的同步推理：放进 blocking 线程池，避免卡死 tokio worker
     //（否则 watch tick、翻译 HTTP 等并发任务都会被一起拖住）。
     let blocks = tauri::async_runtime::spawn_blocking(move || {
+        if selection.width == 0 || selection.height == 0 {
+            return Ok(vec![]);
+        }
+        let capture = crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
         region_ocr_layout(
+            capture,
             selection,
             scale_factor,
             overlay_width,
@@ -883,23 +895,15 @@ pub async fn cmd_region_image(
 ) -> Result<String, String> {
     use base64::Engine as _;
 
-    let (bmp_data, bmp_w, bmp_h, stored_scale) =
-        crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
-
-    let phys = logical_selection_to_physical(
-        selection,
-        bmp_w,
-        bmp_h,
-        stored_scale,
-        scale_factor,
-        overlay_width,
-        overlay_height,
-    );
+    let frame = crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
+    let desktop = frame.desktop;
+    let coordinates = CaptureCoordinates::new(desktop, frame.scale_factor, scale_factor, overlay_width, overlay_height);
+    let phys = coordinates.selection_to_physical(selection);
     if phys.width == 0 || phys.height == 0 {
         return Ok(String::new());
     }
 
-    let crop = crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, phys)
+    let crop = crate::ocr::crop_bmp(&frame.bmp, desktop.width, desktop.height, phys)
         .ok_or("Region out of desktop bounds")?;
     Ok(base64::engine::general_purpose::STANDARD.encode(&crop))
 }
@@ -912,21 +916,14 @@ fn crop_selection_bmp(
     overlay_width: Option<f64>,
     overlay_height: Option<f64>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let (bmp_data, bmp_w, bmp_h, stored_scale) =
-        crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
-    let phys = logical_selection_to_physical(
-        selection,
-        bmp_w,
-        bmp_h,
-        stored_scale,
-        scale_factor,
-        overlay_width,
-        overlay_height,
-    );
+    let frame = crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
+    let desktop = frame.desktop;
+    let coordinates = CaptureCoordinates::new(desktop, frame.scale_factor, scale_factor, overlay_width, overlay_height);
+    let phys = coordinates.selection_to_physical(selection);
     if phys.width == 0 || phys.height == 0 {
         return Err("Empty selection".to_string());
     }
-    let crop = crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, phys)
+    let crop = crate::ocr::crop_bmp(&frame.bmp, desktop.width, desktop.height, phys)
         .ok_or("Region out of desktop bounds")?;
     Ok((crop, phys.width, phys.height))
 }
@@ -1157,7 +1154,12 @@ pub async fn cmd_region_ocr_translate(
     let ocr_preset = preset.clone();
     // Stage 1: OCR + layout + colors（同步 CPU 推理 → blocking 线程池，不卡 runtime）
     let mut overlay_blocks = tauri::async_runtime::spawn_blocking(move || {
+        if selection.width == 0 || selection.height == 0 {
+            return Ok(vec![]);
+        }
+        let capture = crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
         region_ocr_layout(
+            capture,
             selection,
             scale_factor,
             overlay_width,
@@ -1432,9 +1434,20 @@ pub fn clear_saved_main_geometry() {
 #[tauri::command]
 pub async fn cmd_begin_capture(
     window: tauri::WebviewWindow,
+    keep_watch_desktop: Option<bool>,
 ) -> Result<crate::capture::ScreenCapturePayload, String> {
     let _transition = OVERLAY_TRANSITION.lock().await;
     let is_overlay = IS_OVERLAY_ACTIVE.load(Ordering::SeqCst);
+    let expected_desktop = if keep_watch_desktop == Some(true) {
+        if !is_overlay {
+            return Err(crate::capture::DESKTOP_LAYOUT_CHANGED.into());
+        }
+        let (desktop, _, _) = crate::capture::latest_capture_info()
+            .ok_or(crate::capture::DESKTOP_LAYOUT_CHANGED)?;
+        Some(desktop)
+    } else {
+        None
+    };
     if !is_overlay {
         let snapshot = crate::window_state::MainWindowState::capture(&window)?;
         let was_vis = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
@@ -1448,18 +1461,6 @@ pub async fn cmd_begin_capture(
     // 0. 隐藏前预采样一次（全局热键触发时本窗口原本未聚焦，可提前命中前台软件）；
     // 若用户点击主窗口按钮触发截图，隐藏前前台是本应用自身，需在隐藏后再次读取底层窗口。
     let pre_hide_detected = crate::app_detect::detect_foreground_app();
-
-    // Save the virtual desktop origin used to convert UIA desktop rectangles
-    // into the screenshot bitmap's coordinate space.
-    #[cfg(target_os = "windows")]
-    {
-        const SM_XVIRTUALSCREEN: i32 = 76;
-        const SM_YVIRTUALSCREEN: i32 = 77;
-        #[link(name = "user32")]
-        extern "system" { fn GetSystemMetrics(n_index: i32) -> i32; }
-        let origin = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
-        if let Ok(mut saved_origin) = CAPTURE_VIRTUAL_ORIGIN.lock() { *saved_origin = origin; }
-    }
 
     // 1. Check live visibility BEFORE hiding so re-captures from an active
     // overlay still wait long enough for DWM to finish hiding the overlay.
@@ -1485,13 +1486,11 @@ pub async fn cmd_begin_capture(
         let mut target_pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)); }
         let own_pid = unsafe { GetCurrentProcessId() };
-        let resolved = if !hwnd.0.is_null() && target_pid != 0 && target_pid != own_pid {
+        if !hwnd.0.is_null() && target_pid != 0 && target_pid != own_pid {
             hwnd.0 as isize
         } else {
             0
-        };
-        CAPTURE_TARGET_HWND.store(resolved, Ordering::SeqCst);
-        resolved
+        }
     };
     #[cfg(not(target_os = "windows"))]
     let target_hwnd_val: isize = 0;
@@ -1512,7 +1511,7 @@ pub async fn cmd_begin_capture(
     }
 
     // 3. Win32 GDI captures 100% clean desktop pixels directly into Rust static memory (~15ms)
-    let mut payload = match crate::capture::capture_desktop_payload() {
+    let mut payload = match crate::capture::capture_desktop_payload(target_hwnd_val, expected_desktop) {
         Ok(payload) => payload,
         Err(error) => {
             // A failed screenshot must not leave the user's main window hidden.
@@ -1535,47 +1534,26 @@ pub async fn cmd_show_overlay(window: tauri::WebviewWindow) -> Result<(), String
     if !IS_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
         return Err("截图已结束，请重新开始截图".into());
     }
+    crate::webview_power::resume_window(&window);
     let _ = window.unminimize();
     let _ = window.set_fullscreen(false);
     let _ = window.unmaximize();
 
     #[cfg(target_os = "windows")]
     {
+        let (desktop, _, _) = crate::capture::latest_capture_info()
+            .ok_or("No desktop capture available in memory")?;
+        if crate::capture::current_desktop_bounds() != Some(desktop) {
+            let _ = close_overlay_inner(&window, None).await;
+            return Err(crate::capture::DESKTOP_LAYOUT_CHANGED.into());
+        }
+        let PhysicalRect { x: vx, y: vy, width: vw, height: vh } = desktop;
+
         crate::set_windows_dwm_blur(&window, false, true);
-        // Get full virtual screen dimensions covering all monitors
-
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetSystemMetrics(n_index: i32) -> i32;
-        }
-
-        const SM_XVIRTUALSCREEN: i32 = 76;
-        const SM_YVIRTUALSCREEN: i32 = 77;
-        const SM_CXVIRTUALSCREEN: i32 = 78;
-        const SM_CYVIRTUALSCREEN: i32 = 79;
-
-        let (mut vx, mut vy, mut vw, mut vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-
-        const SM_CXSCREEN: i32 = 0;
-        const SM_CYSCREEN: i32 = 1;
-        if vw <= 0 || vh <= 0 {
-            vx = 0;
-            vy = 0;
-            vw = unsafe { GetSystemMetrics(SM_CXSCREEN).max(800) };
-            vh = unsafe { GetSystemMetrics(SM_CYSCREEN).max(600) };
-        }
-
         let _ = window.set_always_on_top(true);
         let _ = window.set_resizable(false);
         let _ = window.set_position(tauri::PhysicalPosition::new(vx, vy));
-        let _ = window.set_size(tauri::PhysicalSize::new(vw as u32, vh as u32));
+        let _ = window.set_size(tauri::PhysicalSize::new(vw, vh));
         let _ = window.show();
         // 跨屏移动跨越不同 DPI 显示器时，Windows 会触发 WM_DPICHANGED 并改写窗口尺寸；
         // show() 之后再用物理 SetWindowPos 校准一次，确保全虚拟桌面像素范围精确铺满。
@@ -1590,8 +1568,8 @@ pub async fn cmd_show_overlay(window: tauri::WebviewWindow) -> Result<(), String
                     HWND_TOPMOST,
                     vx,
                     vy,
-                    vw,
-                    vh,
+                    vw as i32,
+                    vh as i32,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
@@ -1624,6 +1602,22 @@ pub async fn cmd_close_overlay(
     close_overlay_inner(&window, restore_main).await
 }
 
+// Keep the original placement for a transient failure. Repeated errors must
+// still release the overlay so the tray can bring the main window back.
+async fn restore_with_fallback<F: std::future::Future<Output = Result<(), String>>>(
+    mut restore: impl FnMut() -> F,
+    fallback: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(error) = restore().await {
+        eprintln!("[Capture] Retrying main window restore: {error}");
+        if let Err(error) = restore().await {
+            eprintln!("[Capture] Falling back to saved main window geometry: {error}");
+            return fallback();
+        }
+    }
+    Ok(())
+}
+
 async fn close_overlay_inner(
     window: &tauri::WebviewWindow,
     restore_main: Option<bool>,
@@ -1644,15 +1638,27 @@ async fn close_overlay_inner(
         },
         None => (true, true),
     };
-    if let Some(snapshot) = snapshot {
-        snapshot.restore(window, should_restore).await?;
-    }
+    let result = if let Some(snapshot) = snapshot {
+        restore_with_fallback(
+            || snapshot.restore(window, should_restore),
+            || snapshot.recover(window, should_restore),
+        ).await
+    } else {
+        Ok(())
+    };
     #[cfg(target_os = "windows")]
     crate::set_windows_dwm_blur(window, glass_on, is_dark);
     IS_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
     WAS_MAIN_WINDOW_VISIBLE.store(should_restore, Ordering::SeqCst);
     clear_saved_main_geometry();
-    Ok(())
+    // 立即释放 32bpp 整屏截屏缓存，避免 30~66MB 位图长期滞留内存
+    crate::capture::clear_latest_capture();
+    if should_restore {
+        crate::webview_power::resume_window(window);
+    } else {
+        crate::webview_power::schedule_window_suspend(window, 800);
+    }
+    result
 }
 
 /// 重置主窗口到默认 960×720 居中尺寸，并清理内存中缓存的窗口几何信息
@@ -1692,17 +1698,10 @@ pub async fn cmd_watch_tick(
 ) -> Result<OverlayResult, String> {
     #[cfg(target_os = "windows")]
     {
-        let (bmp_w, bmp_h, stored_scale) = crate::capture::latest_capture_dims()
+        let (desktop, stored_scale, generation) = crate::capture::latest_capture_info()
             .ok_or("No desktop capture available in memory")?;
-        let phys = logical_selection_to_physical(
-            selection,
-            bmp_w,
-            bmp_h,
-            stored_scale,
-            scale_factor,
-            overlay_width,
-            overlay_height,
-        );
+        let coordinates = CaptureCoordinates::new(desktop, stored_scale, scale_factor, overlay_width, overlay_height);
+        let phys = coordinates.selection_to_physical(selection);
         if phys.width == 0 || phys.height == 0 {
             return Ok(OverlayResult {
                 blocks: vec![],
@@ -1730,24 +1729,31 @@ pub async fn cmd_watch_tick(
         // 安静刷新(GDI BitBlt) + 区域像素比较 + 必要时的 OCR 都是同步工作 → blocking 线程池。
         // 画面像素、选区与 OCR 配置全相同则返回缓存布局，跳过模型推理。
         let blocks = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<OverlayBlock>, String> {
-            crate::capture::refresh_capture_region_quietly(hwnd_isize, phys)?;
-            let (bmp_data, latest_w, latest_h, _) = crate::capture::get_latest_capture()
-                .ok_or("No desktop capture available in memory")?;
-            let crop = crate::ocr::crop_bmp(&bmp_data, latest_w, latest_h, phys)
-                .ok_or("Watch region out of desktop bounds")?;
+            let (capture, crop) = {
+                let _transition = OVERLAY_TRANSITION.blocking_lock();
+                if !IS_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+                    return Err("截图已结束，请重新开始截图".into());
+                }
+                crate::capture::refresh_capture_region_quietly(hwnd_isize, phys, generation)?
+            };
             let key = WatchOcrCacheKey {
+                capture_generation: generation,
+                selection,
                 rect: phys,
+                scale_x: coordinates.scale_x.to_bits(),
+                scale_y: coordinates.scale_y.to_bits(),
                 image_hash: md5::compute(&crop).0,
                 ocr_engine: ocr_engine.clone(),
                 ocr_model_version: crate::onnx_ocr::get_active_version(),
                 ocr_filter: ocr_filter.clone(),
                 app_preset: app_preset.clone(),
-                target_hwnd: CAPTURE_TARGET_HWND.load(Ordering::SeqCst),
+                target_hwnd: capture.target_hwnd,
             };
             if let Some(blocks) = get_watch_cached_blocks(&key) {
                 return Ok(blocks);
             }
             let blocks = region_ocr_layout(
+                capture,
                 selection,
                 scale_factor,
                 overlay_width,
@@ -1788,29 +1794,14 @@ pub async fn cmd_capture_and_ocr(
         return Ok(OcrResult { blocks: vec![] });
     }
 
-    let (bmp_data, bmp_w, bmp_h, stored_scale) =
-        crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
-
-    // Resolve the effective scale: prefer exact BMP/viewport geometry over DPI hints.
-    let fallback_sf = scale_factor.unwrap_or(stored_scale);
-    let sf_x = overlay_width
-        .filter(|w| *w > 1.0)
-        .map(|w| bmp_w as f64 / w)
-        .unwrap_or(fallback_sf);
-    let sf_y = overlay_height
-        .filter(|h| *h > 1.0)
-        .map(|h| bmp_h as f64 / h)
-        .unwrap_or(fallback_sf);
-    let phys = PhysicalRect {
-        x: (selection.x as f64 * sf_x).round().clamp(0.0, bmp_w as f64) as i32,
-        y: (selection.y as f64 * sf_y).round().clamp(0.0, bmp_h as f64) as i32,
-        width: ((selection.width as f64 * sf_x).round() as u32).min(bmp_w),
-        height: ((selection.height as f64 * sf_y).round() as u32).min(bmp_h),
-    };
+    let frame = crate::capture::get_latest_capture().ok_or("No desktop capture available in memory")?;
+    let desktop = frame.desktop;
+    let coordinates = CaptureCoordinates::new(desktop, frame.scale_factor, scale_factor, overlay_width, overlay_height);
+    let phys = coordinates.selection_to_physical(selection);
 
     // Crop + OCR + line reconstruction are synchronous CPU work.
     tauri::async_runtime::spawn_blocking(move || -> Result<OcrResult, String> {
-        let cropped = crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, phys)
+        let cropped = crate::ocr::crop_bmp(&frame.bmp, desktop.width, desktop.height, phys)
             .ok_or("Selection out of desktop bounds")?;
         let ocr_res = crate::ocr::execute_native_ocr(&cropped)?;
         let confident_blocks = ocr_res.blocks.into_iter().filter(usable_ocr_block);
@@ -1952,10 +1943,13 @@ pub async fn cmd_hover_lookup(
     overlay_width: Option<f64>,
     overlay_height: Option<f64>,
 ) -> Result<Option<HoverLine>, String> {
-    let (bmp_data, bmp_w, bmp_h, stored_scale) = match crate::capture::get_latest_capture() {
+    let frame = match crate::capture::get_latest_capture() {
         Some(c) => c,
         None => return Ok(None),
     };
+    let desktop = frame.desktop;
+    let coordinates = CaptureCoordinates::new(desktop, frame.scale_factor, scale_factor, overlay_width, overlay_height);
+    let Some((px, py)) = coordinates.point_to_physical(x, y) else { return Ok(None) };
 
     let (ocr_engine, ocr_filter) = state
         .settings
@@ -1964,24 +1958,11 @@ pub async fn cmd_hover_lookup(
         .map(|s| (s.ocr_engine.clone(), ocr_filter_from_settings(&s)))
         .unwrap_or((None, None));
 
-    let fallback_sf = scale_factor.unwrap_or(stored_scale);
-    let sf_x = overlay_width
-        .filter(|w| *w > 1.0)
-        .map(|w| bmp_w as f64 / w)
-        .unwrap_or(fallback_sf);
-    let sf_y = overlay_height
-        .filter(|h| *h > 1.0)
-        .map(|h| bmp_h as f64 / h)
-        .unwrap_or(fallback_sf);
-
-    let px = (x * sf_x).round() as i32;
-    let py = (y * sf_y).round() as i32;
-
     let hit = tauri::async_runtime::spawn_blocking(move || {
         ocr_line_at_with_options(
-            &bmp_data,
-            bmp_w,
-            bmp_h,
+            &frame.bmp,
+            desktop.width,
+            desktop.height,
             px,
             py,
             ocr_engine.as_deref(),
@@ -1995,13 +1976,15 @@ pub async fn cmd_hover_lookup(
         return Ok(None);
     };
 
-    let pad = 4i32;
+    let rect = coordinates.padded_rect_to_logical(PhysicalRect {
+        x: rx, y: ry, width: rw as u32, height: rh as u32,
+    }, 4);
     Ok(Some(HoverLine {
         text,
-        x: (((rx - pad).max(0)) as f64 / sf_x).round(),
-        y: (((ry - pad).max(0)) as f64 / sf_y).round(),
-        width: ((rw + pad * 2) as f64 / sf_x).round(),
-        height: ((rh + pad * 2) as f64 / sf_y).round(),
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
     }))
 }
 
@@ -2017,10 +2000,14 @@ pub async fn cmd_snap_region(
     overlay_width: Option<f64>,
     overlay_height: Option<f64>,
 ) -> Result<Option<SnapRect>, String> {
-    let (bmp_data, bmp_w, bmp_h, stored_scale) = match crate::capture::get_latest_capture() {
+    let frame = match crate::capture::get_latest_capture() {
         Some(c) => c,
         None => return Ok(None),
     };
+    let desktop = frame.desktop;
+    let (bmp_w, bmp_h) = (desktop.width, desktop.height);
+    let coordinates = CaptureCoordinates::new(desktop, frame.scale_factor, scale_factor, overlay_width, overlay_height);
+    let Some((click_px, click_py)) = coordinates.point_to_physical(x, y) else { return Ok(None) };
 
     let (ocr_engine, ocr_filter) = state
         .settings
@@ -2028,19 +2015,6 @@ pub async fn cmd_snap_region(
         .ok()
         .map(|s| (s.ocr_engine.clone(), ocr_filter_from_settings(&s)))
         .unwrap_or((None, None));
-
-    let fallback_sf = scale_factor.unwrap_or(stored_scale);
-    let sf_x = overlay_width
-        .filter(|w| *w > 1.0)
-        .map(|w| bmp_w as f64 / w)
-        .unwrap_or(fallback_sf);
-    let sf_y = overlay_height
-        .filter(|h| *h > 1.0)
-        .map(|h| bmp_h as f64 / h)
-        .unwrap_or(fallback_sf);
-
-    let click_px = (x * sf_x).round() as i32;
-    let click_py = (y * sf_y).round() as i32;
 
     // Generous neighborhood around the click (physical px, clamped to the BMP)
     let half_w = 560i32;
@@ -2058,7 +2032,7 @@ pub async fn cmd_snap_region(
         width: crop_w as u32,
         height: crop_h as u32,
     };
-    let crop_bmp = match crate::ocr::crop_bmp(&bmp_data, bmp_w, bmp_h, crop_rect) {
+    let crop_bmp = match crate::ocr::crop_bmp(&frame.bmp, bmp_w, bmp_h, crop_rect) {
         Some(b) => b,
         None => return Ok(None),
     };
@@ -2189,16 +2163,13 @@ pub async fn cmd_snap_region(
     }
 
     // Small padding so the box reads comfortably, then map back to logical px.
-    let pad = 6i32;
-    let x = ((rect.0 - pad).max(0) as f64 / sf_x).round();
-    let y = ((rect.1 - pad).max(0) as f64 / sf_y).round();
-    let w = (((rect.2 + pad * 2) as f64) / sf_x).round();
-    let h = (((rect.3 + pad * 2) as f64) / sf_y).round();
-
-    if w < 8.0 || h < 8.0 {
+    let snapped = coordinates.padded_rect_to_logical(PhysicalRect {
+        x: rect.0, y: rect.1, width: rect.2 as u32, height: rect.3 as u32,
+    }, 6);
+    if snapped.width < 8.0 || snapped.height < 8.0 {
         return Ok(None);
     }
-    Ok(Some(SnapRect { x, y, width: w, height: h }))
+    Ok(Some(SnapRect { x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height }))
 }
 
 /// Pure non-async core path for `cmd_sample_colors`. Exposed so integration tests can
@@ -2302,7 +2273,7 @@ mod native_ocr_merge_tests {
 
 #[cfg(test)]
 mod mapping_tests {
-    use super::logical_selection_to_physical;
+    use super::CaptureCoordinates;
     use crate::models::PhysicalRect;
 
     fn rect(x: i32, y: i32, w: u32, h: u32) -> PhysicalRect {
@@ -2312,7 +2283,8 @@ mod mapping_tests {
     #[test]
     fn identity_mapping_at_scale_one() {
         // BMP 1920×1080, overlay viewport 1920×1080 → 1:1
-        let out = logical_selection_to_physical(rect(100, 50, 300, 100), 1920, 1080, 1.0, Some(1.0), Some(1920.0), Some(1080.0));
+        let coords = CaptureCoordinates::new(rect(0, 0, 1920, 1080), 1.0, Some(1.0), Some(1920.0), Some(1080.0));
+        let out = coords.selection_to_physical(rect(100, 50, 300, 100));
         assert_eq!(out, rect(100, 50, 300, 100));
     }
 
@@ -2320,7 +2292,8 @@ mod mapping_tests {
     fn viewport_geometry_wins_over_dpi_hint() {
         // Mixed-DPI: BMP is 2× the overlay viewport → geometry ratio 2.0 must
         // be used even though the (wrong) scale hint says 1.0
-        let out = logical_selection_to_physical(rect(100, 50, 300, 100), 3840, 2160, 1.5, Some(1.0), Some(1920.0), Some(1080.0));
+        let coords = CaptureCoordinates::new(rect(-1920, -1080, 3840, 2160), 1.5, Some(1.0), Some(1920.0), Some(1080.0));
+        let out = coords.selection_to_physical(rect(100, 50, 300, 100));
         assert_eq!(out.x, 200);
         assert_eq!(out.y, 100);
         assert_eq!(out.width, 600);
@@ -2329,21 +2302,18 @@ mod mapping_tests {
 
     #[test]
     fn falls_back_to_scale_hint_without_viewport() {
-        let out = logical_selection_to_physical(rect(100, 100, 100, 100), 3840, 2160, 2.0, Some(2.0), None, None);
+        let coords = CaptureCoordinates::new(rect(0, 0, 3840, 2160), 1.5, Some(2.0), None, None);
+        let out = coords.selection_to_physical(rect(100, 100, 100, 100));
         assert_eq!(out, rect(200, 200, 200, 200));
     }
 
     #[test]
-    fn clamps_origin_to_bmp_bounds() {
-        // The mapper clamps the ORIGIN into the BMP; the extent beyond the
-        // right/bottom edge is clamped later inside crop_bmp (its
-        // rw/rh = min(size, remaining) logic), so the crop is always in bounds.
-        let out = logical_selection_to_physical(rect(1900, 1000, 300, 200), 1920, 1080, 1.0, Some(1.0), Some(1920.0), Some(1080.0));
-        assert!(out.x >= 0 && (out.x as u32) <= 1920);
-        assert!(out.y >= 0 && (out.y as u32) <= 1080);
-        assert_eq!(out.x, 1900);
-        assert_eq!(out.y, 1000);
-        // crop_bmp clamps the extent itself
+    fn clips_selection_on_all_edges_before_cropping() {
+        let coords = CaptureCoordinates::new(rect(0, 0, 1920, 1080), 1.0, None, None, None);
+        let out = coords.selection_to_physical(rect(1900, 1000, 300, 200));
+        assert_eq!(out, rect(1900, 1000, 20, 80));
+        assert_eq!(coords.selection_to_physical(rect(-20, -15, 50, 25)), rect(0, 0, 30, 10));
+        assert_eq!(coords.selection_to_physical(rect(-50, 1080, 10, 20)), rect(0, 1080, 0, 0));
         let bmp = vec![0u8; (1920 * 1080 * 4 + 54) as usize];
         let cropped = crate::ocr::crop_bmp(&bmp, 1920, 1080, out).unwrap();
         let w = i32::from_le_bytes([cropped[18], cropped[19], cropped[20], cropped[21]]);
@@ -2353,12 +2323,73 @@ mod mapping_tests {
     }
 
     #[test]
+    fn adjacent_fractional_dpi_selections_share_each_pixel_edge() {
+        let coords = CaptureCoordinates::new(rect(-2560, -120, 2000, 1500), 1.0, None, Some(1600.0), Some(1000.0));
+        let upper_left = coords.selection_to_physical(rect(1, 1, 1, 3));
+        let upper_right = coords.selection_to_physical(rect(2, 1, 3, 3));
+        let lower_left = coords.selection_to_physical(rect(1, 4, 1, 2));
+        assert_eq!(upper_left, rect(1, 2, 2, 4));
+        assert_eq!(upper_left.x + upper_left.width as i32, upper_right.x);
+        assert_eq!(upper_left.y + upper_left.height as i32, lower_left.y);
+        assert_eq!(coords.selection_to_physical(rect(0, 0, 1600, 1000)), rect(0, 0, 2000, 1500));
+    }
+
+    #[test]
+    fn hover_and_snap_points_use_the_last_pixel_inside_each_axis() {
+        let coords = CaptureCoordinates::new(rect(-1920, 0, 2000, 1500), 1.0, None, Some(1600.0), Some(1000.0));
+        assert_eq!(coords.point_to_physical(1599.9, 999.9), Some((1999, 1499)));
+        assert_eq!(coords.point_to_physical(1600.0, 999.9), None);
+        assert_eq!(coords.point_to_physical(-0.1, 0.0), None);
+        assert_eq!(coords.point_to_physical(f64::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn patch_rects_and_padded_lookup_bounds_preserve_fractional_css_edges() {
+        let coords = CaptureCoordinates::new(rect(-1920, 0, 2000, 1500), 1.0, None, Some(1600.0), Some(1000.0));
+        let patch = coords.rect_to_logical(rect(2, 3, 6, 12));
+        assert!((patch.x - 1.6).abs() < 1e-9);
+        assert!((patch.x + patch.width - 6.4).abs() < 1e-9);
+        assert_eq!((patch.y, patch.height), (2.0, 8.0));
+
+        let lookup = coords.padded_rect_to_logical(rect(1995, 0, 5, 9), 4);
+        assert!(lookup.x < 1600.0);
+        assert!((lookup.x + lookup.width - 1600.0).abs() < 1e-9);
+        assert_eq!(lookup.y, 0.0);
+        assert!((lookup.height - 13.0 / 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn invalid_geometry_uses_the_captured_dpi_before_identity() {
+        let desktop = rect(0, 0, 1920, 1080);
+        let coords = CaptureCoordinates::new(desktop, 1.25, Some(0.0), Some(f64::INFINITY), Some(f64::NAN));
+        assert_eq!(coords.selection_to_physical(rect(8, 8, 8, 8)), rect(10, 10, 10, 10));
+        let coords = CaptureCoordinates::new(desktop, f64::INFINITY, Some(-1.0), None, None);
+        assert_eq!(coords.selection_to_physical(rect(8, 8, 8, 8)), rect(8, 8, 8, 8));
+    }
+
+    #[test]
     fn test_overlay_active_and_main_window_visibility_state() {
         assert_eq!(super::is_overlay_active(), false);
         super::set_was_main_window_visible(true);
         assert_eq!(super::WAS_MAIN_WINDOW_VISIBLE.load(std::sync::atomic::Ordering::SeqCst), true);
         super::set_was_main_window_visible(false);
         assert_eq!(super::WAS_MAIN_WINDOW_VISIBLE.load(std::sync::atomic::Ordering::SeqCst), false);
+    }
+
+    #[tokio::test]
+    async fn main_window_restore_retries_only_failures_and_preserves_recovery_errors() {
+        for failures in 0..=2 {
+            let mut attempts = 0;
+            let result = super::restore_with_fallback(
+                || {
+                    attempts += 1;
+                    std::future::ready(if attempts <= failures { Err("placement".into()) } else { Ok(()) })
+                },
+                || Err("fallback".into()),
+            ).await;
+            assert_eq!(attempts, (failures + 1).min(2));
+            assert_eq!(result, if failures == 2 { Err("fallback".into()) } else { Ok(()) });
+        }
     }
 }
 
@@ -2523,7 +2554,11 @@ mod watch_cache_tests {
 
     fn key(image_hash: [u8; 16]) -> WatchOcrCacheKey {
         WatchOcrCacheKey {
+            capture_generation: 7,
+            selection: PhysicalRect { x: 20, y: 30, width: 120, height: 40 },
             rect: PhysicalRect { x: 20, y: 30, width: 120, height: 40 },
+            scale_x: 1.0f64.to_bits(),
+            scale_y: 1.0f64.to_bits(),
             image_hash,
             ocr_engine: Some("onnx".into()),
             ocr_model_version: "v6t".into(),
@@ -2560,6 +2595,14 @@ mod watch_cache_tests {
 
         assert_eq!(get_watch_cached_blocks(&first_key), Some(vec![block]));
         assert!(get_watch_cached_blocks(&key([8; 16])).is_none());
+        assert!(get_watch_cached_blocks(&WatchOcrCacheKey {
+            capture_generation: 8,
+            ..first_key.clone()
+        }).is_none());
+        assert!(get_watch_cached_blocks(&WatchOcrCacheKey {
+            scale_x: 1.001f64.to_bits(),
+            ..first_key
+        }).is_none());
 
         if let Ok(mut cache) = WATCH_OCR_CACHE.lock() {
             *cache = None;
@@ -2611,15 +2654,14 @@ mod watch_cache_tests {
     #[test]
     fn logical_selection_to_physical_clamps_bounds_within_bitmap() {
         use crate::models::PhysicalRect;
-        let clamped = super::logical_selection_to_physical(
-            PhysicalRect { x: 990, y: 980, width: 40, height: 40 },
-            1920,
-            1080,
+        let coordinates = super::CaptureCoordinates::new(
+            PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 },
             2.0,
             Some(2.0),
             Some(1000.0),
             Some(1000.0),
         );
+        let clamped = coordinates.selection_to_physical(PhysicalRect { x: 990, y: 980, width: 40, height: 40 });
         assert!(clamped.x >= 0 && clamped.y >= 0);
         assert!(clamped.x as u32 + clamped.width <= 1920);
         assert!(clamped.y as u32 + clamped.height <= 1080);
@@ -2844,8 +2886,10 @@ mod visual_fixture_tests {
         assert!(overlay.iter().all(|block| block.patch_png.is_some()),
             "the visual fixture must use real erasure patches");
         if source_name == "password_dialog_dense.png" {
-            let first_bullet = overlay.iter().find(|block| block.original.starts_with('•')).unwrap();
-            let second_bullet = overlay.iter().find(|block| block.original.starts_with('·')).unwrap();
+            let first_bullet = overlay.iter().find(|block| block.original == "• The device you are on now")
+                .expect("the first list entry must keep its normalized bullet");
+            let second_bullet = overlay.iter().find(|block| block.original == "• Android")
+                .expect("the Android entry must keep its normalized bullet");
             assert!(first_bullet.preserve_leading_bullet);
             assert!(!second_bullet.preserve_leading_bullet);
         }

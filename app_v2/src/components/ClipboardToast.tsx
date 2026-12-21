@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Copy, Check, X, Sparkles, ClipboardCheck, Star, ArrowUpRight, Pin, Volume2 } from 'lucide-react';
 import { useAppTheme } from '../hooks/useAppTheme';
 import { cmdAddHistory, cmdOpenPin } from '../services/tauri';
@@ -17,7 +17,7 @@ export interface ClipboardPayload {
 
 interface ClipboardToastProps {
   payload: ClipboardPayload | null;
-  onClose: () => void;
+  onClose: (dismissed: ClipboardPayload) => void;
   /** Offer a one-click "stop watching" when the payload came from the watcher. */
   onDisableWatch?: () => void;
 }
@@ -35,6 +35,7 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
 
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const payloadVersionRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -45,32 +46,32 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
     }
   };
 
-  useEffect(() => {
+  const closeToast = (version: number) => {
+    if (!payload || version !== payloadVersionRef.current) return;
     clearCloseTimer();
+    onCloseRef.current(payload);
+  };
+
+  useLayoutEffect(() => {
+    const version = payloadVersionRef.current;
     if (payload) {
       setCopied(false);
       setFavorited(false);
       setFavoriteBusy(false);
       setPinBusy(false);
       setIsHovered(false);
-      closeTimerRef.current = setTimeout(() => {
-        onCloseRef.current();
-      }, DEFAULT_AUTO_CLOSE_MS);
+      closeTimerRef.current = setTimeout(() => closeToast(version), DEFAULT_AUTO_CLOSE_MS);
     }
     return () => {
-      clearCloseTimer();
-    };
-  }, [payload]);
-
-  useEffect(() => {
-    return () => {
+      // Invalidate callbacks and timers before the replacement card becomes interactive.
+      payloadVersionRef.current += 1;
       clearCloseTimer();
       if (copiedTimerRef.current) {
         clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
     };
-  }, []);
+  }, [payload]);
 
   if (!payload) return null;
 
@@ -80,17 +81,18 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
   };
 
   const handleMouseLeave = () => {
+    const version = payloadVersionRef.current;
     setIsHovered(false);
     clearCloseTimer();
-    closeTimerRef.current = setTimeout(() => {
-      onCloseRef.current();
-    }, HOVER_LEAVE_CLOSE_MS);
+    closeTimerRef.current = setTimeout(() => closeToast(version), HOVER_LEAVE_CLOSE_MS);
   };
 
   const handleCopy = () => {
+    const version = payloadVersionRef.current;
     void (async () => {
       try {
         await navigator.clipboard.writeText(payload.translated);
+        if (version !== payloadVersionRef.current) return;
         setCopied(true);
         if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = setTimeout(() => setCopied(false), 1500);
@@ -103,6 +105,7 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
 
   const handleFavorite = () => {
     if (favoriteBusy) return;
+    const version = payloadVersionRef.current;
     setFavoriteBusy(true);
     void (async () => {
       try {
@@ -119,27 +122,28 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
           isFavorite: true,
         };
         await cmdAddHistory(item);
-        setFavorited(true);
+        if (version === payloadVersionRef.current) setFavorited(true);
       } catch (err) {
         console.warn('ClipboardToast favorite failed:', err);
       } finally {
-        setFavoriteBusy(false);
+        if (version === payloadVersionRef.current) setFavoriteBusy(false);
       }
     })();
   };
 
   const handleOpenInMain = () => {
+    const version = payloadVersionRef.current;
     window.dispatchEvent(
       new CustomEvent('catwalk:open-in-translator', {
         detail: { text: payload.original },
       })
     );
-    clearCloseTimer();
-    onCloseRef.current();
+    closeToast(version);
   };
 
   const handlePin = () => {
     if (pinBusy) return;
+    const version = payloadVersionRef.current;
     setPinBusy(true);
     void (async () => {
       try {
@@ -159,12 +163,11 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
           height: 300,
         };
         await cmdOpenPin(pinPayload);
-        clearCloseTimer();
-        onCloseRef.current();
+        closeToast(version);
       } catch (err) {
         console.warn('ClipboardToast pin failed:', err);
       } finally {
-        setPinBusy(false);
+        if (version === payloadVersionRef.current) setPinBusy(false);
       }
     })();
   };
@@ -230,7 +233,7 @@ export const ClipboardToast: React.FC<ClipboardToastProps> = ({ payload, onClose
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => closeToast(payloadVersionRef.current)}
               className={`p-1 rounded-full transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
                 isLight
                   ? 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700'

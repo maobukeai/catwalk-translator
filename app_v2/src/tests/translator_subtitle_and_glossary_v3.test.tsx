@@ -4,6 +4,7 @@ import {
   DualPaneTranslator,
   computeTextStats,
   buildNamingCaseVariants,
+  parseImportedDocumentContent,
 } from '../components/MainWindow/DualPaneTranslator';
 import {
   parseSubtitleTimeline,
@@ -15,12 +16,12 @@ import {
 } from '../services/subtitleTranslator';
 import { DEFAULT_SETTINGS } from '../services/defaultSettings';
 import * as tauriService from '../services/tauri';
-import type { AppSettings, UniversalTranslationResponse, UserGlossaryEntry } from '../services/types';
+import type { AppSettings, TranslationResult, UniversalTranslationResponse, UserGlossaryEntry } from '../services/types';
 
 function makeSubtitleFile(name: string, content: string, type = 'text/plain'): File {
   const file = new File([content], name, { type });
-  Object.defineProperty(file, 'text', {
-    value: () => Promise.resolve(content),
+  Object.defineProperty(file, 'arrayBuffer', {
+    value: async () => new TextEncoder().encode(content).buffer,
   });
   return file;
 }
@@ -154,6 +155,56 @@ describe('subtitleTranslator 纯函数测试（SRT / VTT 无损保轴）', () =>
     expect(extractAlignedSubtitleParagraphs('只有一段', 2)).toBeNull();
     expect(buildSubtitleExportFilename('demo.srt', 'target', 'srt')).toBe('demo.translated.srt');
     expect(buildSubtitleExportFilename('lecture.VTT', 'bilingual', 'vtt')).toBe('lecture.bilingual.vtt');
+  });
+
+  it('从实际字幕条目生成原文，保留纯数字对白并跳过 VTT 样式、注释和条目标识', () => {
+    const raw = [
+      'WEBVTT',
+      'Kind: captions',
+      '',
+      'STYLE',
+      '::cue { color: yellow; }',
+      '',
+      'NOTE A timestamp in this comment is not a cue',
+      '00:00.000 --> 00:01.000',
+      'Do not translate this comment.',
+      '',
+      'answer',
+      '00:02.000 --> 00:04.000',
+      '42',
+      '',
+      'dialogue',
+      '100:00:00.000 --> 100:00:02.500',
+      'Keep this caption.',
+    ].join('\n');
+
+    const imported = parseImportedDocumentContent('lecture.vtt', raw);
+    expect(imported.text).toBe('42\n\nKeep this caption.');
+    expect(imported.subtitleDoc?.header).toContain('STYLE\n::cue { color: yellow; }');
+    expect(imported.subtitleDoc?.cues.map((cue) => [cue.id, cue.startTime, cue.text])).toEqual([
+      ['answer', '00:02.000', '42'],
+      ['dialogue', '100:00:00.000', 'Keep this caption.'],
+    ]);
+  });
+
+  it('混用不同小数位的字幕时间戳时，保留所有对白及原始时间码', () => {
+    const imported = parseImportedDocumentContent('mixed.srt', [
+      '1', '00:00:01,000 --> 00:00:02,000', 'First',
+      '', '2', '00:00:02,25 --> 00:00:04,5', 'Second',
+    ].join('\n'));
+    expect(imported.text).toBe('First\n\nSecond');
+    const doc = imported.subtitleDoc!;
+    expect(doc.unrecognizedBlocks).toBe(0);
+    const output = formatTranslatedSubtitle(doc, alignTranslatedCues(doc, ['第一句', '第二句']));
+    expect(output).toContain('2\n00:00:02,25 --> 00:00:04,5\n第二句');
+  });
+
+  it('字幕译文中的空行不会截断同一条时间轴上的后续文本', () => {
+    const doc = parseSubtitleTimeline('one.srt', '1\n00:00:01,000 --> 00:00:02,000\nOriginal');
+    const aligned = alignTranslatedCues(doc, ['第一行译文\r\n  \r\n第二行译文']);
+    const exported = parseSubtitleTimeline(doc.fileName, formatBilingualSubtitle(doc, aligned));
+    expect(exported.cues).toHaveLength(1);
+    expect(exported.cues[0].lines).toEqual(['Original', '第一行译文', '第二行译文']);
   });
 });
 
@@ -353,6 +404,130 @@ describe('DualPaneTranslator Wave 3 字幕保轴导出、实时术语透视与�
       expect(copiedVtt).toContain('c1\n00:01.000 --> 00:03.500 align:start\nEnable shader nodes\n启用着色器节点');
       expect(copiedVtt).toContain('c2\n00:04.000 --> 00:07.000\nConnect Base Color\n连接基础色');
       expect(screen.getByTestId('subtitle-export-feedback')).toHaveTextContent('已复制双语字幕到剪贴板');
+
+      writeTextMock.mockRejectedValueOnce(new Error('剪贴板访问被拒绝'));
+      fireEvent.click(screen.getByTestId('export-subtitle-bilingual-btn'));
+      expect(await screen.findByText('导出失败：剪贴板访问被拒绝')).toBeVisible();
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+    }
+  });
+
+  it('原文改成相同段落数的内容后，仍按导入字幕的原始条目翻译和导出', async () => {
+    const originalSource = 'First caption\n\nSecond caption';
+    const editedSource = 'Different first line\n\nDifferent second line';
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async ({ text }) =>
+      makeTranslationResponse(text, text === editedSource ? '修改后的第一句\n\n修改后的第二句' : '原字幕第一句\n\n原字幕第二句')
+    );
+    const batchSpy = vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([
+      { original: 'First caption', translated: '原字幕第一句', sourceTier: 'Google' },
+      { original: 'Second caption', translated: '原字幕第二句', sourceTier: 'Google' },
+    ]);
+
+    const raw = [
+      '1', '00:00:01,000 --> 00:00:02,000', 'First caption', '',
+      '2', '00:00:03,000 --> 00:00:04,000', 'Second caption',
+    ].join('\n');
+    const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="" />);
+    const docInput = container.querySelector('input[type="file"][accept*=".srt"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(docInput, { target: { files: [makeSubtitleFile('clip.srt', raw)] } });
+    });
+    const sourceInput = screen.getByLabelText('原文输入');
+    expect(sourceInput).toHaveValue(originalSource);
+    fireEvent.change(sourceInput, { target: { value: editedSource } });
+    await screen.findByText(/修改后的第一句/);
+
+    const origCreateObjectURL = URL.createObjectURL;
+    URL.createObjectURL = undefined as unknown as typeof URL.createObjectURL;
+    try {
+      fireEvent.click(screen.getByTestId('export-subtitle-target-btn'));
+      await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
+      expect(batchSpy).toHaveBeenCalledWith(['First caption', 'Second caption'], expect.any(String), null, 'free', expect.any(String));
+      expect(writeTextMock).toHaveBeenCalledWith([
+        '1', '00:00:01,000 --> 00:00:02,000', '原字幕第一句', '',
+        '2', '00:00:03,000 --> 00:00:04,000', '原字幕第二句', '',
+      ].join('\n'));
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+    }
+  });
+
+  it('替换字幕后，挂起的旧导出既不再请求下一批，也不写入文件或剪贴板状态', async () => {
+    const oldCues = Array.from({ length: 41 }, (_, index) => {
+      const sec = String(index).padStart(2, '0');
+      return `${index + 1}\n00:00:${sec},000 --> 00:00:${sec},800\nOld caption ${index + 1}`;
+    }).join('\n\n');
+    const newer = '1\n00:00:01,000 --> 00:00:02,000\nNew caption';
+    const firstBatch = Array.from({ length: 40 }, (_, index) => `Old caption ${index + 1}`);
+    let resolveOldExport!: (rows: TranslationResult[]) => void;
+    const pendingExport = new Promise<TranslationResult[]>((resolve) => { resolveOldExport = resolve; });
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockResolvedValue(makeTranslationResponse('', ''));
+    const batchSpy = vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockImplementation(async (rows) => {
+      if (rows[0] === firstBatch[0]) return pendingExport;
+      return rows.map((original) => ({ original, translated: '新字幕译文', sourceTier: 'Google' }));
+    });
+
+    const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} />);
+    const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+    const origCreateObjectURL = URL.createObjectURL;
+    URL.createObjectURL = undefined as unknown as typeof URL.createObjectURL;
+    try {
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [makeSubtitleFile('earlier.srt', oldCues)] } });
+      });
+      fireEvent.click(screen.getByTestId('export-subtitle-bilingual-btn'));
+      expect(batchSpy).toHaveBeenCalledWith(firstBatch, expect.any(String), null, 'free', expect.any(String));
+
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [makeSubtitleFile('newer.srt', newer)] } });
+      });
+      fireEvent.click(screen.getByTestId('export-subtitle-target-btn'));
+      expect(await screen.findByText('已复制译文字幕到剪贴板')).toBeVisible();
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => resolveOldExport(firstBatch.map((original) => ({ original, translated: '旧字幕译文', sourceTier: 'Google' }))));
+
+      expect(batchSpy.mock.calls.some(([rows]) => rows[0] === 'Old caption 41')).toBe(false);
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+      expect(writeTextMock).toHaveBeenCalledWith('1\n00:00:01,000 --> 00:00:02,000\n新字幕译文\n');
+      expect(screen.getByTestId('subtitle-export-feedback')).toHaveTextContent('已复制译文字幕到剪贴板');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+    }
+  });
+
+  it('双语导出将成功译文留在原时间轴，未译条目只保留一次原文并提示数量', async () => {
+    const raw = [
+      '1', '00:00:01,000 --> 00:00:02,000', 'First caption', '',
+      '2', '00:00:03,000 --> 00:00:04,000', 'Second caption', '',
+      '3', '00:00:05,000 --> 00:00:06,000', '已是目标语',
+    ].join('\n');
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockResolvedValue(makeTranslationResponse('', ''));
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([
+      { original: 'First caption', translated: '第一条译文', sourceTier: 'Google' },
+      { original: 'Second caption', translated: 'Second caption', sourceTier: '翻译失败·点击重试' },
+      { original: '已是目标语', translated: '已是目标语', sourceTier: '目标语言' },
+    ]);
+    const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} />);
+    const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+    const origCreateObjectURL = URL.createObjectURL;
+    URL.createObjectURL = undefined as unknown as typeof URL.createObjectURL;
+    try {
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [makeSubtitleFile('partial.srt', raw)] } });
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('export-subtitle-bilingual-btn'));
+      });
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+      const exported = parseSubtitleTimeline('partial.srt', writeTextMock.mock.calls[0][0]);
+      expect(exported.cues.map((cue) => [cue.startTime, cue.lines])).toEqual([
+        ['00:00:01,000', ['First caption', '第一条译文']],
+        ['00:00:03,000', ['Second caption']],
+        ['00:00:05,000', ['已是目标语']],
+      ]);
+      expect(screen.getByTestId('subtitle-export-feedback')).toHaveTextContent('1 条未译，已保留原文');
     } finally {
       URL.createObjectURL = origCreateObjectURL;
     }
@@ -449,7 +624,9 @@ describe('DualPaneTranslator Wave 3 字幕保轴导出、实时术语透视与�
       makeTranslationResponse('Ambient Occlusion', '环境光遮蔽')
     );
 
-    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="" />);
+    await act(async () => {
+      render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="" />);
+    });
 
     // 空原文时不显示统计与命名转换
     expect(screen.queryByTestId('translator-text-stats')).not.toBeInTheDocument();

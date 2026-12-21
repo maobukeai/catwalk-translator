@@ -42,6 +42,7 @@ import {
 import { PinBlock, PinPayload, PinEngineOption, LlmConfig, HistoryItem } from "../../services/types";
 import { speakText } from "../../services/tts";
 import { isTranslationFailure } from "../../services/translationStatus";
+import { FAST_TRANSLATION_TIMEOUT_MS, LLM_TRANSLATION_TIMEOUT_MS, withDeadline } from "../../services/progressiveTranslation";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useAppTheme } from "../../hooks/useAppTheme";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
@@ -203,9 +204,9 @@ export function PinWindowApp() {
   const [blockFilter, setBlockFilter] = useState("");
   const [exportedMd, setExportedMd] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQueryValue] = useState("");
   const [isTranslating, setIsTranslating] = useState(false);
-  const [hasError, setHasError] = useState(false);
+  const [failedQuery, setFailedQuery] = useState<string | null>(null);
 
   // 双模态切换：'translate' 极速快译 / 'chat' AI 对话
   const [activeTab, setActiveTab] = useState<"translate" | "chat">("translate");
@@ -230,6 +231,11 @@ export function PinWindowApp() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const transSeqRef = useRef<number>(0);
+  const queryRevisionRef = useRef(0);
+  const setQuery = useCallback((value: string) => {
+    queryRevisionRef.current += 1;
+    setQueryValue(value);
+  }, []);
   const wakeTimeRef = useRef<number>(Date.now());
   const historyQueriesRef = useRef<string[]>([]);
   const historyIndexRef = useRef<number>(-1);
@@ -351,7 +357,7 @@ export function PinWindowApp() {
       const curSettings = useSettingsStore.getState().settings;
       const preset = curSettings.defaultPreset || "blender";
       const style = curSettings.translationStyle || "free";
-      const cacheKey = `${trimmed.toLowerCase()}|${preset}|${style}`;
+      const cacheKey = JSON.stringify([trimmed, preset, style]);
 
       const cache = raceCacheRef.current;
       const cachedBlock = cache.get(cacheKey);
@@ -359,7 +365,7 @@ export function PinWindowApp() {
         cache.delete(cacheKey);
         cache.set(cacheKey, cachedBlock);
         setIsTranslating(false);
-        setHasError(false);
+        setFailedQuery(null);
         setPayload((prev) => {
           const prevBlocks = prev?.blocks || [];
           const otherBlocks = prevBlocks.filter((b) => b.original !== trimmed);
@@ -377,16 +383,17 @@ export function PinWindowApp() {
       }
 
       let hasFullResult = false;
-      let wroteBlock = false;
       setIsTranslating(true);
-      setHasError(false);
+      setFailedQuery(null);
 
       // 1. Stage 0: 闪电先锋快通道 (本地术语表 / 离线词库 / 极速在线秒出 100ms 呈现)
-      cmdTranslatePhrasesStyled([trimmed], preset, null, style, "auto")
+      const flash = withDeadline(
+        cmdTranslatePhrasesStyled([trimmed], preset, null, style, "auto"),
+        FAST_TRANSLATION_TIMEOUT_MS,
+      )
         .then(([flashRes]) => {
-          if (seq !== transSeqRef.current || hasFullResult) return;
+          if (seq !== transSeqRef.current || hasFullResult) return false;
           if (flashRes && !isTranslationFailure(flashRes.translated, flashRes.sourceTier)) {
-            wroteBlock = true;
             setPayload((prev) => {
               const fastBlock: PinBlock = {
                 original: trimmed,
@@ -407,33 +414,38 @@ export function PinWindowApp() {
                 height: prev?.height || 520,
               };
             });
+            return true;
           }
+          return false;
         })
-        .catch(() => {});
+        .catch(() => false);
 
       // 2. Stage 1 & 2: 全引擎多源并发大竞速与大模型 AI 渐进精翻升级
       try {
-        const univRes = await cmdUniversalTranslate({
-          text: trimmed,
-          sourceLang: "auto",
-          targetLang: "auto",
-          preset,
-          llmConfig: curSettings.llmConfig,
-          llmConfigs: curSettings.llmConfigs,
-          presetDicts: curSettings.presetDicts,
-          onlineEngines: curSettings.onlineEngines,
-          translationTiers: curSettings.translationTiers,
-          style,
-          baiduAppId: curSettings.baiduAppId,
-          baiduSecret: curSettings.baiduSecret,
-          baiduLlmApiKey: curSettings.baiduLlmApiKey,
-          deeplApiKey: curSettings.deeplApiKey,
-          deeplCustomUrl: curSettings.deeplCustomUrl,
-          volcengineAccessKey: curSettings.volcengineAccessKey,
-          volcengineSecretKey: curSettings.volcengineSecretKey,
-          yandexApiKey: curSettings.yandexApiKey,
-          yandexFolderId: curSettings.yandexFolderId,
-        });
+        const univRes = await withDeadline(
+          cmdUniversalTranslate({
+            text: trimmed,
+            sourceLang: "auto",
+            targetLang: "auto",
+            preset,
+            llmConfig: curSettings.llmConfig,
+            llmConfigs: curSettings.llmConfigs,
+            presetDicts: curSettings.presetDicts,
+            onlineEngines: curSettings.onlineEngines,
+            translationTiers: curSettings.translationTiers,
+            style,
+            baiduAppId: curSettings.baiduAppId,
+            baiduSecret: curSettings.baiduSecret,
+            baiduLlmApiKey: curSettings.baiduLlmApiKey,
+            deeplApiKey: curSettings.deeplApiKey,
+            deeplCustomUrl: curSettings.deeplCustomUrl,
+            volcengineAccessKey: curSettings.volcengineAccessKey,
+            volcengineSecretKey: curSettings.volcengineSecretKey,
+            yandexApiKey: curSettings.yandexApiKey,
+            yandexFolderId: curSettings.yandexFolderId,
+          }),
+          LLM_TRANSLATION_TIMEOUT_MS,
+        );
 
         if (seq !== transSeqRef.current) return;
 
@@ -452,31 +464,30 @@ export function PinWindowApp() {
         }> = [];
 
         // 首选优质/AI精翻主译文
+        const usableEngines = univRes.engines.filter((engine) =>
+          engine.translated && !isTranslationFailure(engine.translated, engine.sourceTier),
+        );
         if (univRes.mainTranslation && !isTranslationFailure(univRes.mainTranslation)) {
-          const mainTrimmed = univRes.mainTranslation.trim();
-          const mainKey = normalizeKey(mainTrimmed);
-          const matchedEng = univRes.engines.find(
-            (e) => e.translated && normalizeKey(e.translated) === mainKey
-          );
-          const initialName = matchedEng ? cleanEngineName(matchedEng.engineName || matchedEng.sourceTier) : "";
-          translationGroups.push({
-            original: trimmed,
-            translated: univRes.mainTranslation,
-            engineNames: initialName ? [initialName] : [],
-            isMain: true,
-          });
+          const mainKey = normalizeKey(univRes.mainTranslation);
+          const matchesMain = (engine: (typeof univRes.engines)[number]) =>
+            engine.translated && normalizeKey(engine.translated) === mainKey;
+          const matchedEngine = usableEngines.find(matchesMain);
+          // The universal fallback can copy a failed engine's original-text echo into mainTranslation.
+          if (matchedEngine || !univRes.engines.some(matchesMain)) {
+            const initialName = matchedEngine
+              ? cleanEngineName(matchedEngine.engineName || matchedEngine.sourceTier)
+              : "";
+            translationGroups.push({
+              original: trimmed,
+              translated: univRes.mainTranslation,
+              engineNames: initialName ? [initialName] : [],
+              isMain: true,
+            });
+          }
         }
 
         // 附加其他有效引擎结果（排重合并同源，严格过滤异常报错）
-        for (const eng of univRes.engines) {
-          if (
-            !eng.translated ||
-            !eng.translated.trim() ||
-            isTranslationFailure(eng.translated, eng.sourceTier)
-          ) {
-            continue;
-          }
-
+        for (const eng of usableEngines) {
           const engCleanText = eng.translated.trim();
           const engKey = normalizeKey(engCleanText);
           const engName = cleanEngineName(eng.engineName || eng.sourceTier);
@@ -556,8 +567,6 @@ export function PinWindowApp() {
               height: prev?.height || 520,
             };
           });
-          wroteBlock = true;
-
           // 首页同款：异步请求 AI 重点词汇拆解与地道例句，平滑注入卡片
           const activeLlm = resolveActiveLlm();
           const fetchDeepAnalysisFn = safeTauriFn(() => fetchAiDeepTranslationAnalysis);
@@ -581,19 +590,15 @@ export function PinWindowApp() {
               })
               .catch((err) => console.warn("[PinWindow] fetchAiDeepTranslationAnalysis fallback:", err));
           }
-        } else {
-          setHasError(true);
         }
       } catch (err) {
-        console.error("Race translation error:", err);
-        if (seq === transSeqRef.current && !hasFullResult && !wroteBlock) {
-          setHasError(true);
-        }
+        if (seq === transSeqRef.current) console.warn("Race translation error:", err);
       } finally {
         if (seq === transSeqRef.current) {
-          setIsTranslating(false);
-          if (!wroteBlock && (!payload || payload.blocks.length === 0)) {
-            setHasError(true);
+          const succeeded = hasFullResult || await flash;
+          if (seq === transSeqRef.current) {
+            setIsTranslating(false);
+            if (!succeeded) setFailedQuery(trimmed);
           }
         }
       }
@@ -604,27 +609,34 @@ export function PinWindowApp() {
   // ── 智能探测剪贴板内容 ──
   const probeClipboard = useCallback(async () => {
     wakeTimeRef.current = Date.now();
+    const revision = ++queryRevisionRef.current;
+    const focusInput = (select = false) => {
+      const focusRevision = queryRevisionRef.current;
+      setTimeout(() => {
+        if (focusRevision !== queryRevisionRef.current) return;
+        inputRef.current?.focus();
+        if (select) inputRef.current?.select();
+      }, 50);
+    };
     if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
-      setTimeout(() => inputRef.current?.focus(), 50);
+      focusInput();
       return;
     }
     try {
       const text = await navigator.clipboard.readText();
+      if (revision !== queryRevisionRef.current) return;
       const trimmed = text ? text.trim() : "";
       if (trimmed && trimmed.length <= 300) {
         setQuery(trimmed);
         void executeRaceTranslation(trimmed);
-        setTimeout(() => {
-          inputRef.current?.focus();
-          inputRef.current?.select();
-        }, 50);
+        focusInput(true);
       } else {
-        setTimeout(() => inputRef.current?.focus(), 50);
+        focusInput();
       }
     } catch {
-      setTimeout(() => inputRef.current?.focus(), 50);
+      if (revision === queryRevisionRef.current) focusInput();
     }
-  }, [executeRaceTranslation]);
+  }, [executeRaceTranslation, setQuery]);
 
   // ── 挂载初始化与事件监听 ──
   useEffect(() => {
@@ -650,22 +662,26 @@ export function PinWindowApp() {
 
     pinIdRef.current = id;
     let disposed = false;
+    let receivedUpdate = false;
+    const initialQueryRevision = queryRevisionRef.current;
+    const initialTranslation = transSeqRef.current;
 
     // 先恢复窗口内容与翻译设置，再用剪贴板启动一次查询。
     Promise.all([
       cmdGetPinPayload(id).catch(() => null),
       useSettingsStore.getState().fetchSettings(),
     ]).then(([p]) => {
-      if (disposed) return;
+      if (disposed || receivedUpdate || initialTranslation !== transSeqRef.current) return;
+      const canSeedInput = initialQueryRevision === queryRevisionRef.current;
       if (p) {
         setPayload(p);
-        if (isQuick && p.title && p.title !== "翻译结果" && p.title !== "贴图") setQuery(p.title);
+        if (canSeedInput && isQuick && p.title && p.title !== "翻译结果" && p.title !== "贴图") setQuery(p.title);
       } else if (isQuick) {
         setPayload({ id: "quick", title: "贴图", blocks: [], x: 0, y: 0, width: 460, height: 520 });
       }
       // 截图贴图/已有块内容打开时不覆盖原图翻译内容，仅空 quick 查词窗探测剪贴板
       const hasPinnedBlocks = !!(p && p.blocks && p.blocks.length > 0);
-      if (isQuick && !hasPinnedBlocks) void probeClipboard();
+      if (canSeedInput && isQuick && !hasPinnedBlocks) void probeClipboard();
     }).catch(console.warn);
 
     // 监听 Tauri 事件：贴图内容更新、快捷查词再次唤醒、全局设置热变更
@@ -677,6 +693,11 @@ export function PinWindowApp() {
       import("@tauri-apps/api/event").then(({ listen }) => {
         listen<PinPayload>("pin-updated", (event) => {
           if (!disposed && event.payload && (event.payload.id === pinIdRef.current || isQuickRef.current)) {
+            receivedUpdate = true;
+            queryRevisionRef.current += 1;
+            transSeqRef.current += 1;
+            setIsTranslating(false);
+            setFailedQuery(null);
             setPayload(event.payload);
             if (event.payload.title && event.payload.title !== "翻译结果") {
               setQuery(event.payload.title);
@@ -690,6 +711,7 @@ export function PinWindowApp() {
 
         listen("quick-window-triggered", async () => {
           if (!disposed && isQuickRef.current) {
+            const revision = ++queryRevisionRef.current;
             wakeTimeRef.current = Date.now();
             setCollapsed(false);
             setDockEdge(null);
@@ -697,7 +719,7 @@ export function PinWindowApp() {
             setIsHoverExpanded(false);
             isHoverExpandedRef.current = false;
             await useSettingsStore.getState().fetchSettings();
-            if (!disposed) void probeClipboard();
+            if (!disposed && revision === queryRevisionRef.current) void probeClipboard();
           }
         }).then((u) => {
           if (disposed) u();
@@ -717,12 +739,13 @@ export function PinWindowApp() {
 
     return () => {
       disposed = true;
+      queryRevisionRef.current += 1;
       transSeqRef.current++;
       if (unlistenUpdated) unlistenUpdated();
       if (unlistenTriggered) unlistenTriggered();
       if (unlistenSettings) unlistenSettings();
     };
-  }, [isQuick, probeClipboard]);
+  }, [isQuick, probeClipboard, setQuery]);
 
   // ── 模式与内容自适应窗口大小（翻译与对话模式窗口尺寸统一保持一致，均以对话窗口尺寸 460x520 起步，切换模式绝不缩放跳变） ──
   useEffect(() => {
@@ -750,6 +773,9 @@ export function PinWindowApp() {
   // ── 窗口关闭 / 隐藏处理 ──
   const handleClose = useCallback(async () => {
     const id = pinIdRef.current || payload?.id || "";
+    queryRevisionRef.current += 1;
+    transSeqRef.current += 1;
+    setIsTranslating(false);
     if (isQuick) {
       if (isTauri()) {
         import("@tauri-apps/api/window").then(({ getCurrentWindow }) =>
@@ -906,12 +932,12 @@ export function PinWindowApp() {
   const handleClearTranslateHistory = useCallback(() => {
     ++transSeqRef.current;
     setIsTranslating(false);
-    setHasError(false);
+    setFailedQuery(null);
     setBlockFilter("");
     setPayload((p) => (p ? { ...p, blocks: [] } : null));
     setQuery("");
     inputRef.current?.focus();
-  }, []);
+  }, [setQuery]);
 
   // ── 靠边收起为边缘小胶囊 ──
   const shrinkToCapsule = useCallback(async (edgeParam?: "left" | "right") => {
@@ -1715,12 +1741,6 @@ export function PinWindowApp() {
                 <span>·</span>
                 <span className="px-1.5 py-0.5 rounded bg-slate-100/80 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 font-mono">Alt+W 唤起</span>
               </div>
-
-              {hasError && (
-                <div className="mt-3 px-3 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-500 text-[11px]">
-                  ⚠️ 翻译未响应或无结果，请按 Enter 重试
-                </div>
-              )}
             </div>
           )}
 
@@ -2158,6 +2178,22 @@ export function PinWindowApp() {
             });
           })()}
 
+          {failedQuery && (
+            <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+              <span className="min-w-0 flex-1 break-words">「{failedQuery}」暂未译出</span>
+              <button
+                type="button"
+                onClick={() => {
+                  queryRevisionRef.current += 1;
+                  void executeRaceTranslation(failedQuery);
+                }}
+                className="lg-btn !px-2 !py-1 shrink-0 text-xs"
+              >
+                重试
+              </button>
+            </div>
+          )}
+
           {isTranslating && (
             <div className="flex justify-start">
               <div
@@ -2280,22 +2316,13 @@ export function PinWindowApp() {
 
             <button
               type="submit"
-              disabled={isTranslating || !query.trim()}
+              disabled={!query.trim()}
               className="rounded-xl bg-gradient-to-r from-[var(--accent)] to-indigo-600 hover:brightness-110 active:scale-95 px-3.5 py-2 text-xs font-semibold text-white transition-all shadow-sm shadow-sky-500/20 disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 cursor-pointer shrink-0 flex items-center gap-1.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]"
-              title="按 Enter 或点击翻译（译后自动就绪下一次输入）"
+              title="按 Enter 或点击翻译"
               data-testid="quick-window-submit"
             >
-              {isTranslating ? (
-                <>
-                  <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                  <span>翻译中</span>
-                </>
-              ) : (
-                <>
-                  <Zap className="w-3.5 h-3.5 fill-white/80 text-amber-300" />
-                  <span>翻译</span>
-                </>
-              )}
+              <Zap className="w-3.5 h-3.5 fill-white/80 text-amber-300" />
+              <span>翻译</span>
             </button>
           </form>
         </div>

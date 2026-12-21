@@ -6,7 +6,6 @@ import {
   cmdGetLookupPayload,
   cmdHideLookupPopup,
   cmdOpenPin,
-  cmdShowMainWindow,
   cmdToggleFavorite,
   cmdUpsertCustomGlossaryEntry,
   isTauri,
@@ -39,6 +38,8 @@ export const LookupPopupApp: React.FC = () => {
   const [isFavorite, setIsFavorite] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
+  const [openInMainBusy, setOpenInMainBusy] = useState(false);
+  const [openInMainError, setOpenInMainError] = useState(false);
   const [glossarySaved, setGlossarySaved] = useState(false);
   const [glossaryBusy, setGlossaryBusy] = useState(false);
   const { isLight } = useAppTheme();
@@ -72,6 +73,10 @@ export const LookupPopupApp: React.FC = () => {
       else unlisteners.push(unlisten);
     };
     const refreshSettings = () => { if (!disposed) void useSettingsStore.getState().fetchSettings(); };
+    const receivePayload = (next: LookupPayload) => {
+      payloadSeqRef.current += 1;
+      setPayload(next);
+    };
     const subscribe = async () => {
       try {
         const { listen } = await import('@tauri-apps/api/event');
@@ -80,26 +85,26 @@ export const LookupPopupApp: React.FC = () => {
         track(await listen<LookupPayload>('lookup-updated', ({ payload }) => {
           if (disposed) return;
           receivedUpdate = true;
-          setPayload(payload);
-        }));
+          receivePayload(payload);
+        }, { target: 'lookup_popup' }));
       } finally {
         if (!disposed) {
           refreshSettings();
           const initial = await cmdGetLookupPayload();
-          if (!disposed && !receivedUpdate && initial) setPayload(initial as LookupPayload);
+          if (!disposed && !receivedUpdate && initial) receivePayload(initial as LookupPayload);
         }
       }
     };
     void subscribe().catch(console.warn);
     return () => {
       disposed = true;
+      payloadSeqRef.current += 1;
       unlisteners.forEach(unlisten => unlisten());
     };
   }, []);
 
   // 12 秒无操作自动收起(每次新 payload 重置)
   useEffect(() => {
-    payloadSeqRef.current += 1;
     if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     if (engineCopyTimerRef.current) clearTimeout(engineCopyTimerRef.current);
@@ -108,6 +113,8 @@ export const LookupPopupApp: React.FC = () => {
     setIsFavorite(false);
     setFavoriteBusy(false);
     setPinBusy(false);
+    setOpenInMainBusy(false);
+    setOpenInMainError(false);
     setGlossarySaved(false);
     setGlossaryBusy(false);
     setLifeCycleKey((k) => k + 1);
@@ -253,7 +260,7 @@ export const LookupPopupApp: React.FC = () => {
     setPinBusy(true);
     try {
       await cmdOpenPin(pinPayload);
-      hide();
+      if (seq === payloadSeqRef.current) hide();
     } catch (err) {
       console.warn('LookupPopup pin failed:', err);
     } finally {
@@ -296,19 +303,26 @@ export const LookupPopupApp: React.FC = () => {
   };
 
   const handleOpenInMain = async () => {
-    if (!payload) return;
-    const text = payload.text.trim() || payload.text;
-    window.dispatchEvent(
-      new CustomEvent('catwalk:open-in-translator', {
-        detail: { text },
-      })
-    );
+    if (!payload || openInMainBusy) return;
+    const text = payload.text.trim();
+    if (!text) return;
+    const seq = payloadSeqRef.current;
+    setOpenInMainBusy(true);
+    setOpenInMainError(false);
     try {
-      await cmdShowMainWindow();
+      if (isTauri()) {
+        const { emitTo } = await import('@tauri-apps/api/event');
+        await emitTo('main', 'catwalk:open-in-translator', { text });
+      } else {
+        window.dispatchEvent(new CustomEvent('catwalk:open-in-translator', { detail: { text } }));
+      }
+      if (seq === payloadSeqRef.current) hide();
     } catch (err) {
-      console.warn('LookupPopup show main window failed:', err);
+      console.warn('LookupPopup translator handoff failed:', err);
+      if (seq === payloadSeqRef.current) setOpenInMainError(true);
+    } finally {
+      if (seq === payloadSeqRef.current) setOpenInMainBusy(false);
     }
-    hide();
   };
 
   if (!payload) {
@@ -499,8 +513,9 @@ export const LookupPopupApp: React.FC = () => {
               type="button"
               data-testid="lookup-open-main-btn"
               aria-label="主窗打开"
+              disabled={openInMainBusy}
               onClick={() => void handleOpenInMain()}
-              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
+              className={`p-1.5 rounded-lg transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:opacity-50 ${
                 isLight
                   ? 'hover:bg-[var(--accent-soft)] text-slate-400 hover:text-[var(--accent-text)]'
                   : 'hover:bg-white/10 text-zinc-400 hover:text-zinc-100'
@@ -553,6 +568,11 @@ export const LookupPopupApp: React.FC = () => {
 
         {/* 主体 */}
         <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5 text-sm select-text">
+          {openInMainError && (
+            <p role="alert" className={`text-xs ${isLight ? 'text-rose-700' : 'text-rose-300'}`}>
+              发送到主窗口失败，请重试。
+            </p>
+          )}
           {isHover ? (
             <>
               {detail && (detail.pos || detail.definition || detail.cgDomainNote) && (

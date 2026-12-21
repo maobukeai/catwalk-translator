@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { cmdChatLlm, cmdChatLlmStream, cmdShowMainWindow } from "../../services/tauri";
+import { cmdCancelChatStream, cmdChatLlmStream, cmdShowMainWindow } from "../../services/tauri";
 import { speakText } from "../../services/tts";
 import type { ChatMessage, LlmConfig } from "../../services/types";
 import { useSettingsStore } from "../../stores/useSettingsStore";
@@ -411,6 +411,10 @@ function PinMarkdownContent({
   );
 }
 
+interface PinChatMessage extends ChatMessage {
+  streamError?: string;
+}
+
 export function PinChatView({
   contextTerm,
   onClearContextTerm,
@@ -419,7 +423,7 @@ export function PinChatView({
 }: PinChatViewProps) {
   const { isLight: hookIsLight } = useAppTheme();
   const isLight = propIsLight ?? hookIsLight;
-  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+  const [messages, setMessages] = useState<PinChatMessage[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(PIN_CHAT_SESSION_KEY) || "[]");
       return Array.isArray(saved) ? saved.filter(m =>
@@ -440,6 +444,7 @@ export function PinChatView({
   const [collapsedReasoning, setCollapsedReasoning] = useState<Record<string, boolean>>({});
 
   const requestIdRef = useRef(0);
+  const stopRequestRef = useRef<((preserveReply: boolean) => void) | null>(null);
   const exportedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -485,6 +490,7 @@ export function PinChatView({
   useEffect(
     () => () => {
       ++requestIdRef.current;
+      stopRequestRef.current?.(false);
       if (exportedTimerRef.current) clearTimeout(exportedTimerRef.current);
     },
     []
@@ -565,6 +571,21 @@ export function PinChatView({
       setIsLoading(true);
       setStreamingId(aiMsgId);
       const requestId = ++requestIdRef.current;
+      const streamId = `pin_chat_${crypto.randomUUID()}`;
+      let receivedContent = "";
+      let receivedReasoning = "";
+      const updateReply = (content: string, reasoning?: string, streamError?: string) => {
+        setMessages((prev) => prev.map((m) => m.id === aiMsgId
+          ? { ...m, content, reasoning, streamError }
+          : m));
+      };
+      stopRequestRef.current = (preserveReply) => {
+        stopRequestRef.current = null;
+        void cmdCancelChatStream(streamId).catch(() => {});
+        if (preserveReply) {
+          updateReply(receivedContent || "已停止生成", receivedReasoning || undefined);
+        }
+      };
 
       // 准备发往 LLM 的对话上下文
       const effectiveMsgs = [...messages, userMsg];
@@ -587,48 +608,16 @@ export function PinChatView({
       });
 
       try {
-        let replyText = "";
-        let pendingDelta = "";
-        let pendingReasoning = "";
         let lastFlushTs = 0;
-
-        const flushDelta = (force = false) => {
+        const replyText = await cmdChatLlmStream(apiMessages, activeLlm, (delta, reasoning) => {
+          if (requestId !== requestIdRef.current) return;
+          receivedContent += delta;
+          receivedReasoning += reasoning || "";
           const now = Date.now();
-          if (!pendingDelta && !pendingReasoning) return;
-          if (!force && now - lastFlushTs < 80) return;
-          const chunk = pendingDelta;
-          const reasoningChunk = pendingReasoning;
-          pendingDelta = "";
-          pendingReasoning = "";
+          if (now - lastFlushTs < 80) return;
           lastFlushTs = now;
-
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === aiMsgId
-                ? {
-                    ...m,
-                    content: m.content + chunk,
-                    reasoning: (m.reasoning || "") + reasoningChunk,
-                  }
-                : m
-            )
-          );
-        };
-
-        try {
-          replyText = await cmdChatLlmStream(apiMessages, activeLlm, (delta, reasoning) => {
-            if (requestId !== requestIdRef.current) return;
-            if (delta) pendingDelta += delta;
-            if (reasoning) pendingReasoning += reasoning;
-            flushDelta();
-          });
-          if (requestId !== requestIdRef.current) return;
-          flushDelta(true);
-        } catch (streamErr) {
-          if (requestId !== requestIdRef.current) return;
-          console.warn("Streaming failed in pin chat, falling back to non-stream:", streamErr);
-          replyText = await cmdChatLlm(apiMessages, activeLlm);
-        }
+          updateReply(receivedContent, receivedReasoning || undefined);
+        }, streamId);
 
         if (requestId !== requestIdRef.current) return;
 
@@ -641,33 +630,20 @@ export function PinChatView({
           finalContent = parts.slice(1).join("</think>").trim();
         }
 
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === aiMsgId
-              ? {
-                  ...m,
-                  content: finalContent || m.content,
-                  reasoning: finalReasoning || m.reasoning,
-                }
-              : m
-          )
+        updateReply(
+          finalContent || finalReasoning ? finalContent : receivedContent,
+          finalReasoning || receivedReasoning || undefined,
         );
       } catch (err) {
         if (requestId === requestIdRef.current) {
           console.error("Pin chat error:", err);
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === aiMsgId
-                ? {
-                    ...m,
-                    content: `⚠️ 对话请求失败: ${err instanceof Error ? err.message : String(err)}`,
-                  }
-                : m
-            )
-          );
+          const status = receivedContent || receivedReasoning ? "生成中断" : "对话请求失败";
+          const detail = err instanceof Error ? err.message : String(err);
+          updateReply(receivedContent, receivedReasoning || undefined, `${status}。${detail}`);
         }
       } finally {
         if (requestId === requestIdRef.current) {
+          stopRequestRef.current = null;
           setIsLoading(false);
           setStreamingId(null);
         }
@@ -679,6 +655,7 @@ export function PinChatView({
   // 中断生成
   const handleStop = useCallback(() => {
     ++requestIdRef.current;
+    stopRequestRef.current?.(true);
     setIsLoading(false);
     setStreamingId(null);
   }, []);
@@ -1074,6 +1051,11 @@ export function PinChatView({
                     isLight={isLight}
                     isStreaming={isStreamingMsg}
                   />
+                  {m.streamError && (
+                    <p role="alert" className="text-xs break-words" style={{ color: "var(--danger)" }}>
+                      {m.streamError}
+                    </p>
+                  )}
                 </div>
 
                 {/* 提示缺少 Key 时的直达按钮 */}

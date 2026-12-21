@@ -10,7 +10,8 @@ import {
 } from "../services/tauri";
 import { speakText } from "../services/tts";
 import { detectSpeechLang } from "../services/langDetect";
-import { isTranslationFailure } from "../services/translationStatus";
+import { hasUsableTranslation } from "../services/pipelineDiagnostics";
+import { syncLookupHistory, type LookupCacheEntry } from "../services/lookupHistory";
 import type { TextQueryResponse, AppSettings, HistoryItem, LlmConfig } from "../services/types";
 import { useAppTheme } from "../hooks/useAppTheme";
 
@@ -378,7 +379,7 @@ function writePersistedSpotlightRecent(items: string[]): void {
 }
 
 const SPOTLIGHT_LRU_MAX = 60;
-const spotlightLookupCache = new Map<string, TextQueryResponse>();
+const spotlightLookupCache = new Map<string, LookupCacheEntry>();
 
 export function clearSpotlightLookupCache(): void {
   spotlightLookupCache.clear();
@@ -388,7 +389,7 @@ function buildSpotlightCacheKey(q: string, preset?: string, style?: string): str
   return `${q.trim().toLowerCase()}|${preset || ""}|${style || ""}`;
 }
 
-function getSpotlightCache(key: string): TextQueryResponse | undefined {
+function getSpotlightCache(key: string): LookupCacheEntry | undefined {
   const hit = spotlightLookupCache.get(key);
   if (!hit) return undefined;
   spotlightLookupCache.delete(key);
@@ -396,7 +397,7 @@ function getSpotlightCache(key: string): TextQueryResponse | undefined {
   return hit;
 }
 
-function setSpotlightCache(key: string, value: TextQueryResponse): void {
+function setSpotlightCache(key: string, value: LookupCacheEntry): void {
   if (spotlightLookupCache.has(key)) {
     spotlightLookupCache.delete(key);
   }
@@ -450,10 +451,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
   }, [query]);
 
   useEffect(() => {
-    if (!isOpen) {
-      ++querySeqRef.current;
-      return;
-    }
+    if (!isOpen) return;
     ++querySeqRef.current;
     setLoading(false);
     setError("");
@@ -505,6 +503,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     }, 50);
     return () => {
       cancelled = true;
+      ++querySeqRef.current;
       clearTimeout(timer);
     };
   }, [isOpen]);
@@ -573,24 +572,26 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
 
     const seq = ++querySeqRef.current;
     const cacheKey = buildSpotlightCacheKey(q, settings.defaultPreset, settings.translationStyle);
+    const syncHistory = (entry: LookupCacheEntry) => {
+      const isCurrent = () => seq === querySeqRef.current;
+      void syncLookupHistory(entry, settings.autoFavoriteQualityTerms === true, isCurrent)
+        .then((state) => {
+          if (state && isCurrent()) setIsFavorite(state.favorite);
+        })
+        .catch((err) => console.warn("Spotlight history sync failed:", err));
+    };
     const cached = getSpotlightCache(cacheKey);
     if (cached) {
       setLoading(false);
       setError("");
-      setResult(cached);
+      setResult(cached.response);
       setIsFavorite(false);
       setCopiedIndex(null);
-      cmdGetHistory()
-        .then((current) => {
-          if (seq !== querySeqRef.current) return;
-          const existed = current.find((i) => i.original === cached.original);
-          setIsFavorite(Boolean(existed?.isFavorite));
-        })
-        .catch(() => {});
+      syncHistory(cached);
       return;
     }
 
-    let mainResolved = false;
+    let fullResultDisplayed = false;
     setLoading(true);
     setError("");
     setResult(null);
@@ -600,7 +601,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
     // Stage-0 闪电先锋快通道：毫秒级先行展示首屏释义
     const hasChinese = /[\u4e00-\u9fa5]/.test(q);
     const flashTarget = hasChinese ? "en" : "zh-CN";
-    cmdTranslatePhrasesStyled(
+    const flashLookup = cmdTranslatePhrasesStyled(
       [q],
       settings.defaultPreset,
       null,
@@ -608,9 +609,9 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
       flashTarget
     )
       .then(([flash]) => {
-        if (mainResolved || seq !== querySeqRef.current) return;
-        const trans = flash?.translated?.trim();
-        if (!trans || isTranslationFailure(trans, flash.sourceTier)) return;
+        if (fullResultDisplayed || seq !== querySeqRef.current) return false;
+        if (!flash || !hasUsableTranslation(flash)) return false;
+        const trans = flash.translated.trim();
         const isShort = hasChinese ? q.length <= 15 : q.split(/\s+/).length <= 5;
         setError("");
         setResult({
@@ -634,8 +635,16 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
           ],
         });
         setLoading(false);
+        return true;
       })
-      .catch(() => {});
+      .catch(() => false);
+
+    const showLookupFailure = async (message: string) => {
+      const flashResultDisplayed = await flashLookup;
+      if (flashResultDisplayed || seq !== querySeqRef.current) return;
+      setError(message);
+      setLoading(false);
+    };
 
     try {
       const res = await cmdQueryText(q, settings.defaultPreset, activeLlm, {
@@ -646,41 +655,21 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         style: settings.translationStyle,
       });
       if (seq !== querySeqRef.current) return;
-      setLoading(false);
-      if (!res.results.length) {
-        setError("未取得完整释义，请检查翻译源后重试。");
+      const topResult = res.results.find(hasUsableTranslation);
+      if (!topResult) {
+        await showLookupFailure("未取得完整释义，请检查翻译源后重试。");
         return;
       }
-      mainResolved = true;
-      setSpotlightCache(cacheKey, res);
+      fullResultDisplayed = true;
+      setLoading(false);
+      const entry = { response: res };
+      setSpotlightCache(cacheKey, entry);
       setResult(res);
-
-      cmdGetHistory()
-        .then(async (current) => {
-          if (seq !== querySeqRef.current) return;
-          const existed = current.find((i) => i.original === res.original);
-          setIsFavorite(Boolean(existed?.isFavorite));
-
-          if (res.results.length > 0 && !existed) {
-            const topResult = res.results[0];
-            const newHist: HistoryItem = {
-              id: `hist_${crypto.randomUUID()}`,
-              original: res.original,
-              translated: topResult.translated,
-              sourceTier: topResult.sourceTier,
-              timestamp: new Date().toLocaleTimeString(),
-              isFavorite: false,
-            };
-            await cmdAddHistory(newHist);
-          }
-        })
-        .catch(() => {});
+      syncHistory(entry);
     } catch (err) {
       if (seq !== querySeqRef.current) return;
-      mainResolved = true;
       console.error("Spotlight search error:", err);
-      setError("查词失败，请稍后重试。");
-      setLoading(false);
+      await showLookupFailure("查词失败，请稍后重试。");
     }
   };
 
@@ -712,6 +701,9 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({ isOpen, onClose,
         await cmdAddHistory(newHist);
         fav = true;
       }
+      const key = buildSpotlightCacheKey(result.original, settings.defaultPreset, settings.translationStyle);
+      const entry = spotlightLookupCache.get(key);
+      if (entry) entry.favoriteHandled = true;
       if (seq !== querySeqRef.current) return;
       setIsFavorite(fav);
       if (fav) setStarAnimKey((k) => k + 1);

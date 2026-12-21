@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
 import {
   DualPaneTranslator,
   SUPPORTED_LANGUAGES,
@@ -21,6 +21,20 @@ import { DEFAULT_SETTINGS } from '../services/defaultSettings';
 import * as tauriService from '../services/tauri';
 import * as ttsService from '../services/tts';
 import type { LlmConfig, UniversalTranslationResponse } from '../services/types';
+
+function makeResponse(
+  original: string,
+  translated: string,
+  engineName = 'Google 翻译',
+  sourceTier = 'Online Fallback',
+): UniversalTranslationResponse {
+  return {
+    original,
+    detectedLang: 'en',
+    mainTranslation: translated,
+    engines: [{ engineName, translated, sourceTier }],
+  };
+}
 
 describe('Wave 5 Translator Cockpit — 纯函数辅助校验', () => {
   it('buildMultiLangI18nJson 与 buildMultiLangMarkdownTable 正确生成标准导出内容', () => {
@@ -200,7 +214,67 @@ describe('Wave 5 DualPaneTranslator — 多语种并发广播与回译语义保�
     }
   });
 
-  it('译文非空时支持「🔄 回译校验」，反向译回源语言并展示由 diffTokens 计算的语义保真度徽章', async () => {
+  it('原文被替换后清除旧矩阵结果，并忽略仍在进行的请求', async () => {
+    let finishJapanese!: (response: UniversalTranslationResponse) => void;
+    const pendingJapanese = new Promise<UniversalTranslationResponse>((resolve) => {
+      finishJapanese = resolve;
+    });
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async (req) => {
+      if (req.targetLang === 'ja') return pendingJapanese;
+      return makeResponse(req.text, req.text === 'Old source' ? '旧译文' : '新译文');
+    });
+
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Old source" />);
+    fireEvent.click(screen.getByTestId('multilang-matrix-toggle'));
+    fireEvent.click(screen.getByTestId('multilang-run-btn'));
+    const chineseCard = screen.getByTestId('multilang-card-zh-CN');
+    await within(chineseCard).findByText('旧译文');
+    expect(screen.getByTestId('multilang-export-json-btn')).toBeEnabled();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'New source' } });
+    expect(chineseCard).not.toHaveTextContent('旧译文');
+    expect(screen.getByTestId('multilang-export-json-btn')).toBeDisabled();
+    expect(screen.getByTestId('multilang-run-btn')).toBeEnabled();
+
+    await act(async () => finishJapanese(makeResponse('Old source', '前の結果')));
+    expect(screen.getByTestId('multilang-card-ja')).not.toHaveTextContent('前の結果');
+    expect(screen.getByTestId('multilang-export-json-btn')).toBeDisabled();
+  });
+
+  it('多语种广播拒绝失败占位文本，下次运行可重试成功', async () => {
+    let japaneseRequests = 0;
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async (req) => {
+      if (req.targetLang === 'ja') {
+        japaneseRequests += 1;
+        return japaneseRequests === 1
+          ? makeResponse(req.text, req.text, 'Google 翻译', '翻译失败·点击重试')
+          : makeResponse(req.text, '正常な翻訳');
+      }
+      return {
+        original: req.text,
+        detectedLang: 'en',
+        mainTranslation: '⚠️ 未开启任何翻译源或网络未连接，请在「系统设置」中开启本地词库或在线翻译引擎。',
+        engines: [],
+      };
+    });
+
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Source text" />);
+    fireEvent.click(screen.getByTestId('multilang-matrix-toggle'));
+    const run = screen.getByTestId('multilang-run-btn');
+    fireEvent.click(run);
+    const japaneseCard = within(screen.getByTestId('multilang-card-ja'));
+    await japaneseCard.findByText('未返回有效译文');
+    expect(japaneseCard.getByTestId('multilang-copy-ja')).toBeDisabled();
+    expect(screen.getByTestId('multilang-export-json-btn')).toBeDisabled();
+
+    await waitFor(() => expect(run).toBeEnabled());
+    fireEvent.click(run);
+    await japaneseCard.findByText('正常な翻訳');
+    expect(japaneseRequests).toBe(2);
+    expect(screen.getByTestId('multilang-export-json-btn')).toBeEnabled();
+  });
+
+  it('译文非空时支持回译校验，并展示由 diffTokens 计算的文本相似度', async () => {
     const sourceSentence = 'Adjust subsurface scattering shader parameters.';
     const zhTranslation = '调整次表面散射着色器参数。';
     const backTranslatedSentence = 'Adjust subsurface scattering material parameters.';
@@ -258,13 +332,50 @@ describe('Wave 5 DualPaneTranslator — 多语种并发广播与回译语义保�
     });
 
     const fidelityBadge = within(card).getByTestId('back-translate-fidelity-badge');
-    expect(fidelityBadge).toHaveTextContent(`语义保真度 ${expectedSimilarity}%`);
+    expect(fidelityBadge).toHaveTextContent(`文本相似度 ${expectedSimilarity}%`);
 
     // 确认回译调用将中文译文反向翻译回英文
     const backCall = translateSpy.mock.calls.find((c) => c[0].targetLang === 'en');
     expect(backCall).toBeDefined();
     expect(backCall?.[0].text).toBe(zhTranslation);
     expect(backCall?.[0].sourceLang).toBe('zh-CN');
+  });
+
+  it('回译只在收到有效译文时显示相似度', async () => {
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async (req) =>
+      req.targetLang === 'en'
+        ? makeResponse(req.text, req.text, 'Google 翻译', 'Online (Retry)')
+        : makeResponse(req.text, '初始译文')
+    );
+
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Source text" />);
+    fireEvent.click(await screen.findByTestId('back-translate-btn'));
+    const card = within(screen.getByTestId('back-translate-card'));
+    await card.findByText('回译未返回有效文本');
+    expect(card.queryByTestId('back-translate-fidelity-badge')).not.toBeInTheDocument();
+  });
+
+  it('切换当前译文时丢弃旧回译请求', async () => {
+    let finishBackTranslation!: (response: UniversalTranslationResponse) => void;
+    const pendingBackTranslation = new Promise<UniversalTranslationResponse>((resolve) => {
+      finishBackTranslation = resolve;
+    });
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async (req) => {
+      if (req.targetLang === 'en') return pendingBackTranslation;
+      const response = makeResponse(req.text, '第一种译文');
+      response.engines.push({ engineName: 'Bing', translated: '第二种译文', sourceTier: 'Online Fallback' });
+      return response;
+    });
+
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Source text" />);
+    fireEvent.click(await screen.findByTestId('back-translate-btn'));
+    expect(screen.getByTestId('back-translate-card')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle('Bing - 点击固定为此渠道优先显示'));
+    expect(screen.queryByTestId('back-translate-card')).not.toBeInTheDocument();
+    await act(async () => finishBackTranslation(makeResponse('第一种译文', 'Previous text')));
+    expect(screen.queryByTestId('back-translate-card')).not.toBeInTheDocument();
+    expect(screen.getByTestId('back-translate-btn')).toBeEnabled();
   });
 });
 

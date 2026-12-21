@@ -497,6 +497,25 @@ fn validate_backup_bytes(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn webdav_identity(config: &WebdavConfig) -> (&str, &str) {
+    (
+        config.url.as_deref().unwrap_or_default().trim().trim_end_matches('/'),
+        config.username.as_deref().unwrap_or_default().trim(),
+    )
+}
+
+fn restore_webdav_config(mut backup: WebdavConfig, current: Option<&WebdavConfig>) -> WebdavConfig {
+    if backup.password.as_deref().is_some_and(|password| !password.trim().is_empty()) {
+        return backup;
+    }
+
+    let identity = webdav_identity(&backup);
+    backup.password = current
+        .filter(|local| !identity.0.is_empty() && !identity.1.is_empty() && webdav_identity(local) == identity)
+        .and_then(|local| local.password.clone());
+    backup
+}
+
 /// 列出本地备份（按时间新→旧排序）。读取每个 zip 的 manifest 获取来源标签，
 /// 解析失败时回退到文件系统元数据。
 pub fn list_backups_internal(app_handle: &tauri::AppHandle) -> Vec<BackupEntry> {
@@ -561,14 +580,6 @@ pub fn restore_from_bytes(
         ));
     }
 
-    let state = app_handle
-        .try_state::<AppState>()
-        .ok_or_else(|| "应用状态不可用".to_string())?;
-
-    // 恢复前对当前数据做全量安全备份（包含当前全部数据）
-    let safety_backup_name = create_backup_with_items(app_handle, "manual", Some(&all_backup_items()))
-        .map_err(|e| format!("恢复前创建完整安全备份失败，已取消恢复: {e}"))?.name;
-
     // 读取 zip 内部各文件
     let zip_settings_opt: Option<AppSettings> = read_zip_file(&bytes, "settings.json")
         .and_then(|b| serde_json::from_slice(&b).ok());
@@ -597,46 +608,46 @@ pub fn restore_from_bytes(
         inferred
     };
 
+    let includes = |item: &str| included_items.iter().any(|included| included == item);
+    let next_history = zip_history_opt.filter(|_| includes(ITEM_HISTORY));
+    let next_sessions = zip_sessions_opt.filter(|_| includes(ITEM_CAPTURE_SESSIONS));
+    let zip_settings_opt = zip_settings_opt.filter(|_| {
+        includes(ITEM_SETTINGS) || includes(ITEM_API_KEYS) || includes(ITEM_CUSTOM_DICT)
+    });
+    if next_history.is_none() && next_sessions.is_none() && zip_settings_opt.is_none() {
+        return Err("备份包没有可恢复的数据".to_string());
+    }
+
+    let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+    static RESTORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _restore = RESTORE_LOCK.lock().map_err(|e| format!("无法锁定备份恢复：{e}"))?;
+    let safety_backup_name = create_backup_with_items(app_handle, "manual", Some(&all_backup_items()))
+        .map_err(|e| format!("恢复前创建完整安全备份失败，已取消恢复: {e}"))?.name;
+
+    let config_dir = commands::get_app_config_dir(app_handle);
+    let mut settings_guard = state.settings.lock().map_err(|e| format!("锁定 settings 失败：{e}"))?;
+    let mut history_guard = state.history.lock().map_err(|e| format!("锁定 history 失败：{e}"))?;
+    let mut sessions_guard = state.capture_sessions.lock()
+        .map_err(|e| format!("锁定 capture_sessions 失败：{e}"))?;
     let mut restored_items = Vec::new();
-    let mut final_history_count = 0usize;
-    let mut final_session_count = 0usize;
+    let mut batch = crate::persistence::WriteBatch::default();
+    let restore_error = |error| format!("恢复失败：{error}。恢复前的安全备份：{safety_backup_name}");
 
-    // 1. 合并 history
-    if included_items.iter().any(|i| i == ITEM_HISTORY) {
-        if let Some(hist) = zip_history_opt {
-            final_history_count = hist.len();
-            let mut current = state.history.lock().map_err(|e| format!("锁定 history 失败：{e}"))?;
-            commands::save_history_file(app_handle, &hist)?;
-            *current = hist;
-            restored_items.push(ITEM_HISTORY.to_string());
-        }
-    } else {
-        final_history_count = state.history.lock().map(|h| h.len()).unwrap_or(0);
+    if let Some(history) = &next_history {
+        batch.stage_json(config_dir.join("history.json"), history).map_err(restore_error)?;
+        restored_items.push(ITEM_HISTORY.to_string());
+    }
+    if let Some(sessions) = &next_sessions {
+        batch.stage_json(config_dir.join("capture_sessions.json"), sessions).map_err(restore_error)?;
+        restored_items.push(ITEM_CAPTURE_SESSIONS.to_string());
     }
 
-    // 2. 合并 capture_sessions
-    if included_items.iter().any(|i| i == ITEM_CAPTURE_SESSIONS) {
-        if let Some(sess) = zip_sessions_opt {
-            final_session_count = sess.len();
-            let mut current = state.capture_sessions.lock().map_err(|e| format!("锁定 capture_sessions 失败：{e}"))?;
-            commands::save_capture_sessions_file(app_handle, &sess)?;
-            *current = sess;
-            restored_items.push(ITEM_CAPTURE_SESSIONS.to_string());
-        }
-    } else {
-        final_session_count = state.capture_sessions.lock().map(|s| s.len()).unwrap_or(0);
-    }
-
-    // 3. 合并 settings
-    if let Some(zip_settings) = zip_settings_opt {
-        let mut settings_guard = state
-            .settings
-            .lock()
-            .map_err(|e| format!("锁定 settings 失败：{e}"))?;
+    let mut next_glossary = None;
+    let next_settings = if let Some(zip_settings) = zip_settings_opt {
         let mut current_settings = settings_guard.clone();
 
         // (a) 基础通用设置
-        if included_items.iter().any(|i| i == ITEM_SETTINGS) {
+        if includes(ITEM_SETTINGS) {
             current_settings.theme = zip_settings.theme;
             current_settings.hotkey = zip_settings.hotkey;
             current_settings.spotlight_hotkey = zip_settings.spotlight_hotkey;
@@ -736,7 +747,7 @@ pub fn restore_from_bytes(
         }
 
         // (b) 密钥与 AI 配置
-        if included_items.iter().any(|i| i == ITEM_API_KEYS) {
+        if includes(ITEM_API_KEYS) {
             current_settings.baidu_app_id = zip_settings.baidu_app_id;
             current_settings.baidu_secret = zip_settings.baidu_secret;
             current_settings.baidu_llm_api_key = zip_settings.baidu_llm_api_key;
@@ -751,25 +762,17 @@ pub fn restore_from_bytes(
             current_settings.yandex_folder_id = zip_settings.yandex_folder_id;
             current_settings.use_baidu_same_secret = zip_settings.use_baidu_same_secret;
 
-            // WebDAV 密码处理：若 zip 带有密码则覆盖，否则保留本地原密码
-            if let Some(mut new_wd) = zip_settings.webdav_config {
-                let has_new_pwd = new_wd
-                    .password
-                    .as_deref()
-                    .map(|p| !p.trim().is_empty())
-                    .unwrap_or(false);
-                if !has_new_pwd {
-                    if let Some(cur_wd) = &current_settings.webdav_config {
-                        new_wd.password = cur_wd.password.clone();
-                    }
-                }
-                current_settings.webdav_config = Some(new_wd);
+            if let Some(new_wd) = zip_settings.webdav_config {
+                current_settings.webdav_config = Some(restore_webdav_config(
+                    new_wd,
+                    current_settings.webdav_config.as_ref(),
+                ));
             }
             restored_items.push(ITEM_API_KEYS.to_string());
         }
 
         // (c) 自定义词库与过滤规则
-        if included_items.iter().any(|i| i == ITEM_CUSTOM_DICT) {
+        if includes(ITEM_CUSTOM_DICT) {
             let glossary = if let Some(raw) = read_zip_file(&bytes, "custom_glossary.json") {
                 serde_json::from_slice::<Vec<crate::glossary::UserGlossaryEntry>>(&raw)
                     .map_err(|e| format!("术语库备份无效: {e}"))?
@@ -780,7 +783,7 @@ pub fn restore_from_bytes(
                     category: term.category.clone(), note: term.note.clone(), created_at: 0,
                 }).collect()
             };
-            state.glossary_store.import_entries(glossary, "replace")?;
+            next_glossary = Some(glossary);
             current_settings.custom_dict_items = zip_settings.custom_dict_items;
             if zip_settings.ocr_filter_rules.is_some() {
                 current_settings.ocr_filter_rules = zip_settings.ocr_filter_rules;
@@ -789,17 +792,43 @@ pub fn restore_from_bytes(
         }
 
         // 保持安全备份最新时间戳
-        if !safety_backup_name.is_empty() {
-            let bs = current_settings
-                .backup_settings
-                .get_or_insert_with(BackupSettings::default);
-            bs.last_backup_at_ms = Some(now_ms());
-        }
+        let last_backup_at_ms = settings_guard.backup_settings.as_ref().and_then(|bs| bs.last_backup_at_ms);
+        current_settings.backup_settings.get_or_insert_with(BackupSettings::default)
+            .last_backup_at_ms = last_backup_at_ms;
 
-        commands::save_settings_file(app_handle, &current_settings)?;
-        let previous = std::mem::replace(&mut *settings_guard, current_settings.clone());
-        drop(settings_guard);
-        commands::apply_settings_side_effects(app_handle, window, &current_settings, &previous);
+        batch.stage_json(config_dir.join("settings.json"), &current_settings).map_err(restore_error)?;
+        Some(current_settings)
+    } else {
+        None
+    };
+
+    // The glossary import already commits atomically on success. Make it the
+    // last fallible write so a failure can roll back the other selected files.
+    batch.commit(|| {
+        if let Some(glossary) = next_glossary {
+            state.glossary_store.import_entries(glossary, "replace")?;
+        }
+        Ok(())
+    }).map_err(restore_error)?;
+
+    if let Some(history) = next_history {
+        *history_guard = history;
+    }
+    if let Some(sessions) = next_sessions {
+        *sessions_guard = sessions;
+    }
+    let final_history_count = history_guard.len();
+    let final_session_count = sessions_guard.len();
+    let settings_change = next_settings.map(|settings| {
+        let previous = std::mem::replace(&mut *settings_guard, settings.clone());
+        (settings, previous)
+    });
+    drop(sessions_guard);
+    drop(history_guard);
+    drop(settings_guard);
+
+    if let Some((settings, previous)) = settings_change {
+        commands::apply_settings_side_effects(app_handle, window, &settings, &previous);
         let _ = app_handle.emit("settings-updated", "restore");
     }
 
@@ -1109,6 +1138,24 @@ mod tests {
         // 密钥与设置保留
         assert_eq!(sanitized.baidu_app_id.as_deref(), Some("baidu_app_123"));
         assert_eq!(sanitized.theme, "dark");
+    }
+
+    #[test]
+    fn webdav_restore_keeps_an_omitted_password_only_for_the_same_account_and_server() {
+        let current = sample_settings().webdav_config.unwrap();
+        let mut restored = current.clone();
+        restored.password = None;
+        restored.url = Some(" https://dav.jianguoyun.com/dav ".into());
+        assert_eq!(restore_webdav_config(restored.clone(), Some(&current)).password, current.password);
+
+        restored.username = Some("another@example.com".into());
+        assert!(restore_webdav_config(restored.clone(), Some(&current)).password.is_none());
+        restored.username = current.username.clone();
+        restored.url = Some("https://other.example/dav/".into());
+        assert!(restore_webdav_config(restored.clone(), Some(&current)).password.is_none());
+
+        restored.password = Some("imported-password".into());
+        assert_eq!(restore_webdav_config(restored, Some(&current)).password.as_deref(), Some("imported-password"));
     }
 
     #[test]

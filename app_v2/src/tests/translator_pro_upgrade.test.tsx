@@ -8,6 +8,7 @@ import {
   MAX_IMPORTED_DOC_CHARS,
 } from '../components/MainWindow/DualPaneTranslator';
 import { AiChatPanel } from '../components/MainWindow/AiChatPanel';
+import { BilingualExportButton } from '../components/MainWindow/BilingualExportButton';
 import { DEFAULT_SETTINGS } from '../services/defaultSettings';
 import * as tauriService from '../services/tauri';
 import type { UniversalTranslationResponse } from '../services/types';
@@ -25,12 +26,18 @@ const MOCK_TRANSLATION_RESPONSE: UniversalTranslationResponse = {
   ],
 };
 
-function makeTextFile(name: string, content: string, type = 'text/plain'): File {
-  const file = new File([content], name, { type });
-  Object.defineProperty(file, 'text', {
-    value: () => Promise.resolve(content),
+function makeTextFile(name: string, content: string | (() => Promise<string>), type = 'text/plain'): File {
+  const file = new File(typeof content === 'string' ? [content] : [], name, { type });
+  Object.defineProperty(file, 'arrayBuffer', {
+    value: async () => new TextEncoder().encode(typeof content === 'string' ? content : await content()).buffer,
   });
   return file;
+}
+
+function makePendingTextFile(name: string) {
+  let resolve!: (content: string) => void;
+  const read = new Promise<string>((done) => { resolve = done; });
+  return { file: makeTextFile(name, () => read), resolve };
 }
 
 describe('Translator Pro Upgrade Suite', () => {
@@ -103,6 +110,12 @@ describe('Translator Pro Upgrade Suite', () => {
       expect(parsed.truncated).toBe(true);
       expect(parsed.originalLength).toBe(MAX_IMPORTED_DOC_CHARS + 500);
       expect(parsed.text.length).toBe(MAX_IMPORTED_DOC_CHARS);
+    });
+
+    it('keeps a complete Unicode character at the preview boundary', () => {
+      const parsed = parseImportedDocumentContent('notes.txt', 'AB😀C', 3);
+      expect(parsed.text).toBe('AB');
+      expect(parsed.truncated).toBe(true);
     });
 
     it('recognizes supported document extensions and rejects unsupported files', () => {
@@ -201,6 +214,104 @@ describe('Translator Pro Upgrade Suite', () => {
       expect(imageSpy).not.toHaveBeenCalled();
     });
 
+    it('keeps the latest dropped subtitle when an earlier picker read finishes late', async () => {
+      const earlier = makePendingTextFile('earlier.txt');
+      const newer = makeTextFile('newer.srt', '1\n00:00:01,000 --> 00:00:02,000\nNew caption');
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+      const root = container.firstElementChild!;
+      fireEvent.change(input, { target: { files: [earlier.file] } });
+      await act(async () => {
+        fireEvent.drop(root, { dataTransfer: { files: [newer], types: ['Files'] } });
+      });
+      expect(screen.getByTestId('subtitle-timeline-badge')).toBeInTheDocument();
+
+      await act(async () => earlier.resolve('Old file text'));
+
+      expect(screen.getByLabelText('原文输入')).toHaveValue('New caption');
+      expect(screen.getByTestId('imported-doc-badge')).toHaveTextContent('newer.srt');
+      expect(screen.getByTestId('subtitle-timeline-badge')).toBeInTheDocument();
+    });
+
+    it('does not overwrite a draft edited during a pending document read', async () => {
+      const pending = makePendingTextFile('slow.txt');
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Previous draft" />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+      const textarea = screen.getByLabelText('原文输入');
+      fireEvent.change(input, { target: { files: [pending.file] } });
+      fireEvent.change(textarea, { target: { value: 'Draft written while the file loads' } });
+      await act(async () => pending.resolve('Slow file body'));
+
+      expect(textarea).toHaveValue('Draft written while the file loads');
+      expect(screen.queryByTestId('imported-doc-badge')).not.toBeInTheDocument();
+    });
+
+    it('uses the language selected while the document was loading', async () => {
+      const pending = makePendingTextFile('article.txt');
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+      fireEvent.change(input, { target: { files: [pending.file] } });
+      fireEvent.click(screen.getByTitle('目标语言'));
+      fireEvent.click(screen.getByText('日语 (日本語)'));
+
+      await act(async () => pending.resolve('需要翻译的中文文档'));
+
+      expect(screen.getByLabelText('原文输入')).toHaveValue('需要翻译的中文文档');
+      expect(screen.getByTitle('目标语言')).toHaveTextContent('日语');
+    });
+
+    it.each([
+      ['GB18030', [0xc4, 0xe3, 0xba, 0xc3, 0x94, 0x39, 0xfc, 0x36], '你好😀'],
+      ['UTF-16LE', [0xff, 0xfe, 0x60, 0x4f, 0x7d, 0x59], '你好'],
+      ['UTF-16BE', [0xfe, 0xff, 0x4f, 0x60, 0x59, 0x7d], '你好'],
+    ])('imports subtitle cue text saved as %s', async (encoding, textBytes, expectedText) => {
+      const cueHeader = new TextEncoder().encode('1\r\n00:00:01,000 --> 00:00:02,000\r\n');
+      const encodedHeader = encoding === 'UTF-16LE' ? Array.from(cueHeader, (byte) => [byte, 0]).flat()
+        : encoding === 'UTF-16BE' ? Array.from(cueHeader, (byte) => [0, byte]).flat()
+        : [...cueHeader];
+      const body = encoding === 'GB18030' ? [...encodedHeader, ...textBytes]
+        : [...textBytes.slice(0, 2), ...encodedHeader, ...textBytes.slice(2)];
+      const file = new File([Uint8Array.from(body)], 'captions.srt', { type: 'text/plain' });
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+
+      fireEvent.change(input, { target: { files: [file] } });
+
+      await screen.findByTestId('subtitle-timeline-badge');
+      expect(screen.getByLabelText('原文输入')).toHaveValue(expectedText);
+    });
+
+    it('preserves a draft when a file contains binary data', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const file = new File([Uint8Array.of(0x01, 0x00, 0x25, 0x3f)], 'binary.txt');
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Unsaved source draft" />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+      fireEvent.change(input, { target: { files: [file] } });
+
+      expect(await screen.findByText(/无法读取 binary\.txt/)).toBeVisible();
+      expect(screen.getByLabelText('原文输入')).toHaveValue('Unsaved source draft');
+      expect(screen.queryByTestId('imported-doc-badge')).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ['empty', makeTextFile('empty.txt', '\n \t'), 'empty.txt 没有可翻译的文本'],
+      ['header only', makeTextFile('empty.vtt', 'WEBVTT\nKind: captions\nLanguage: en\n\nNOTE draft'), 'empty.vtt 没有可翻译的文本'],
+      ['partially parsed', makeTextFile('broken.srt', '1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n2\n00:00:02,000 --> invalid\nSecond'), '1 个字幕块无法识别'],
+      ['missing a timestamp', makeTextFile('missing.srt', '1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n2\nSecond'), '1 个字幕块无法识别'],
+      ['unreadable', makeTextFile('missing.txt', async () => { throw new Error('File unavailable'); }), '无法读取 missing.txt'],
+    ])('keeps the current draft and reports when a file is %s', async (_, file, message) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { container } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Unsaved source draft" />);
+      const input = container.querySelector('input[type="file"][accept*=".srt"]')!;
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [file] } });
+      });
+
+      expect(screen.getByLabelText('原文输入')).toHaveValue('Unsaved source draft');
+      expect(screen.getByText(message, { exact: false })).toBeVisible();
+      expect(screen.queryByTestId('imported-doc-badge')).not.toBeInTheDocument();
+    });
+
     it('exports bilingual markdown via Blob download and falls back to clipboard when Blob URL is unavailable', async () => {
       vi.spyOn(tauriService, 'cmdUniversalTranslate').mockResolvedValue(MOCK_TRANSLATION_RESPONSE);
       vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([]);
@@ -230,9 +341,63 @@ describe('Translator Pro Upgrade Suite', () => {
         fireEvent.click(exportBtn);
         expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining('Hello, world!'));
         expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining('你好，世界！'));
+        expect(await screen.findByText('已复制 Markdown')).toBeInTheDocument();
       } finally {
         URL.createObjectURL = origCreateObjectURL;
         URL.revokeObjectURL = origRevokeObjectURL;
+      }
+    });
+
+    it('cleans up a failed download and ignores late clipboard feedback after the translation changes', async () => {
+      const create = URL.createObjectURL;
+      const revoke = URL.revokeObjectURL;
+      URL.createObjectURL = vi.fn(() => 'blob:blocked');
+      URL.revokeObjectURL = vi.fn();
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => { throw new Error('Download blocked'); });
+      let finish!: () => void;
+      writeTextMock.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      const props = { sourceText: 'hello', sourceLangLabel: '英语', targetLangLabel: '中文', disabled: false };
+      try {
+        const { rerender } = render(<BilingualExportButton {...props} translationText="你好" />);
+        const button = screen.getByTestId('export-text-button');
+        fireEvent.click(button);
+        expect(button).toBeDisabled();
+        expect(document.querySelector('a[download]')).toBeNull();
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:blocked');
+        expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining('你好'));
+        rerender(<BilingualExportButton {...props} translationText="您好" />);
+        expect(button).toBeEnabled();
+        await act(async () => finish());
+        expect(button).toHaveTextContent('导出译文');
+      } finally {
+        URL.createObjectURL = create;
+        URL.revokeObjectURL = revoke;
+      }
+    });
+
+    it('waits for clipboard Markdown export and reports rejection without claiming success', async () => {
+      vi.spyOn(tauriService, 'cmdUniversalTranslate').mockResolvedValue(MOCK_TRANSLATION_RESPONSE);
+      vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([]);
+      let rejectWrite!: (error: Error) => void;
+      writeTextMock.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectWrite = reject; }));
+      const originalCreateObjectURL = URL.createObjectURL;
+      URL.createObjectURL = undefined as unknown as typeof URL.createObjectURL;
+
+      try {
+        render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText="Hello, world!" />);
+        const button = await screen.findByTestId('export-text-button');
+        fireEvent.click(button);
+        expect(button).toBeDisabled();
+        expect(button).not.toHaveTextContent('已导出');
+
+        await act(async () => rejectWrite(new Error('Clipboard permission denied')));
+        expect(await screen.findByText('Markdown 导出失败，请重试')).toBeVisible();
+        expect(button).toBeEnabled();
+        expect(button).not.toHaveTextContent('已导出');
+        fireEvent.click(button);
+        expect(await screen.findByText('已复制 Markdown')).toBeInTheDocument();
+      } finally {
+        URL.createObjectURL = originalCreateObjectURL;
       }
     });
 

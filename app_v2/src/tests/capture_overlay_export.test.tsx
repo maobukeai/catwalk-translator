@@ -68,11 +68,16 @@ async function open(options: { failSvg?: boolean; emptySource?: boolean; secondB
   (window as any).__TAURI_INTERNALS__ = {};
   const { container } = render(<CaptureOverlay isOpen onClose={() => {}} />);
   const root = container.querySelector<HTMLElement>('.fixed.inset-0')!;
-  await waitFor(() => expect(root.style.cursor).toBe('crosshair'));
+  // The idle overlay also displays a crosshair. Wait for the selection
+  // mask, which appears after the mock screenshot and overlay opening.
+  await waitFor(() => expect(root.querySelector('#spotlight-selection-mask')).toBeInTheDocument());
+  const selectionWidth = options.selectionWidth ?? 300;
   fireEvent.mouseDown(root, { clientX: 100, clientY: 100, button: 0 });
-  fireEvent.mouseMove(root, { clientX: 100 + (options.selectionWidth ?? 300), clientY: 200 });
+  fireEvent.mouseMove(root, { clientX: 100 + selectionWidth, clientY: 200 });
   fireEvent.mouseUp(root);
-  fireEvent.keyDown(window, { key: 'Enter', code: 'Enter' });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cmd_region_ocr_layout', expect.objectContaining({
+    selection: { x: 100, y: 100, width: selectionWidth, height: 100 },
+  })));
   const text = await screen.findByText('实际译文');
   return { card: text.closest('.overlay-block') as HTMLElement, invoke, sources, ctx, container };
 }

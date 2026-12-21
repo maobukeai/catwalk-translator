@@ -1,5 +1,8 @@
 pub use crate::models::PhysicalRect;
+use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
+
+pub(crate) const DESKTOP_LAYOUT_CHANGED: &str = "显示器布局已变化，请重新截图";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,26 +115,114 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 
 // ─── Global in-memory storage for latest desktop screenshot ───────────────────
 
-pub type CaptureData = (Vec<u8>, u32, u32, f64);
+#[derive(Clone)]
+pub struct CaptureData {
+    pub bmp: Arc<Vec<u8>>,
+    pub desktop: PhysicalRect,
+    pub scale_factor: f64,
+    pub target_hwnd: isize,
+}
 
-static LATEST_CAPTURE: std::sync::Mutex<Option<CaptureData>> =
-    std::sync::Mutex::new(None);
+struct CaptureStore {
+    generation: u64,
+    frame: Option<CaptureData>,
+}
 
-pub fn set_latest_capture(data: Vec<u8>, width: u32, height: u32, scale_factor: f64) {
-    if let Ok(mut lock) = LATEST_CAPTURE.lock() {
-        *lock = Some((data, width, height, scale_factor));
+static LATEST_CAPTURE: Mutex<CaptureStore> = Mutex::new(CaptureStore {
+    generation: 0,
+    frame: None,
+});
+
+pub fn get_latest_capture() -> Option<CaptureData> {
+    LATEST_CAPTURE.lock().ok()?.frame.clone()
+}
+
+/// 关闭截图覆盖层时立即释放静态整屏 32bpp BMP 缓存（4K/多屏可达 30~66MB），
+/// 同时递增 generation 防止任何过期的 watch/patch 写入旧帧。
+pub fn clear_latest_capture() {
+    if let Ok(mut store) = LATEST_CAPTURE.lock() {
+        store.generation = store.generation.wrapping_add(1);
+        store.frame = None;
     }
 }
 
-pub fn get_latest_capture() -> Option<CaptureData> {
-    LATEST_CAPTURE.lock().ok()?.clone()
+#[cfg(any(target_os = "windows", test))]
+impl CaptureStore {
+    fn patch_region(
+        &mut self,
+        generation: u64,
+        rect: PhysicalRect,
+        region_bmp: &[u8],
+    ) -> Result<CaptureData, String> {
+        if generation != self.generation {
+            return Err("Desktop capture changed during region refresh".into());
+        }
+        let frame = self.frame.as_mut().ok_or("No desktop capture available in memory")?;
+        let x = rect.x.max(0) as usize;
+        let y = rect.y.max(0) as usize;
+        let width = frame.desktop.width as usize;
+        let height = frame.desktop.height as usize;
+        let copy_width = rect.width as usize;
+        let copy_height = rect.height as usize;
+        const BMP_HEADER: usize = 54;
+        const PIXEL_BYTES: usize = 4;
+        if rect.x < 0
+            || rect.y < 0
+            || copy_width == 0
+            || copy_height == 0
+            || x + copy_width > width
+            || y + copy_height > height
+            || frame.bmp.len() < BMP_HEADER + width * height * PIXEL_BYTES
+            || region_bmp.len() < BMP_HEADER + copy_width * copy_height * PIXEL_BYTES
+        {
+            return Err("Invalid desktop capture region".into());
+        }
+
+        // Existing OCR/export readers keep their snapshot. With no active
+        // reader, the region is written directly into the same backing buffer.
+        let full_bmp = Arc::make_mut(&mut frame.bmp);
+        let row_bytes = copy_width * PIXEL_BYTES;
+        for (row, pixels) in region_bmp[BMP_HEADER..]
+            .chunks_exact(row_bytes)
+            .take(copy_height)
+            .enumerate()
+        {
+            let start = BMP_HEADER + ((y + row) * width + x) * PIXEL_BYTES;
+            full_bmp[start..start + row_bytes].copy_from_slice(pixels);
+        }
+        Ok(frame.clone())
+    }
 }
 
 // ─── Windows Native Implementation ────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+pub(crate) fn current_desktop_bounds() -> Option<PhysicalRect> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    let (x, y, width, height) = unsafe {
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if width > 0 && height > 0 {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), width, height)
+        } else {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        }
+    };
+    (width > 0 && height > 0).then_some(PhysicalRect {
+        x, y, width: width as u32, height: height as u32,
+    })
+}
+
+#[cfg(target_os = "windows")]
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
-pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
+pub fn capture_desktop_payload(
+    target_hwnd: isize,
+    expected_desktop: Option<PhysicalRect>,
+) -> Result<ScreenCapturePayload, String> {
     type HDC = *mut std::ffi::c_void;
     type HBITMAP = *mut std::ffi::c_void;
     type HGDIOBJ = *mut std::ffi::c_void;
@@ -159,13 +250,6 @@ pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
         bmi_colors: [u32; 1],
     }
 
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-    const SM_XVIRTUALSCREEN: i32 = 76;
-    const SM_YVIRTUALSCREEN: i32 = 77;
-    const SM_CXVIRTUALSCREEN: i32 = 78;
-    const SM_CYVIRTUALSCREEN: i32 = 79;
-
     const SRCCOPY: u32 = 0x00CC0020;
     const CAPTUREBLT: u32 = 0x40000000;
     const DIB_RGB_COLORS: u32 = 0;
@@ -174,7 +258,6 @@ pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
 
     #[link(name = "user32")]
     extern "system" {
-        fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(h_wnd: HWND) -> HDC;
         fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> i32;
     }
@@ -209,24 +292,16 @@ pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
         fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     }
 
+    let desktop = current_desktop_bounds().ok_or("Failed to query screen metrics")?;
+    if expected_desktop.is_some_and(|expected| expected != desktop) {
+        return Err(DESKTOP_LAYOUT_CHANGED.into());
+    }
+    let PhysicalRect { x: vx, y: vy, width: w, height: h } = desktop;
+    let (width, height) = (w as i32, h as i32);
     unsafe {
         let screen_dc = GetDC(std::ptr::null_mut());
         if screen_dc.is_null() {
             return Err("GetDC failed".to_string());
-        }
-
-        // Query virtual screen metrics to cover multi-monitor setups
-        let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let mut width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let mut height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-        // Fallback to primary screen metrics if virtual screen is unavailable
-        if width <= 0 || height <= 0 {
-            vx = 0;
-            vy = 0;
-            width = GetSystemMetrics(SM_CXSCREEN);
-            height = GetSystemMetrics(SM_CYSCREEN);
         }
 
         // Prefer the DPI of the virtual-desktop origin monitor (where the
@@ -248,14 +323,6 @@ pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
         };
         let dpi = GetDeviceCaps(screen_dc, LOGPIXELSX);
         let scale_factor = origin_dpi_scale.unwrap_or_else(|| (dpi as f64) / 96.0);
-
-        if width <= 0 || height <= 0 {
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            return Err("Failed to query screen metrics".to_string());
-        }
-
-        let w = width as u32;
-        let h = height as u32;
 
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
@@ -351,10 +418,14 @@ pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
         DeleteDC(mem_dc);
         ReleaseDC(std::ptr::null_mut(), screen_dc);
 
-        // Store raw BMP data (including header) globally with scale factor.
-        // 不再编码 base64 data URL：唯一 IPC 消费方 cmd_begin_capture 会把它置空，
-        // 而整屏 BMP 的 base64 编码每次热键要多花几十 ms 与 ~11MB 临时字符串。
-        set_latest_capture(bmp_data, w, h, scale_factor);
+        if current_desktop_bounds() != Some(desktop) {
+            return Err(DESKTOP_LAYOUT_CHANGED.into());
+        }
+        // Keep the exact origin and foreground window used for these pixels
+        // together with the bitmap, including for in-flight OCR readers.
+        let mut store = LATEST_CAPTURE.lock().map_err(|error| error.to_string())?;
+        store.generation += 1;
+        store.frame = Some(CaptureData { bmp: Arc::new(bmp_data), desktop, scale_factor, target_hwnd });
 
         Ok(ScreenCapturePayload {
             data_url: String::new(),
@@ -568,16 +639,40 @@ pub fn capture_region_bmp(rect: PhysicalRect) -> Result<(Vec<u8>, u32, u32, f64)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_desktop_payload() -> Result<ScreenCapturePayload, String> {
+pub fn capture_desktop_payload(
+    _target_hwnd: isize,
+    _expected_desktop: Option<PhysicalRect>,
+) -> Result<ScreenCapturePayload, String> {
     Err("Screen capture only supported on Windows".to_string())
 }
 
-/// Dimensions + scale of the stored full-desktop BMP (without cloning pixels).
-pub fn latest_capture_dims() -> Option<(u32, u32, f64)> {
-    LATEST_CAPTURE
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|c| (c.1, c.2, c.3)))
+/// Geometry and identity of the stored full-desktop BMP, without a pixel snapshot.
+pub fn latest_capture_info() -> Option<(PhysicalRect, f64, u64)> {
+    let capture = LATEST_CAPTURE.lock().ok()?;
+    let frame = capture.frame.as_ref()?;
+    Some((frame.desktop, frame.scale_factor, capture.generation))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn watch_screen_rect(
+    desktop: PhysicalRect,
+    live_desktop: Option<PhysicalRect>,
+    local: PhysicalRect,
+) -> Result<PhysicalRect, String> {
+    if live_desktop != Some(desktop) {
+        return Err(DESKTOP_LAYOUT_CHANGED.into());
+    }
+    if local.x < 0 || local.y < 0 || local.width == 0 || local.height == 0
+        || i64::from(local.x) + i64::from(local.width) > i64::from(desktop.width)
+        || i64::from(local.y) + i64::from(local.height) > i64::from(desktop.height)
+    {
+        return Err("Invalid desktop capture region".into());
+    }
+    Ok(PhysicalRect {
+        x: desktop.x.checked_add(local.x).ok_or("Invalid desktop capture region")?,
+        y: desktop.y.checked_add(local.y).ok_or("Invalid desktop capture region")?,
+        ..local
+    })
 }
 
 /// Region-watch support: re-read a physical rect of the LIVE screen into the
@@ -588,107 +683,188 @@ pub fn latest_capture_dims() -> Option<(u32, u32, f64)> {
 /// the duration of one BitBlt so we never capture our own translated cards.
 /// If anything fails the caller can fall back to the legacy refresh path.
 #[cfg(target_os = "windows")]
-pub fn refresh_capture_region_quietly(hwnd_raw: isize, rect: PhysicalRect) -> Result<(), String> {
-    use windows::Win32::Foundation::{COLORREF, HWND};
+pub fn refresh_capture_region_quietly(
+    hwnd_raw: isize,
+    rect: PhysicalRect,
+    generation: u64,
+) -> Result<(CaptureData, Vec<u8>), String> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, COLORREF, ERROR_SUCCESS, HWND};
+    use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
-        WS_EX_LAYERED,
+        GetLayeredWindowAttributes, GetWindowLongPtrW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
     };
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmFlush() -> i32;
+    let (desktop, _, current_generation) = latest_capture_info().ok_or("No desktop capture available in memory")?;
+    if generation != current_generation {
+        return Err("Desktop capture changed during region refresh".into());
     }
-
+    let screen_rect = watch_screen_rect(desktop, current_desktop_bounds(), rect)?;
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-    unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let had_layered = (ex_style & WS_EX_LAYERED.0 as isize) != 0;
-        if !had_layered {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
-        }
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        // Give the compositor a frame or two to apply the alpha before BitBlt
-        let _ = DwmFlush();
-        let _ = DwmFlush();
-
-        let result = (|| -> Result<(), String> {
-            #[link(name = "user32")]
-            extern "system" {
-                fn GetSystemMetrics(n_index: i32) -> i32;
+    let (region_bmp, _, _, _) = unsafe {
+        let check_style = |value: isize, operation: &str| {
+            let error = GetLastError();
+            if value == 0 && error != ERROR_SUCCESS {
+                Err(format!("{operation}: Win32 error {}", error.0))
+            } else {
+                Ok(value)
             }
-            const SM_XVIRTUALSCREEN: i32 = 76;
-            const SM_YVIRTUALSCREEN: i32 = 77;
-            const SM_CXVIRTUALSCREEN: i32 = 78;
-            const SM_CYVIRTUALSCREEN: i32 = 79;
+        };
+        let read_style = || {
+            SetLastError(ERROR_SUCCESS);
+            check_style(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), "Read overlay window style")
+        };
+        let write_style = |style| {
+            SetLastError(ERROR_SUCCESS);
+            check_style(SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style), "Set overlay window style").map(|_| ())
+        };
+        let style = read_style()?;
+        let layered_bit = WS_EX_LAYERED.0 as isize;
+        let original_layer = if style & layered_bit != 0 {
+            let mut color_key = COLORREF(0);
+            let mut alpha = 0;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            // A window managed through UpdateLayeredWindow can have no
+            // readable attributes. Leave it untouched and use the fallback.
+            GetLayeredWindowAttributes(hwnd, Some(&mut color_key), Some(&mut alpha), Some(&mut flags))
+                .map_err(|error| format!("Read original overlay transparency: {error}"))?;
+            Some((color_key, alpha, flags))
+        } else {
+            write_style(style | layered_bit)?;
+            None
+        };
 
-            let (vx, vy) = {
-                let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                if width <= 0 || height <= 0 {
-                    vx = 0;
-                    vy = 0;
-                }
-                (vx, vy)
-            };
-
-            let (mut full_bmp, bmp_w, bmp_h, stored_scale) = get_latest_capture()
-                .ok_or_else(|| "No desktop capture available in memory".to_string())?;
-
-            // Clamp rect to [0, bmp_w) x [0, bmp_h) BEFORE mapping back to screen coords
-            // so negative rect.x/y never shift screen_rect vs copy_w.
-            let rx = (rect.x.max(0) as u32).min(bmp_w);
-            let ry = (rect.y.max(0) as u32).min(bmp_h);
-            let clamped_w = rect.width.min(bmp_w.saturating_sub(rx));
-            let clamped_h = rect.height.min(bmp_h.saturating_sub(ry));
-            if clamped_w == 0 || clamped_h == 0 {
-                return Ok(());
+        let result = (|| {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)
+                .map_err(|error| format!("Hide overlay for region capture: {error}"))?;
+            // Let the compositor apply the transparency before reading pixels.
+            for _ in 0..2 {
+                DwmFlush().map_err(|error| format!("Flush hidden overlay: {error}"))?;
             }
-
-            // rect 传入的是相对于截屏 BMP 的局部坐标，转换为桌面屏幕物理绝对坐标
-            let screen_rect = PhysicalRect {
-                x: (rx as i32) + vx,
-                y: (ry as i32) + vy,
-                width: clamped_w,
-                height: clamped_h,
-            };
-
-            let (region_bmp, rw, rh, _sf) = capture_region_bmp(screen_rect)?;
-            let copy_w = rw.min(bmp_w.saturating_sub(rx));
-
-            // Patch rows in place — both BMPs are top-down 32bpp with a 54-byte header
-            for row in 0..rh {
-                if ry + row >= bmp_h {
-                    break;
-                }
-                let src_start = 54usize + ((row * rw) as usize) * 4;
-                let src_end = src_start + (copy_w as usize) * 4;
-                let dst_start =
-                    54usize + ((((ry + row) * bmp_w) + rx) as usize) * 4;
-                let dst_end = dst_start + (copy_w as usize) * 4;
-                if src_end <= region_bmp.len() && dst_end <= full_bmp.len() {
-                    full_bmp[dst_start..dst_end].copy_from_slice(&region_bmp[src_start..src_end]);
-                }
-            }
-
-            set_latest_capture(full_bmp, bmp_w, bmp_h, stored_scale);
-            Ok(())
+            capture_region_bmp(screen_rect)
         })();
 
-        // Restore visibility no matter what happened above
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        if !had_layered {
-            let s2 = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s2 & !(WS_EX_LAYERED.0 as isize));
-        }
-        let _ = DwmFlush();
-        result
+        // Restore before propagating a hide, compositor, or capture error.
+        let restored = if let Some((color_key, alpha, flags)) = original_layer {
+            SetLayeredWindowAttributes(hwnd, color_key, alpha, flags)
+                .map_err(|error| format!("Restore overlay transparency: {error}"))
+        } else {
+            let restored = read_style().and_then(|current| write_style(current & !layered_bit));
+            if restored.is_err() {
+                // If the temporary style could not be removed, try to at
+                // least make the originally non-layered window visible.
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+            restored
+        };
+        let flushed = DwmFlush().map_err(|error| format!("Flush restored overlay: {error}"));
+        restored?;
+        flushed?;
+        result?
+    };
+    if current_desktop_bounds() != Some(desktop) {
+        return Err(DESKTOP_LAYOUT_CHANGED.into());
     }
+
+    let frame = LATEST_CAPTURE.lock()
+        .map_err(|e| e.to_string())?
+        .patch_region(generation, rect, &region_bmp)?;
+    Ok((frame, region_bmp))
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn refresh_capture_region_quietly(_hwnd_raw: isize, _rect: PhysicalRect) -> Result<(), String> {
-    Err("Quiet region refresh only supported on Windows".to_string())
+#[cfg(test)]
+mod capture_store_tests {
+    use super::*;
+
+    fn desktop() -> CaptureStore {
+        CaptureStore {
+            generation: 3,
+            frame: Some(CaptureData {
+                bmp: Arc::new(vec![0; 54 + 4 * 3 * 4]),
+                desktop: PhysicalRect { x: -4, y: 0, width: 4, height: 3 },
+                scale_factor: 1.25,
+                target_hwnd: 17,
+            }),
+        }
+    }
+
+    #[test]
+    fn region_patch_reuses_the_buffer_and_preserves_active_readers() {
+        let mut desktop = desktop();
+        let start_address = desktop.frame.as_ref().unwrap().bmp.as_ptr();
+        let rect = PhysicalRect { x: 1, y: 1, width: 2, height: 2 };
+        let mut region = vec![0; 54 + 2 * 2 * 4];
+        region[54..62].fill(7);
+        region[62..70].fill(9);
+
+        let old_frame = desktop.patch_region(3, rect, &region).unwrap();
+        assert_eq!(old_frame.bmp.as_ptr(), start_address);
+        assert_eq!(&old_frame.bmp[70..86], &[0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0, 0, 0]);
+        assert_eq!(&old_frame.bmp[86..102], &[0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0]);
+
+        region[54..].fill(5);
+        let new_frame = desktop.patch_region(3, rect, &region).unwrap();
+        assert!(!Arc::ptr_eq(&old_frame.bmp, &new_frame.bmp));
+        assert_eq!(&old_frame.bmp[74..82], &[7; 8]);
+        assert_eq!(&new_frame.bmp[74..82], &[5; 8]);
+        assert_eq!(new_frame.desktop, old_frame.desktop);
+        assert_eq!(new_frame.scale_factor, 1.25);
+        assert_eq!(new_frame.target_hwnd, 17);
+    }
+
+    #[test]
+    fn stale_or_truncated_region_cannot_mutate_the_desktop() {
+        let mut desktop = desktop();
+        let rect = PhysicalRect { x: 1, y: 1, width: 2, height: 2 };
+        let region = vec![5; 54 + 2 * 2 * 4];
+
+        assert!(desktop.patch_region(2, rect, &region).is_err());
+        assert!(desktop.patch_region(3, rect, &region[..region.len() - 1]).is_err());
+        assert!(desktop.frame.unwrap().bmp.iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn watch_rect_uses_the_captured_virtual_origin_and_rejects_changed_bounds() {
+        let captured = PhysicalRect { x: -2560, y: -1440, width: 4480, height: 2520 };
+        let local = PhysicalRect { x: 2500, y: 1430, width: 140, height: 50 };
+        assert_eq!(watch_screen_rect(captured, Some(captured), local).unwrap(), PhysicalRect {
+            x: -60, y: -10, width: 140, height: 50,
+        });
+
+        let shifted = PhysicalRect { x: -1920, ..captured };
+        let resized = PhysicalRect { height: 2400, ..captured };
+        assert!(watch_screen_rect(captured, Some(shifted), local).is_err());
+        assert!(watch_screen_rect(captured, Some(resized), local).is_err());
+        assert!(watch_screen_rect(captured, None, local).is_err());
+    }
+
+    #[test]
+    fn clear_latest_capture_releases_frame_and_advances_generation() {
+        let prev_gen = {
+            let mut store = LATEST_CAPTURE.lock().unwrap();
+            let g = store.generation.wrapping_add(1);
+            store.generation = g;
+            store.frame = Some(CaptureData {
+                bmp: Arc::new(vec![1; 128]),
+                desktop: PhysicalRect { x: 0, y: 0, width: 4, height: 4 },
+                scale_factor: 1.0,
+                target_hwnd: 0,
+            });
+            g
+        };
+        assert!(get_latest_capture().is_some());
+        clear_latest_capture();
+        assert!(get_latest_capture().is_none());
+        let after_gen = LATEST_CAPTURE.lock().unwrap().generation;
+        assert_eq!(after_gen, prev_gen.wrapping_add(1));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn fallback_capture_rejects_a_displaced_desktop_before_reading_pixels() {
+        let Some(desktop) = current_desktop_bounds() else { return };
+        let displaced = PhysicalRect { x: desktop.x ^ 1, ..desktop };
+        let result = capture_desktop_payload(0, Some(displaced));
+        assert_eq!(result.unwrap_err(), DESKTOP_LAYOUT_CHANGED);
+    }
 }

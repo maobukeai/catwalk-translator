@@ -10,51 +10,46 @@ function wrapText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
-  maxLines = Infinity
+  maxLines: number
 ): string[] {
   const lines: string[] = [];
-  const paragraphs = (text || ' ').split(/\r?\n/);
+  const paragraphs = (text || ' ').split(/\r\n?|\n/);
+  const appendLine = (line: string) => {
+    lines.push(line.trimEnd());
+    return lines.length < maxLines;
+  };
 
   for (const para of paragraphs) {
-    if (lines.length >= maxLines) break;
-    if (!para) {
-      lines.push('');
-      continue;
-    }
-    const tokens = para.match(/[A-Za-z0-9_.,:;!?'")\]-]+|\s+|[^\sA-Za-z0-9_.,:;!?'")\]-]/g) || [para];
+    const firstLine = lines.length;
+    const tokens = para.match(/[A-Za-z0-9_.,:;!?'")\]-]+|\s+|[^\sA-Za-z0-9_.,:;!?'")\]-]/gu) || [];
     let current = '';
 
     for (const token of tokens) {
-      if (lines.length >= maxLines) break;
-      const test = current + token;
-      if (ctx.measureText(test).width > maxWidth && current) {
-        lines.push(current.trimEnd());
-        const nextTok = /^\s+$/.test(token) ? '' : token;
-        if (nextTok && ctx.measureText(nextTok).width > maxWidth) {
-          let sub = '';
-          for (const ch of nextTok) {
-            if (ctx.measureText(sub + ch).width > maxWidth && sub) {
-              lines.push(sub);
-              if (lines.length >= maxLines) break;
-              sub = ch;
-            } else {
-              sub += ch;
-            }
-          }
-          current = sub;
+      const candidate = current + token;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+        continue;
+      }
+      if (current.trimEnd() && !appendLine(current)) return lines;
+      current = '';
+      if (/^\s+$/.test(token)) continue;
+      if (ctx.measureText(token).width <= maxWidth) {
+        current = token;
+        continue;
+      }
+      for (const character of token) {
+        if (current && ctx.measureText(current + character).width > maxWidth) {
+          if (!appendLine(current)) return lines;
+          current = character;
         } else {
-          current = nextTok;
+          current += character;
         }
-      } else {
-        current = test;
       }
     }
 
-    if (current && lines.length < maxLines) {
-      lines.push(current.trimEnd());
-    }
+    if ((current.trimEnd() || lines.length === firstLine) && !appendLine(current)) break;
   }
-  return lines.length ? lines : [''];
+  return lines;
 }
 
 /**
@@ -75,35 +70,60 @@ export async function exportTranslationImage(opts: {
   const W = 760;
   const PAD = 32;
   const MAX_CANVAS_H = 6000;
-  const CONTENT_W = W - PAD * 2 - 10; // 10 = 侧栏缩进
+  const LINE_INDENT = 12;
+  const CONTENT_W = W - PAD * 2 - LINE_INDENT;
   const ORIG_FONT = '13px "Segoe UI", "Microsoft YaHei", sans-serif';
   const TRANS_FONT = '600 15px "Segoe UI", "Microsoft YaHei", sans-serif';
   const TITLE_FONT = '700 16px "Segoe UI", "Microsoft YaHei", sans-serif';
+  const ORIG_LINE_H = 19;
+  const TRANS_LINE_H = 23;
+  const ROW_GAP = 18;
+  const HEADER_H = 56;
+  const OMISSION_NOTE_H = 24;
+  const contentLimit = MAX_CANVAS_H - HEADER_H - PAD;
 
   // 预排版：保留全部换行与英文按词折行，若超出画布安全上限则显式提示剩余段数
   type Row = { orig: string[]; trans: string[] };
   const rows: Row[] = [];
-  const headerH = 56;
   let contentH = 0;
-  let omittedCount = 0;
+  let omissionNote = '';
 
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+  for (const [index, line] of lines.entries()) {
+    // One line past the available height is enough to detect overflow.
     ctx.font = ORIG_FONT;
-    const orig = wrapText(ctx, l.original || ' ', CONTENT_W);
+    let orig = wrapText(ctx, line.original, CONTENT_W, Math.floor(contentLimit / ORIG_LINE_H) + 1);
     ctx.font = TRANS_FONT;
-    const trans = wrapText(ctx, l.translated || ' ', CONTENT_W);
-    const needed = orig.length * 19 + trans.length * 23 + 18;
-    if (headerH + contentH + needed + PAD + 28 > MAX_CANVAS_H && rows.length > 0) {
-      omittedCount = lines.length - i;
-      break;
+    let trans = wrapText(ctx, line.translated, CONTENT_W, Math.floor(contentLimit / TRANS_LINE_H) + 1);
+    const origHeight = orig.length * ORIG_LINE_H;
+    const transHeight = trans.length * TRANS_LINE_H;
+    // A following bilingual row always needs more room than the omission note.
+    // The final row can use the full height if it fits without a note.
+    const limit = index === lines.length - 1 ? contentLimit : contentLimit - OMISSION_NOTE_H;
+    if (contentH + origHeight + transHeight + ROW_GAP > limit) {
+      if (rows.length > 0) {
+        omissionNote = `… 其余 ${lines.length - index} 段超出单张长图高度上限`;
+        break;
+      }
+      // Keep a short side intact and share the available space when both are long.
+      const textBudget = contentLimit - OMISSION_NOTE_H - ROW_GAP;
+      const originalBudget = Math.min(origHeight, Math.max(textBudget / 2, textBudget - transHeight));
+      const originalLimit = Math.floor(originalBudget / ORIG_LINE_H);
+      const translationLimit = Math.floor((textBudget - originalLimit * ORIG_LINE_H) / TRANS_LINE_H);
+      const clippedSides = [
+        orig.length > originalLimit ? '原文' : '',
+        trans.length > translationLimit ? '译文' : '',
+      ].filter(Boolean).join('和');
+      const rest = lines.length > 1 ? `，其余 ${lines.length - 1} 段未显示` : '';
+      omissionNote = `… 首段${clippedSides}仅显示部分内容${rest}（已达单张长图高度上限）`;
+      orig = orig.slice(0, originalLimit);
+      trans = trans.slice(0, translationLimit);
     }
     rows.push({ orig, trans });
-    contentH += needed;
+    contentH += orig.length * ORIG_LINE_H + trans.length * TRANS_LINE_H + ROW_GAP;
+    if (omissionNote) break;
   }
 
-  const footerNoteH = omittedCount > 0 ? 24 : 0;
-  const H = Math.min(MAX_CANVAS_H, Math.max(220, headerH + contentH + footerNoteH + PAD));
+  const H = Math.max(220, HEADER_H + contentH + (omissionNote ? OMISSION_NOTE_H : 0) + PAD);
 
   // 2x 高清渲染
   canvas.width = W * 2;
@@ -121,7 +141,7 @@ export async function exportTranslationImage(opts: {
   ctx.fillRect(0, 0, W, 4);
   // 侧栏
   ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
-  roundRect(ctx, PAD, headerH - 8, 3, H - headerH - PAD + 8, 2);
+  roundRect(ctx, PAD, HEADER_H - 8, 3, H - HEADER_H - PAD + 8, 2);
   ctx.fill();
 
   // 标题
@@ -136,27 +156,27 @@ export async function exportTranslationImage(opts: {
   ctx.textAlign = 'left';
 
   // 内容行
-  let y = headerH;
+  let y = HEADER_H;
   for (const r of rows) {
     ctx.font = ORIG_FONT;
     ctx.fillStyle = '#71717a';
     for (const line of r.orig) {
-      ctx.fillText(line, PAD + 12, y);
-      y += 19;
+      ctx.fillText(line, PAD + LINE_INDENT, y);
+      y += ORIG_LINE_H;
     }
     ctx.font = TRANS_FONT;
     ctx.fillStyle = '#fafafa';
     for (const line of r.trans) {
-      ctx.fillText(line, PAD + 12, y);
-      y += 23;
+      ctx.fillText(line, PAD + LINE_INDENT, y);
+      y += TRANS_LINE_H;
     }
-    y += 18;
+    y += ROW_GAP;
   }
 
-  if (omittedCount > 0) {
+  if (omissionNote) {
     ctx.fillStyle = '#a1a1aa';
     ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
-    ctx.fillText(`… 其余 ${omittedCount} 段略（超出单张长图 6000px 上限）`, PAD + 12, y);
+    ctx.fillText(omissionNote, PAD + LINE_INDENT, y, CONTENT_W);
   }
 
   // 底部水印

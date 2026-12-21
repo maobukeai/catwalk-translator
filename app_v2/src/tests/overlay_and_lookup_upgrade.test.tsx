@@ -8,8 +8,10 @@ import { createMockIpcHarness, getActiveHarness } from './harness/tauriIpcMock';
 import type { HistoryItem, OverlayResult, PinPayload } from '../services/types';
 
 const eventListeners = vi.hoisted(() => new Map<string, (ev: { payload: any }) => void>());
+const emitTo = vi.hoisted(() => vi.fn<(target: string, event: string, payload: unknown) => Promise<void>>());
 
 vi.mock('@tauri-apps/api/event', () => ({
+  emitTo,
   listen: vi.fn(async (eventName: string, cb: (ev: { payload: any }) => void) => {
     eventListeners.set(eventName, cb);
     return () => {
@@ -79,6 +81,7 @@ describe('Overlay inline text annotation, LookupPopup star/pin & ClipboardToast 
 
   beforeEach(() => {
     eventListeners.clear();
+    emitTo.mockReset().mockResolvedValue(undefined);
     useSettingsStore.setState({
       settings: {
         ...useSettingsStore.getState().settings,
@@ -110,6 +113,7 @@ describe('Overlay inline text annotation, LookupPopup star/pin & ClipboardToast 
       await screen.findByText(/猫步划词/);
 
       const stage = getStage();
+      await waitFor(() => expect(stage.querySelector('#spotlight-selection-mask')).toBeInTheDocument());
       fireEvent.mouseDown(stage, { clientX: 100, clientY: 100, button: 0 });
       fireEvent.mouseMove(stage, { clientX: 400, clientY: 200 });
       fireEvent.mouseUp(stage);
@@ -236,7 +240,7 @@ describe('Overlay inline text annotation, LookupPopup star/pin & ClipboardToast 
 
   // ── 2. LookupPopup 收藏生词 & 固定为桌面贴图 ──────────────────────────────────
   describe('LookupPopup favorite & pin actions', () => {
-    function wireLookupIpc(initialPayload: LookupPayload, initialHistory: HistoryItem[] = []) {
+    function wireLookupIpc(initialPayload: LookupPayload, initialHistory: HistoryItem[] = [], waitForPin?: () => Promise<void>) {
       createMockIpcHarness();
       const history: HistoryItem[] = [...initialHistory];
       const openedPins: PinPayload[] = [];
@@ -264,6 +268,7 @@ describe('Overlay inline text annotation, LookupPopup star/pin & ClipboardToast 
         }
         if (cmd === 'cmd_open_pin') {
           openedPins.push(args.payload);
+          await waitForPin?.();
           return undefined;
         }
         return undefined;
@@ -271,6 +276,53 @@ describe('Overlay inline text annotation, LookupPopup star/pin & ClipboardToast 
       (window as any).__TAURI_INTERNALS__ = {};
       return { history, openedPins, getHiddenCount: () => hiddenCount };
     }
+
+    const handoffPayload: LookupPayload = {
+      kind: 'selection', text: '  Fresnel reflection  ', translation: '菲涅尔反射', tsMs: 1010,
+    };
+
+    it('delivers selected text to the native main WebView and retries a failed handoff', async () => {
+      const { getHiddenCount } = wireLookupIpc(handoffPayload);
+      const localEvent = vi.fn();
+      window.addEventListener('catwalk:open-in-translator', localEvent);
+      emitTo.mockRejectedValueOnce(new Error('unavailable'));
+      try {
+        render(<LookupPopupApp />);
+        const open = await screen.findByTestId('lookup-open-main-btn');
+        fireEvent.click(open);
+        expect(await screen.findByRole('alert')).toHaveTextContent('发送到主窗口失败，请重试');
+        expect(getHiddenCount()).toBe(0);
+        expect(open).toBeEnabled();
+        fireEvent.click(open);
+        await waitFor(() => expect(getHiddenCount()).toBe(1));
+        expect(emitTo).toHaveBeenNthCalledWith(1, 'main', 'catwalk:open-in-translator', { text: 'Fresnel reflection' });
+        expect(emitTo).toHaveBeenNthCalledWith(2, 'main', 'catwalk:open-in-translator', { text: 'Fresnel reflection' });
+        expect(localEvent).not.toHaveBeenCalled();
+      } finally {
+        window.removeEventListener('catwalk:open-in-translator', localEvent);
+      }
+    });
+
+    it.each(['lookup-open-main-btn', 'lookup-pin-btn'])('keeps a newer popup open after an older %s completes', async (action) => {
+      let finish!: () => void;
+      const deferred = new Promise<void>((resolve) => { finish = resolve; });
+      if (action === 'lookup-open-main-btn') emitTo.mockReturnValueOnce(deferred);
+      const { getHiddenCount, openedPins } = wireLookupIpc(handoffPayload, [], () => deferred);
+      render(<LookupPopupApp />);
+      fireEvent.click(await screen.findByTestId(action));
+      await waitFor(() => {
+        if (action === 'lookup-open-main-btn') expect(emitTo).toHaveBeenCalledTimes(1);
+        else expect(openedPins).toHaveLength(1);
+      });
+
+      act(() => eventListeners.get('lookup-updated')!({
+        payload: { kind: 'selection', text: 'Normal Map', translation: '法线贴图', tsMs: 1011 },
+      }));
+      expect(await screen.findByText('法线贴图')).toBeInTheDocument();
+      await act(async () => finish());
+      expect(getHiddenCount()).toBe(0);
+      expect(screen.getByTestId(action)).toBeEnabled();
+    });
 
     it('adds new word to vocabulary, toggles existing word, and resets star when payload updates', async () => {
       const payload1: LookupPayload = {

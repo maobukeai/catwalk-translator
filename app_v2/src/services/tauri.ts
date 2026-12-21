@@ -29,9 +29,9 @@ const MOCK_STORAGE_KEY = 'cg_translator_settings_v2';
 
 /// Trigger backend-driven screen capture:
 /// Rust hides the window, waits 150ms, takes GDI screenshot, stores BMP globally, returns payload
-export async function cmdBeginCapture(): Promise<import('./types').ScreenCapturePayload> {
+export async function cmdBeginCapture(keepWatchDesktop?: boolean): Promise<import('./types').ScreenCapturePayload> {
   if (isTauri()) {
-    return await invoke<import('./types').ScreenCapturePayload>('cmd_begin_capture');
+    return await invoke<import('./types').ScreenCapturePayload>('cmd_begin_capture', keepWatchDesktop ? { keepWatchDesktop } : undefined);
   }
   return {
     dataUrl: '',
@@ -2035,26 +2035,22 @@ export async function cmdClearHistory(): Promise<void> {
   localStorage.setItem(MOCK_HISTORY_KEY, '[]');
 }
 
-/// Save a translation entry into history, de-duplicating by original text.
+/// Save history by original text. A manual favorite always wins, while automatic
+/// favorites are evaluated only when the caller opts in.
 export async function saveTranslationHistory(
   original: string,
   translated: string,
   sourceTier: string,
-  forceFavorite?: boolean
+  favorite: boolean | 'auto' = false
 ): Promise<void> {
   const text = original.trim();
   if (!text || !translated.trim()) return;
   const historyList = await cmdGetHistory();
   const existing = historyList.find((i) => i.original === text);
 
-  // 智能甄选判定是否自动加星标收藏（支持显式指定，或自动评估优质专业词汇）
-  let isFavorite = false;
-  if (typeof forceFavorite === 'boolean') {
-    isFavorite = forceFavorite;
-  } else {
-    const evaluation = evaluateTranslationQuality(text, translated, sourceTier);
-    isFavorite = evaluation.isQuality;
-  }
+  const isFavorite = favorite === 'auto'
+    ? evaluateTranslationQuality(text, translated, sourceTier).isQuality
+    : favorite;
 
   // 若已存在且未收藏，而新传入判定为优质词汇，更新为收藏状态
   if (existing) {

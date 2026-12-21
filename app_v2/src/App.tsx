@@ -2,7 +2,6 @@ import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react"
 import { TitleBar } from "./components/TitleBar";
 import { Dock, type AppTab } from "./components/Dock";
 import { DualPaneTranslator } from "./components/MainWindow/DualPaneTranslator";
-import { SettingsDashboard } from "./components/Settings/SettingsDashboard";
 import { CaptureOverlay } from "./components/Overlay/CaptureOverlay";
 import { CheatSheetModal } from "./components/Overlay/CheatSheetModal";
 import { SpotlightModal } from "./components/SpotlightModal";
@@ -20,11 +19,13 @@ import { useSettingsStore } from "./stores/useSettingsStore";
 import { useAppTheme } from "./hooks/useAppTheme";
 import { useAppAccent } from "./hooks/useAppAccent";
 import { Camera } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 
 const AboutPanel = lazy(() => import("./components/MainWindow/AboutPanel").then(m => ({ default: m.AboutPanel })));
 const SearchPanel = lazy(() => import("./components/MainWindow/SearchPanel").then(m => ({ default: m.SearchPanel })));
 const AiChatPanel = lazy(() => import("./components/MainWindow/AiChatPanel").then(m => ({ default: m.AiChatPanel })));
 const HistoryPanel = lazy(() => import("./components/Vocabulary/HistoryPanel").then(m => ({ default: m.HistoryPanel })));
+const SettingsDashboard = lazy(() => import("./components/Settings/SettingsDashboard").then(m => ({ default: m.SettingsDashboard })));
 
 const TAB_ORDER: Record<AppTab, number> = {
   translate: 0,
@@ -109,6 +110,40 @@ function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<UpdateInfo | null>(null);
+
+  // 窗口隐藏 / 托盘常驻时在 <html> 标注 data-window-hidden="true"，
+  // 冻结全页 CSS 动画并暂停后台低优先级轮询，消除 WebView2 GPU 空转。
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const applyHiddenState = (hidden: boolean) => {
+      document.documentElement.dataset.windowHidden = hidden ? 'true' : 'false';
+      window.dispatchEvent(new CustomEvent('catwalk:window-visibility', { detail: { visible: !hidden } }));
+    };
+    const syncDocVisibility = () => {
+      applyHiddenState(Boolean(document.hidden));
+    };
+    applyHiddenState(Boolean(document.hidden));
+    document.addEventListener('visibilitychange', syncDocVisibility);
+
+    let disposed = false;
+    let unlistenVisibility: (() => void) | undefined;
+    if (isTauri()) {
+      listen<boolean>('catwalk:window-visibility', (event) => {
+        if (!disposed) {
+          applyHiddenState(!event.payload);
+        }
+      }).then((u) => {
+        if (disposed) u(); else unlistenVisibility = u;
+      }).catch(() => {});
+    }
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', syncDocVisibility);
+      if (unlistenVisibility) unlistenVisibility();
+      delete document.documentElement.dataset.windowHidden;
+    };
+  }, []);
 
   useEffect(() => {
     fetchSettings();
@@ -255,7 +290,9 @@ function App() {
       }
     } else if (curCloseAction === 'minimize') {
       if (isTauri()) {
-        import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().hide().catch(() => {}));
+        void cmdHideMainWindow().catch(() =>
+          import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().hide().catch(() => {}))
+        );
       }
     } else {
       setIsCloseConfirmOpen(true);
@@ -412,8 +449,7 @@ function App() {
         handleTabChange(tab as AppTab);
       }
     };
-    const onOpenInTranslator = (e: Event) => {
-      const detail = (e as CustomEvent<{ text?: string }>).detail;
+    const openInTranslator = (detail?: { text?: string }) => {
       if (detail && typeof detail.text === 'string') {
         const text = detail.text;
         setTransferred((t) => ({ text, seq: t.seq + 1 }));
@@ -422,6 +458,9 @@ function App() {
           void cmdShowMainWindow().catch(() => {});
         }
       }
+    };
+    const onOpenInTranslator = (e: Event) => {
+      openInTranslator((e as CustomEvent<{ text?: string }>).detail);
     };
     const onAskAi = (e: Event) => {
       const detail = (e as CustomEvent<{ source?: string; translation?: string }>).detail;
@@ -479,37 +518,38 @@ function App() {
       }
     };
     if (isTauri()) {
-      import('@tauri-apps/api/event').then(({ listen }) => {
-        listen('trigger-capture', () => triggerCapture()).then(trackUnlisten);
-        listen('trigger-spotlight', () => triggerSpotlight()).then(trackUnlisten);
-        listen('trigger-clipboard', () => triggerClipboard()).then(trackUnlisten);
-        listen('trigger-hover', () => triggerHover()).then(trackUnlisten);
-        listen<string>('navigate-tab', (event) => {
-          const tab = event.payload;
-          if (typeof tab === 'string' && VALID_TABS.has(tab)) {
-            handleTabChange(tab as AppTab);
-          }
-        }).then(trackUnlisten);
-        listen('request-close-confirm', () => {
-          setIsCloseConfirmOpen(true);
-        }).then(trackUnlisten);
+      listen('trigger-capture', () => triggerCapture()).then(trackUnlisten);
+      listen('trigger-spotlight', () => triggerSpotlight()).then(trackUnlisten);
+      listen('trigger-clipboard', () => triggerClipboard()).then(trackUnlisten);
+      listen('trigger-hover', () => triggerHover()).then(trackUnlisten);
+      listen<string>('navigate-tab', (event) => {
+        const tab = event.payload;
+        if (typeof tab === 'string' && VALID_TABS.has(tab)) {
+          handleTabChange(tab as AppTab);
+        }
+      }).then(trackUnlisten);
+      listen('request-close-confirm', () => {
+        setIsCloseConfirmOpen(true);
+      }).then(trackUnlisten);
+      listen<{ text: string }>('catwalk:open-in-translator', ({ payload }) => {
+        if (!disposed) openInTranslator(payload);
+      }, { target: 'main' }).then(trackUnlisten).catch(console.warn);
 
-        // Passive clipboard watch: Rust translated a freshly copied text.
-        // Suppressed while the capture overlay is open (its own copy actions
-        // would otherwise bounce straight back as toasts).
-        listen<{ original: string; translated: string; sourceTier: string }>('clipboard-watched', (event) => {
-          if (isOverlayOpenRef.current) return;
-          const p = event.payload;
-          if (!p || !p.translated) return;
-          setClipboardPayload({
-            id: `clip_watch_${Date.now()}`,
-            original: p.original,
-            translated: p.translated,
-            sourceTier: p.sourceTier,
-            fromWatch: true,
-          });
-        }).then(trackUnlisten);
-      });
+      // Passive clipboard watch: Rust translated a freshly copied text.
+      // Suppressed while the capture overlay is open (its own copy actions
+      // would otherwise bounce straight back as toasts).
+      listen<{ original: string; translated: string; sourceTier: string }>('clipboard-watched', (event) => {
+        if (isOverlayOpenRef.current) return;
+        const p = event.payload;
+        if (!p || !p.translated) return;
+        setClipboardPayload({
+          id: `clip_watch_${Date.now()}`,
+          original: p.original,
+          translated: p.translated,
+          sourceTier: p.sourceTier,
+          fromWatch: true,
+        });
+      }).then(trackUnlisten);
     }
 
     return () => {
@@ -646,23 +686,23 @@ function App() {
           : 'rounded-none border-none'
       }`}
     >
-      {/* Aurora Backdrop — clean Vision prism glow strictly clipped within window shell */}
+      {/* Aurora Backdrop — clean Vision prism glow strictly clipped within window shell.
+          使用静态径向渐变光晕（无 60fps 无限漂移动画与全屏 filter: blur），
+          避免透明窗口 + 多层 backdrop-filter 在静置与后台托盘时持续驱动 GPU 进程重绘。 */}
       {!isOverlayOpen && !isSolid && auroraIntensity !== 'off' && (
         <div
           aria-hidden
           data-testid="app-aurora-backdrop"
           data-aurora-intensity={auroraIntensity}
           className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
-          style={{ willChange: 'transform' }}
         >
           <div
             data-testid="app-aurora-field"
             className="absolute inset-0 transition-opacity duration-300 aurora-field"
             style={{
               opacity: scaledAuroraOpacity,
-              filter: `blur(${Math.max(12, blurPx * 1.4).toFixed(1)}px) saturate(1.15)`,
               transform: 'scale(1.04)',
-              transitionProperty: 'opacity, filter',
+              transitionProperty: 'opacity',
               transitionDuration: '300ms',
               transitionTimingFunction: 'ease',
             }}
@@ -673,7 +713,6 @@ function App() {
               className="absolute -top-24 -left-20 h-[32rem] w-[32rem] rounded-full aurora-blob pointer-events-none"
               style={{
                 backgroundImage: 'var(--aurora-blob-1)',
-                animation: 'aurora-drift 22s ease-in-out infinite alternate',
               }}
             />
             <div
@@ -681,7 +720,6 @@ function App() {
               className="absolute -bottom-24 -right-16 h-[30rem] w-[30rem] rounded-full aurora-blob pointer-events-none"
               style={{
                 backgroundImage: 'var(--aurora-blob-2)',
-                animation: 'aurora-drift 26s ease-in-out infinite alternate-reverse',
               }}
             />
           </div>
@@ -865,7 +903,7 @@ function App() {
       {/* Clipboard Instant Translate Toast */}
       <ClipboardToast
         payload={clipboardPayload}
-        onClose={() => setClipboardPayload(null)}
+        onClose={(dismissed) => setClipboardPayload((current) => current === dismissed ? null : current)}
         onDisableWatch={() => setClipboardWatchEnabled(false)}
       />
 

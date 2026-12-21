@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import React from "react";
-import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { HistoryPanel } from "../components/Vocabulary/HistoryPanel";
 import { SearchPanel } from "../components/MainWindow/SearchPanel";
 import { DEFAULT_SETTINGS } from "../services/defaultSettings";
@@ -10,6 +10,15 @@ import type { CaptureSession, HistoryItem, TextQueryResponse } from "../services
 
 const REVIEW_KEY = "maobu_review_progress_v1";
 const RECENT_SEARCHES_KEY = "catwalk_recent_searches_v1";
+
+function mockClipboardWrite(writeText: (text: string) => Promise<void>) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  return () => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  };
+}
 
 const VOCAB_SEED: HistoryItem[] = [
   { id: "w0", original: "Principled BSDF", translated: "原理化 BSDF", sourceTier: "Blender", timestamp: "2026/10/01 10:00", isFavorite: true },
@@ -82,6 +91,7 @@ function setupHistoryPanelIpc(options?: {
   items?: HistoryItem[];
   clipboard?: typeof CLIPBOARD_SEED;
   sessions?: CaptureSession[];
+  onHistoryRead?: (items: HistoryItem[]) => HistoryItem[] | Promise<HistoryItem[]>;
 }) {
   const items = (options?.items ?? VOCAB_SEED).map((x) => ({ ...x }));
   const clipboard = (options?.clipboard ?? CLIPBOARD_SEED).map((x) => ({ ...x }));
@@ -94,14 +104,25 @@ function setupHistoryPanelIpc(options?: {
   createMockIpcHarness();
   (getActiveHarness()!.invokeMock as any).mockImplementation(async (cmd: string, args?: any): Promise<any> => {
     switch (cmd) {
-      case "cmd_get_history":
-        return items.map((x) => ({ ...x }));
+      case "cmd_get_history": {
+        const snapshot = items.map((x) => ({ ...x }));
+        return options?.onHistoryRead?.(snapshot) ?? snapshot;
+      }
       case "cmd_add_history":
         if (args?.item) {
-          addedHistory.push(args.item);
-          items.unshift(args.item);
+          const incoming = args.item as HistoryItem;
+          addedHistory.push(incoming);
+          const existing = items.findIndex((item) => item.original === incoming.original);
+          const [previous] = existing === -1 ? [] : items.splice(existing, 1);
+          items.unshift({ ...incoming, id: previous?.id ?? incoming.id, isFavorite: incoming.isFavorite || !!previous?.isFavorite });
         }
         return null;
+      case "cmd_toggle_favorite": {
+        const item = items.find((item) => item.id === args?.id);
+        if (!item) throw new Error("Item not found");
+        item.isFavorite = !item.isFavorite;
+        return item.isFavorite;
+      }
       case "cmd_get_clipboard_history":
         return clipboard.map((x) => ({ ...x }));
       case "cmd_get_capture_sessions":
@@ -195,6 +216,95 @@ describe("Wave 3: HistoryPanel Mastery Analytics, Clipboard/Replay Boost & Searc
   });
 
   describe("2. HistoryPanel clipboard search, favorite to vocab & send to translator", () => {
+    it("shows clipboard copy success only after writing and keeps it on the same row when filtering", async () => {
+      let finishCopy!: () => void;
+      const writeText = vi.fn<(text: string) => Promise<void>>()
+        .mockRejectedValueOnce(new Error("Clipboard access denied"))
+        .mockImplementationOnce(() => new Promise((resolve) => { finishCopy = resolve; }));
+      const restoreClipboard = mockClipboardWrite(writeText);
+      try {
+        setupHistoryPanelIpc();
+        render(<HistoryPanel />);
+        fireEvent.click(screen.getByTestId("subtab-clipboard"));
+        const [first] = await screen.findAllByTestId("clipboard-history-item");
+        const copy = within(first).getByTitle("复制译文");
+        fireEvent.click(copy);
+        expect(await within(first).findByRole("alert")).toHaveTextContent("复制失败，请重试");
+        expect(within(first).queryByTitle("已复制译文")).toBeNull();
+
+        fireEvent.click(copy);
+        expect(copy).toHaveAttribute("aria-busy", "true");
+        expect(within(first).queryByTitle("已复制译文")).toBeNull();
+        await act(async () => finishCopy());
+        expect(writeText).toHaveBeenLastCalledWith(CLIPBOARD_SEED[0].translated);
+        expect(within(first).getByTitle("已复制译文")).toBeInTheDocument();
+
+        fireEvent.change(screen.getByTestId("clipboard-history-search"), { target: { value: "DeepL" } });
+        const remaining = screen.getByTestId("clipboard-history-item");
+        expect(remaining).toHaveTextContent(CLIPBOARD_SEED[1].original);
+        expect(within(remaining).getByTitle("复制译文")).toBeInTheDocument();
+        expect(within(remaining).queryByTitle("已复制译文")).toBeNull();
+      } finally {
+        restoreClipboard();
+      }
+    });
+
+    it("ignores an older clipboard save snapshot when the same word was removed while it was loading", async () => {
+      const original = CLIPBOARD_SEED[0].original;
+      let finishOldRead: (() => void) | undefined;
+      setupHistoryPanelIpc({
+        items: [{ ...VOCAB_SEED[0], id: "pending-word", original, isFavorite: false }],
+        onHistoryRead: (items) => items[0].isFavorite
+          ? new Promise((resolve) => { finishOldRead = () => resolve(items); })
+          : items,
+      });
+      render(<HistoryPanel />);
+      fireEvent.click(screen.getByTestId("subtab-clipboard"));
+      fireEvent.click(await screen.findByTestId("clip-fav-btn-0"));
+      await waitFor(() => expect(finishOldRead).toBeDefined());
+
+      fireEvent.click(screen.getByTestId("subtab-history"));
+      fireEvent.click(await screen.findByTestId("fav-toggle-pending-word"));
+      await waitFor(() => {
+        const historyReads = getActiveHarness()!.invokeMock.mock.calls.filter(([command]) => command === "cmd_get_history");
+        expect(historyReads).toHaveLength(3);
+      });
+      await act(async () => finishOldRead?.());
+      fireEvent.click(screen.getByTestId("subtab-clipboard"));
+      expect(screen.getByTestId("clip-fav-btn-0")).toBeEnabled();
+    });
+
+    it("uses the saved history ID and shows the current favorite state after removing and re-adding a clipboard word", async () => {
+      const original = CLIPBOARD_SEED[0].original;
+      const { addedHistory } = setupHistoryPanelIpc({
+        items: [
+          { ...VOCAB_SEED[0], id: "different-case", original: original.toLowerCase() },
+          { ...VOCAB_SEED[0], id: "matching-original", original, translated: "原来的译文", isFavorite: false },
+        ],
+      });
+      render(<HistoryPanel />);
+      await screen.findByText(original.toLowerCase());
+      fireEvent.click(screen.getByTestId("subtab-clipboard"));
+      const clipboardFavorite = await screen.findByTestId("clip-fav-btn-0");
+      expect(clipboardFavorite).toBeEnabled();
+      fireEvent.click(clipboardFavorite);
+      await waitFor(() => expect(clipboardFavorite).toBeDisabled());
+      await waitFor(() => expect(clipboardFavorite).toHaveTextContent("已加入"));
+      expect(addedHistory).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("subtab-vocabulary"));
+      expect(await screen.findByText(CLIPBOARD_SEED[0].translated)).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("fav-toggle-matching-original"));
+      await waitFor(() => expect(screen.queryByText(original)).toBeNull());
+
+      fireEvent.click(screen.getByTestId("subtab-clipboard"));
+      const favoriteAfterRemoval = screen.getByTestId("clip-fav-btn-0");
+      expect(favoriteAfterRemoval).toBeEnabled();
+      fireEvent.click(favoriteAfterRemoval);
+      await waitFor(() => expect(favoriteAfterRemoval).toHaveTextContent("已加入"));
+      expect(addedHistory).toHaveLength(2);
+    });
+
     it("filters clipboard history, adds entry to vocabulary via cmdAddHistory, and dispatches open-in-translator", async () => {
       const { addedHistory } = setupHistoryPanelIpc();
       render(<HistoryPanel />);
@@ -244,6 +354,33 @@ describe("Wave 3: HistoryPanel Mastery Analytics, Clipboard/Replay Boost & Searc
   });
 
   describe("3. HistoryPanel replay session search, Markdown export & Ask AI", () => {
+    it("keeps replay copy feedback on the initiating session and reports rejected writes", async () => {
+      let finishCopy!: () => void;
+      const writeText = vi.fn<(text: string) => Promise<void>>()
+        .mockImplementationOnce(() => new Promise((resolve) => { finishCopy = resolve; }))
+        .mockRejectedValueOnce(new Error("Clipboard access denied"));
+      const restoreClipboard = mockClipboardWrite(writeText);
+      try {
+        setupHistoryPanelIpc();
+        render(<HistoryPanel />);
+        fireEvent.click(screen.getByTestId("subtab-replay"));
+        fireEvent.click(await screen.findByTestId("replay-session-card-sess_blender"));
+        fireEvent.click(screen.getByRole("button", { name: "复制全部" }));
+        expect(screen.getByRole("button", { name: "正在复制…" })).toBeDisabled();
+        fireEvent.click(screen.getByTitle("关闭回放"));
+        fireEvent.click(screen.getByTestId("replay-session-card-sess_unreal"));
+
+        await act(async () => finishCopy());
+        expect(screen.queryByRole("button", { name: "已复制" })).toBeNull();
+        const copy = screen.getByRole("button", { name: "复制全部" });
+        fireEvent.click(copy);
+        expect(await screen.findByRole("alert")).toHaveTextContent("复制失败，请重试");
+        expect(copy).toBeEnabled();
+      } finally {
+        restoreClipboard();
+      }
+    });
+
     it("filters capture replay sessions, exports Markdown table, and dispatches catwalk:ask-ai for full session", async () => {
       setupHistoryPanelIpc();
       let capturedBlob: Blob | null = null;

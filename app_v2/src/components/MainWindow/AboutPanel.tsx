@@ -40,7 +40,8 @@ import type { UpdateDownloadProgress } from "../../services/types";
 import { useSettingsStore } from "../../stores/useSettingsStore";
 import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { SlidingHighlight } from "../Common/SlidingHighlight";
-import appIcon from "../../assets/app_icon_v2.png";
+import appIcon from "../../../src-tauri/icons/128x128.png";
+import appIconLarge from "../../../src-tauri/icons/128x128@2x.png";
 import { APP_VERSION } from "../../version";
 import contactQr from "../../assets/contact_qr.webp";
 import sponsorQr from "../../assets/sponsor_qr.webp";
@@ -406,7 +407,7 @@ export const AboutPanel: React.FC<AboutPanelProps> = ({ onOpenSettings }) => {
                 : "bg-white/[0.08] border-white/15 shadow-black/45"
             }`}
           >
-            <img src={appIcon} alt="猫步翻译 Logo" className="h-16 w-16 object-contain select-none" />
+            <img src={appIcon} srcSet={`${appIcon} 2x, ${appIconLarge} 4x`} alt="猫步翻译 Logo" className="h-16 w-16 object-contain select-none" />
           </div>
         </div>
 

@@ -89,6 +89,22 @@ describe('in-place export snapshots', () => {
     expect(card.style.color).toBe('rgb(21, 180, 12)');
   });
 
+  it('preserves the border and inner inset of a visible glass-style card', () => {
+    const { root, card } = fixture();
+    card.style.border = '1px solid rgba(255, 255, 255, 0.18)';
+    card.style.padding = '1px 6px';
+    card.style.boxSizing = 'border-box';
+    const { layer } = parse(serializeOverlayRegion(root, region));
+    const exported = layer.children[1] as HTMLElement;
+
+    expect(exported.style.width).toBe('300px');
+    expect(exported.style.boxSizing).toBe('border-box');
+    expect(exported.style.borderLeftWidth).toBe('1px');
+    expect(exported.style.borderTopStyle).toBe('solid');
+    expect(exported.style.borderBottomColor).toBe('rgba(255, 255, 255, 0.18)');
+    expect(exported.style.paddingLeft).toBe('6px');
+  });
+
   it('retains source erasures at their own positions and below pinned cards', () => {
     const { root } = fixture();
     const { layer } = parse(serializeOverlayRegion(root, region));

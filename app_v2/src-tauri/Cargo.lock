@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "MaobuTranslator"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64 0.22.1",
  "csv",
@@ -28,7 +28,9 @@ dependencies = [
  "tauri-winres",
  "tempfile",
  "tokio",
+ "webview2-com",
  "windows 0.58.0",
+ "windows-core 0.61.2",
  "winreg 0.55.0",
  "zip",
 ]

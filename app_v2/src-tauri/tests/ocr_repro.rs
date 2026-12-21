@@ -147,13 +147,36 @@ fn char_edit_distance(expected: &[char], actual: &[char]) -> usize {
     previous[actual.len()]
 }
 
+fn uses_fixture_geometry() -> bool {
+    std::env::var_os("CATWALK_REPRO_CROP").is_none()
+        && std::env::var_os("CATWALK_REPRO_PERCENT").is_none()
+        && !std::env::var("CATWALK_REPRO_SCALE").ok()
+            .and_then(|value| value.parse::<u32>().ok()).is_some_and(|scale| scale != 1)
+}
+
+// Cargo runs integration tests from the crate root. Resolve both paths so a
+// relative CATWALK_REPRO_IMAGE selects the same checks as an absolute path.
+fn fixture_file(path: &std::path::Path) -> Option<String> {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures").canonicalize().expect("resolve OCR fixture directory");
+    let image = path.canonicalize().expect("resolve OCR image path");
+    image.strip_prefix(fixtures).ok()?.to_str().map(str::to_owned)
+}
+
+#[test]
+fn relative_and_absolute_image_paths_select_the_same_fixture() {
+    let relative = std::path::Path::new("tests/fixtures/windows_terminal_dense.png");
+    let absolute = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    assert_eq!(fixture_file(relative).as_deref(), Some("windows_terminal_dense.png"));
+    assert_eq!(fixture_file(relative), fixture_file(&absolute));
+}
+
 /// A few real fixtures now have manually checked line text and broad physical
 /// regions. This reports character error by row, so one correct keyword cannot
 /// hide a broken sentence, and reports OCR blocks outside all annotated rows.
 fn print_fixture_quality(path: &std::path::Path, blocks: &[TextBlock], label: &str) -> Option<(usize, usize, usize)> {
-    if std::env::var_os("CATWALK_REPRO_CROP").is_some()
-        || std::env::var_os("CATWALK_REPRO_PERCENT").is_some() {
-        println!("[quality] skipped: diagnostic crop coordinates differ from full-image annotations");
+    if !uses_fixture_geometry() {
+        println!("[quality] skipped: diagnostic coordinates differ from full-image annotations");
         return None;
     }
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -210,8 +233,7 @@ fn print_fixture_quality(path: &std::path::Path, blocks: &[TextBlock], label: &s
 /// translatable words. Evaluate selected, manually checked non-text pixels
 /// after the same short-fragment filter used by the capture pipeline.
 fn print_non_text_quality(path: &std::path::Path, blocks: &[TextBlock]) -> Option<usize> {
-    if std::env::var_os("CATWALK_REPRO_CROP").is_some()
-        || std::env::var_os("CATWALK_REPRO_PERCENT").is_some() {
+    if !uses_fixture_geometry() {
         return None;
     }
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -252,7 +274,7 @@ fn recognize_current(bmp: &[u8]) -> Result<app_v2_lib::models::OcrResult, String
     }
 }
 
-fn configure_requested_model_version() {
+fn configure_requested_model_version() -> Option<String> {
     if let Ok(ver) = std::env::var("CATWALK_OCR_VERSION") {
         if !ver.is_empty() {
             app_v2_lib::onnx_ocr::switch_active_version(&ver).unwrap_or_else(|error| {
@@ -261,12 +283,13 @@ fn configure_requested_model_version() {
         }
     }
     let requested = app_v2_lib::onnx_ocr::get_active_version();
-    let effective = app_v2_lib::onnx_ocr::best_available_version(&requested)
-        .unwrap_or_else(|| "<none>".to_string());
-    let dir = app_v2_lib::onnx_ocr::resolve_models_dir_for_version(&effective)
+    let effective = app_v2_lib::onnx_ocr::best_available_version(&requested);
+    let dir = effective.as_deref().and_then(app_v2_lib::onnx_ocr::resolve_models_dir_for_version)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<none>".to_string());
-    println!("[repro] requested model={requested}; effective model={effective}; validated model directory={dir}");
+    let name = effective.as_deref().unwrap_or("<none>");
+    println!("[repro] requested model={requested}; effective model={name}; validated model directory={dir}");
+    effective
 }
 
 /// 批量模式：对目录内所有 PNG 逐张识别，输出「文件名<TAB>识别文本<TAB>耗时ms」。
@@ -278,7 +301,7 @@ fn dump_ocr_for_directory() {
         Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
         _ => return,
     };
-    configure_requested_model_version();
+    let _ = configure_requested_model_version();
 
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .expect("read repro dir")
@@ -350,15 +373,16 @@ fn dump_ocr_pipeline_for_image() {
         .filter(|p| !p.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| fixture_path.clone());
-    let is_blender_fixture = path == fixture_path;
-    let is_terminal_fixture = path == fixtures.join("windows_terminal_dense.png");
-    let is_password_fixture = path == fixtures.join("password_dialog_dense.png");
-    let is_password_heading_fixture = path == fixtures.join("password_heading_crop.png");
-    let is_chat_fixture = path == fixtures.join("green_chat_bubble.png");
-    let is_chinese_prose_fixture = path == fixtures.join("chinese_prose_spacing.png");
-    let is_dense_chinese_prose_fixture = path == fixtures.join("dense_chinese_prose_source.png");
-    let enforce_quality_gate = std::env::var_os("CATWALK_REPRO_CROP").is_none()
-        && std::env::var_os("CATWALK_REPRO_PERCENT").is_none() && !matches!(
+    let fixture = fixture_file(&path);
+    let name = fixture.as_deref();
+    let is_blender_fixture = name == Some("blender_toolbar.png");
+    let is_terminal_fixture = name == Some("windows_terminal_dense.png");
+    let is_password_fixture = name == Some("password_dialog_dense.png");
+    let is_password_heading_fixture = name == Some("password_heading_crop.png");
+    let is_chat_fixture = name == Some("green_chat_bubble.png");
+    let is_chinese_prose_fixture = name == Some("chinese_prose_spacing.png");
+    let is_dense_chinese_prose_fixture = name == Some("dense_chinese_prose_source.png");
+    let enforce_quality_gate = name.is_some() && uses_fixture_geometry() && !matches!(
         std::env::var("CATWALK_REPRO_ENGINE").as_deref(),
         Ok("raw-onnx" | "winrt")
     );
@@ -366,16 +390,18 @@ fn dump_ocr_pipeline_for_image() {
 
     // Optional model-version override so the same image can be compared across
     // PP-OCRv6 Small / Tiny in one place.
-    configure_requested_model_version();
+    let configured_model = configure_requested_model_version();
+    let is_tiny = configured_model.as_deref() == Some("v6t");
+    let is_small = configured_model.as_deref() == Some("v6");
 
     // Warm up (model load / first-run allocation) so timings measure steady state.
-    let _ = recognize_current(&bmp);
+    recognize_current(&bmp).unwrap_or_else(|error| panic!("OCR warm-up failed: {error}"));
 
     let mut timings = Vec::new();
     let mut last = None;
     for _ in 0..3 {
         let t0 = std::time::Instant::now();
-        let res = recognize_current(&bmp);
+        let res = recognize_current(&bmp).unwrap_or_else(|error| panic!("OCR run failed: {error}"));
         timings.push(t0.elapsed().as_secs_f64() * 1000.0);
         last = Some(res);
     }
@@ -389,8 +415,7 @@ fn dump_ocr_pipeline_for_image() {
             .collect::<Vec<_>>()
     );
 
-    match last.unwrap() {
-        Ok(res) => {
+    if let Some(res) = last {
             println!("[repro] rec units: {}", res.blocks.len());
             let quality = print_fixture_quality(&path, &res.blocks, "raw");
             let production_quality = if is_terminal_fixture {
@@ -400,30 +425,38 @@ fn dump_ocr_pipeline_for_image() {
                     .flat_map(|line| WordMerger::merge_line_segments(line, 20.0)).collect();
                 let merged = WordMerger::merge_prose_rows(merged);
                 let merged = WordMerger::merge_terminal_row_fragments(merged);
+                if enforce_quality_gate && (is_tiny || is_small) {
+                    assert!(merged.iter().any(|block| {
+                        (95..115).contains(&block.box_rect.y) && block.text.contains("端口与历史进程")
+                    }), "the terminal row must retain the full-width glyph between the two CJK fragments: {merged:?}");
+                }
                 print_fixture_quality(&path, &merged, "production")
             } else { None };
-            if enforce_quality_gate && is_terminal_fixture
-                && std::env::var("CATWALK_OCR_VERSION").as_deref() == Ok("v6t")
-            {
+            if enforce_quality_gate && is_terminal_fixture && is_tiny {
                 let (errors, total, _) = production_quality
                     .expect("terminal must have production-layout annotations");
                 assert_eq!(total, 356);
                 assert!(errors <= 19,
                     "terminal production grouping regressed: {errors}/{total} errors");
             }
+            if enforce_quality_gate && is_terminal_fixture && is_small {
+                let (errors, total, _) = production_quality
+                    .expect("terminal must have production-layout annotations");
+                assert_eq!(total, 356);
+                assert!(errors <= 18,
+                    "Small terminal production grouping regressed: {errors}/{total} errors");
+            }
             let non_text_hits = print_non_text_quality(&path, &res.blocks);
-            if enforce_quality_gate && is_dense_chinese_prose_fixture
-                && std::env::var("CATWALK_OCR_VERSION").as_deref() == Ok("v6")
-            {
+            if enforce_quality_gate && is_dense_chinese_prose_fixture && is_small {
                 let (errors, total, extras) = quality.expect("dense prose must have line annotations");
-                assert_eq!(total, 225);
-                assert!(errors <= 8 && extras == 0,
+                assert_eq!(total, 222);
+                assert!(errors <= 4 && extras == 0,
                     "v6 dense Chinese prose regressed: {errors}/{total} errors, {extras} extra boxes");
                 assert_eq!(res.blocks.len(), 5, "dense prose must remain five physical rows");
             }
             // The real v6t fixtures are our current regression floor. Keep
             // checking full annotated rows, not only a few easy keywords.
-            if enforce_quality_gate && std::env::var("CATWALK_OCR_VERSION").as_deref() == Ok("v6t") {
+            if enforce_quality_gate && is_tiny {
                 // The inline link icon on this new fixture occupies the same
                 // detector box as legitimate text. Box overlap is not proof
                 // that the icon itself was transcribed; keep it diagnostic.
@@ -435,7 +468,7 @@ fn dump_ocr_pipeline_for_image() {
                         else if is_password_heading_fixture { Some((0, 67)) }
                         else if is_chat_fixture { Some((0, 52)) }
                         else if is_terminal_fixture { Some((17, 356)) }
-                        else if is_dense_chinese_prose_fixture { Some((8, 225)) }
+                        else if is_dense_chinese_prose_fixture { Some((2, 222)) }
                         else { None };
                     if let Some((max_errors, expected_total)) = limit {
                         assert_eq!(total, expected_total, "fixture annotations changed; revisit the quality gate");
@@ -450,13 +483,21 @@ fn dump_ocr_pipeline_for_image() {
                 .map(|b| b.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if is_terminal_fixture && enforce_quality_gate
-                && std::env::var("CATWALK_OCR_VERSION").as_deref() == Ok("v6t")
-            {
+            if is_dense_chinese_prose_fixture && enforce_quality_gate && (is_tiny || is_small) {
+                assert!(res.blocks.iter().any(|block| block.text.contains("并加入真实截图视觉验收页")),
+                    "the inline code icon must not interrupt the link text: {recognized}");
+            }
+            if is_terminal_fixture && enforce_quality_gate && (is_tiny || is_small) {
+                assert!(res.blocks.iter().any(|block| block.box_rect.y < 35
+                    && block.text == "npm list @tauri-apps/api @ta"),
+                    "terminal tab title must survive the adjacent icon cleanup: {recognized}");
+                assert_eq!(non_text_hits, Some(0), "terminal tab controls must remain uncovered");
+            }
+            if is_terminal_fixture && enforce_quality_gate && is_tiny {
                 assert!(res.blocks.iter().any(|block|
                     (95..115).contains(&block.box_rect.y) && block.text.contains("端口")),
                     "terminal full-row review must retain the recovered 口 glyph");
-                assert!(recognized.contains("VITE V7.3.6")
+                assert!(recognized.to_ascii_lowercase().contains("vite v7.3.6")
                     && recognized.contains("Running BeforeDevCommand"),
                     "terminal word gaps must survive the real OCR path: {recognized}");
             }
@@ -480,6 +521,12 @@ fn dump_ocr_pipeline_for_image() {
                         !recognized.contains("F5切英文U"),
                         "power icon must not be appended to the adjacent toolbar label: {recognized}"
                     );
+                    if is_small || is_tiny {
+                        assert!(res.blocks.iter().any(|block| block.text == "F5切英文"
+                            && block.box_rect.x + block.box_rect.width as i32 <= 275),
+                            "the confirmed label should stop before the power control: {recognized}");
+                        assert_eq!(non_text_hits, Some(0), "Blender icon regions must remain uncovered");
+                    }
                 }
                 let expected = [
                     "布局", "建模", "雕刻", "UV编辑", "纹理绘制", "着色", "动画", "渲染",
@@ -571,6 +618,15 @@ fn dump_ocr_pipeline_for_image() {
                 }
             }
             if is_password_fixture && enforce_quality_gate {
+                if is_tiny || is_small {
+                    assert_eq!(non_text_hits, Some(0), "password dialog controls must remain uncovered");
+                    assert!(recognized.contains("sign out of any device"),
+                        "WinRT spacing must not divide a correctly read word: {recognized}");
+                    for expected in ["• The device you are on now", "• Android"] {
+                        assert!(res.blocks.iter().any(|block| block.text == expected),
+                            "password dialog list marker changed for {expected:?}; output:\n{recognized}");
+                    }
+                }
                 let normalized = recognized.to_lowercase();
                 assert!(res.blocks.iter().any(|block| block.text == "You'll stay signed in on these devices after"),
                     "password-dialog heading row one should remain intact; output:\n{recognized}");
@@ -610,23 +666,25 @@ fn dump_ocr_pipeline_for_image() {
                     "chat-bubble fixture should retain the 1.1 version number; output:\n{recognized}"
                 );
             }
-            if is_chinese_prose_fixture && enforce_quality_gate
-                && std::env::var("CATWALK_OCR_VERSION").as_deref() == Ok("v6")
-                && app_v2_lib::onnx_ocr::model_files_present_for_version("v6")
-            {
+            if is_chinese_prose_fixture && enforce_quality_gate && is_small {
                 let merged = merge_for_diagnostics(res.blocks.clone());
                 assert!(merged.len() <= 12,
                     "Chinese prose must not remain dozens of independently translated OCR fragments: {merged:?}");
                 assert!(merged.iter().any(|block| block.text.contains("翻译结果的原位显示：")
                     && block.text.contains("背景擦除和滚动后的对齐")),
                     "the wrapped paragraph should be reconstructed as one block: {merged:?}");
-                assert!(merged.iter().any(|block| block.text.contains("写进文档。目前README仍是Tauri模板内容。")),
+                // This layout gate checks that the physical row stays in one
+                // block. The screenshot has visual spacing around the Latin
+                // labels, so allow spaces there while requiring each label intact.
+                assert!(merged.iter().any(|block| {
+                    let compact = block.text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                    block.text.contains("README") && block.text.contains("Tauri")
+                        && compact.contains("写进文档。目前README仍是Tauri模板内容。")
+                }),
                     "wrapped prose tail should not have isolated fragments: {merged:?}");
             }
             let mut raw = res.blocks.clone();
             dump_stage("OCR RAW", &mut raw);
             dump_merged("OCR", res.blocks);
-        }
-        Err(e) => println!("[repro] ONNX engine error: {e}"),
     }
 }

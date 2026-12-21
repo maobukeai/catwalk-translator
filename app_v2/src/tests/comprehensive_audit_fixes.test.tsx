@@ -12,6 +12,30 @@ import * as ttsService from '../services/tts';
 import { DualPaneTranslator } from '../components/MainWindow/DualPaneTranslator';
 import { PinWindowApp } from '../components/Pin/PinWindow';
 
+function mockImageExportCanvas() {
+  const fillText = vi.fn<(text: string, x: number, y: number, maxWidth?: number) => void>();
+  const mockCtx = {
+    font: '',
+    fillStyle: '',
+    textBaseline: 'top',
+    textAlign: 'left',
+    measureText: (text: string) => ({ width: text.length * 8 }),
+    createLinearGradient: () => ({ addColorStop: vi.fn() }),
+    fillRect: vi.fn(),
+    beginPath: vi.fn(),
+    moveTo: vi.fn(),
+    arcTo: vi.fn(),
+    closePath: vi.fn(),
+    fill: vi.fn(),
+    scale: vi.fn(),
+    fillText,
+  } as unknown as CanvasRenderingContext2D;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(mockCtx);
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,EXPORT');
+  const save = vi.spyOn(tauriService, 'cmdSaveExportPng').mockResolvedValue('C:/exports/test.png');
+  return { fillText, encode, save };
+}
+
 describe('Comprehensive Audit & Feature Upgrade Regressions', () => {
   afterEach(() => {
     cleanup();
@@ -118,29 +142,7 @@ describe('Comprehensive Audit & Feature Upgrade Regressions', () => {
   });
 
   it('exportTranslationImage wraps English by word boundaries, handles newlines, and renders >12 blocks without truncation', async () => {
-    const drawnTexts: string[] = [];
-    const mockCtx = {
-      font: '',
-      fillStyle: '',
-      textBaseline: 'top',
-      textAlign: 'left',
-      measureText: (t: string) => ({ width: t.length * 8 }),
-      createLinearGradient: () => ({ addColorStop: vi.fn() }),
-      fillRect: vi.fn(),
-      beginPath: vi.fn(),
-      moveTo: vi.fn(),
-      arcTo: vi.fn(),
-      closePath: vi.fn(),
-      fill: vi.fn(),
-      scale: vi.fn(),
-      fillText: (text: string) => {
-        drawnTexts.push(text);
-      },
-    } as unknown as CanvasRenderingContext2D;
-
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(mockCtx);
-    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,EXPORT');
-    const saveSpy = vi.spyOn(tauriService, 'cmdSaveExportPng').mockResolvedValue('C:/exports/test.png');
+    const { fillText, save } = mockImageExportCanvas();
 
     const lines = Array.from({ length: 15 }, (_, i) => ({
       original: i === 0 ? 'First line\nSecond line supercalifragilistic layout test' : `Block item number ${i + 1}`,
@@ -149,9 +151,86 @@ describe('Comprehensive Audit & Feature Upgrade Regressions', () => {
 
     const out = await exportTranslationImage({ title: '全部导出验证', lines });
     expect(out).toBe('C:/exports/test.png');
-    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    const drawnTexts = fillText.mock.calls.map(([text]) => text);
     expect(drawnTexts).toContain('First line');
     expect(drawnTexts.some((t) => t.includes('第 15 段译文'))).toBe(true);
+  });
+
+  it('wraps a long path at the start of a share image and keeps its full text', async () => {
+    const { fillText } = mockImageExportCanvas();
+    const filename = 'asset_identifier_'.repeat(9) + 'final_config.json';
+    await exportTranslationImage({ title: '换行测试', lines: [{ original: filename, translated: '路径说明' }] });
+
+    const sourceLines = fillText.mock.calls
+      .filter(([text]) => text.includes('asset_') || text.includes('final_config'))
+      .map(([text]) => text);
+    expect(sourceLines.length).toBeGreaterThan(1);
+    expect(sourceLines.every((text) => text.length * 8 <= 684)).toBe(true);
+    expect(sourceLines.join('')).toBe(filename);
+  });
+
+  it.each([
+    { sourceLines: 1, translationLines: 255, height: 5990, twoRows: false },
+    { sourceLines: 10, translationLines: 248, height: 6000, twoRows: false },
+    { sourceLines: 25, translationLines: 233, height: 6000, twoRows: true },
+  ])('uses all $height pixels for complete content (two rows: $twoRows)', async ({ sourceLines, translationLines, height, twoRows }) => {
+    const { fillText, encode } = mockImageExportCanvas();
+    const lines = twoRows ? [{ original: 'intro', translated: '前言' }] : [];
+    lines.push({
+      original: Array(sourceLines).fill('Text').join('\n'),
+      translated: Array.from({ length: translationLines }, (_, i) => `译文 ${i}`).join('\n'),
+    });
+    await exportTranslationImage({ title: '完整导出', lines });
+    expect((encode.mock.contexts[0] as HTMLCanvasElement).height / 2).toBe(height);
+    const drawn = fillText.mock.calls.map(([text]) => text);
+    expect(drawn).toContain(`译文 ${translationLines - 1}`);
+    expect(drawn.some((text) => text.includes('高度上限'))).toBe(false);
+  });
+
+  it.each([
+    { sourceLineCount: 400, clipped: '原文和译文' },
+    { sourceLineCount: 40, clipped: '译文' },
+  ])('labels exactly which side is clipped when the first bilingual row contains $sourceLineCount source lines', async ({ sourceLineCount, clipped }) => {
+    const { fillText, encode } = mockImageExportCanvas();
+    const original = Array.from({ length: sourceLineCount }, (_, i) => `Long original ${i}`).join('\n');
+    const translated = Array.from({ length: 420 }, (_, i) => `长译文 ${i}`).join('\n');
+    await exportTranslationImage({
+      title: '长段落',
+      lines: [{ original, translated }, { original: 'Next original', translated: '下一段译文' }],
+    });
+
+    const canvas = encode.mock.contexts[0] as HTMLCanvasElement;
+    const logicalHeight = canvas.height / 2;
+    expect(logicalHeight).toBeLessThanOrEqual(6000);
+    expect(fillText).toHaveBeenCalledWith('Long original 0', expect.any(Number), expect.any(Number));
+    expect(fillText).toHaveBeenCalledWith('长译文 0', expect.any(Number), expect.any(Number));
+    if (clipped === '译文') {
+      expect(fillText).toHaveBeenCalledWith(`Long original ${sourceLineCount - 1}`, expect.any(Number), expect.any(Number));
+    }
+    const notice = fillText.mock.calls.find(([text]) => text.includes(`首段${clipped}仅显示部分内容`));
+    expect(notice?.[0]).toContain('其余 1 段未显示');
+    expect(notice?.[2]).toBeLessThan(logicalHeight - 22);
+    expect(fillText.mock.calls.every(([, , y]) => y < logicalHeight)).toBe(true);
+  });
+
+  it('passes the complete original from the main translator to the share image renderer', async () => {
+    const { fillText, save } = mockImageExportCanvas();
+    const original = `${'Part of a long source. '.repeat(24)}\nUnique source tail`;
+    const translated = '完整译文';
+    vi.spyOn(tauriService, 'cmdUniversalTranslate').mockResolvedValue({
+      original,
+      mainTranslation: translated,
+      detectedLang: 'en',
+      engines: [{ translated, engineName: 'Preset', sourceTier: 'Preset' }],
+    });
+    vi.spyOn(tauriService, 'saveTranslationHistory').mockResolvedValue(undefined);
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText={original} />);
+
+    fireEvent.click(await screen.findByTitle('导出分享图片'));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(fillText).toHaveBeenCalledWith('Unique source tail', expect.any(Number), expect.any(Number));
+    expect(fillText).toHaveBeenCalledWith(translated, expect.any(Number), expect.any(Number));
   });
 
   it('translatePhrasesProgressively resolves whitespace-trimmed keys without dropping translation', async () => {

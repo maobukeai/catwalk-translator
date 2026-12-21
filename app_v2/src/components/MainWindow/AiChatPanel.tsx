@@ -44,7 +44,7 @@ import { SlidingHighlight } from '../Common/SlidingHighlight';
 import { CascadingModelSelect } from './CascadingModelSelect';
 import { resolveVendor, resolveModelLabel } from '../../services/defaultSettings';
 import type { ChatMessage, LlmConfig } from '../../services/types';
-import { cmdChatLlm, cmdChatLlmStream, cmdCancelChatStream } from '../../services/tauri';
+import { cmdChatLlmStream, cmdCancelChatStream } from '../../services/tauri';
 import { speakText } from '../../services/tts';
 
 interface AiChatPanelProps {
@@ -244,7 +244,7 @@ function formatAttachmentChars(len: number): string {
 }
 
 const SESSIONS_KEY = 'maobu_chat_sessions_v1';
-const MAX_SESSIONS = 30;
+const MAX_RECENT_SESSIONS = 30;
 const CHAT_FONT_SIZE_KEY = 'maobu_chat_fontsize_v1';
 const CHAT_DENSITY_KEY = 'maobu_chat_density_v1';
 const CHAT_SHOW_PRESETS_KEY = 'maobu_chat_show_presets_v1';
@@ -283,13 +283,19 @@ function sortSessions(list: ChatSession[]): ChatSession[] {
   });
 }
 
+function retainRecentSessions(list: ChatSession[]): ChatSession[] {
+  const sorted = sortSessions(list);
+  const firstRecent = sorted.findIndex((session) => !session.pinned);
+  return firstRecent === -1 ? sorted : sorted.slice(0, firstRecent + MAX_RECENT_SESSIONS);
+}
+
 function loadSessions(): ChatSession[] {
   try {
     const raw = localStorage.getItem(SESSIONS_KEY);
     if (!raw) return [];
     const arr = JSON.parse(raw);
     if (!Array.isArray(arr)) return [];
-    return sortSessions(arr.slice(0, MAX_SESSIONS));
+    return sortSessions(arr);
   } catch {
     return [];
   }
@@ -297,7 +303,7 @@ function loadSessions(): ChatSession[] {
 
 function persistSessions(sessions: ChatSession[]) {
   try {
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sortSessions(sessions).slice(0, MAX_SESSIONS)));
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sortSessions(sessions)));
   } catch {
     /* 存储满/隐私模式时静默降级为内存会话 */
   }
@@ -774,7 +780,7 @@ function CodeBlockCard({
 /**
  * 富 Markdown 排版引擎（支持围栏代码块、GFM 表格、标题、有序/无序列表、毛玻璃引用块、分割线、行内代码与搜索高亮）。
  * React.memo：流式输出期间 delta 只重渲染正在生成的消息，
- * 其余已完成消息 props 不变直接跳过（30 会话列表不再全量重算）。
+ * 其余已完成消息 props 不变直接跳过。
  */
 const FormattedContent = React.memo(function FormattedContent({
   text,
@@ -1096,8 +1102,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const [translateTargetLang, setTranslateTargetLang] = useState<string>('auto');
   const [loading, setLoading] = useState(false);
   const [streamingId, setStreamingId] = useState<string | null>(null);
+  const [regeneration, setRegeneration] = useState<{ sessionId: string; reply: ChatMessage } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [chatError, setErrorMsg] = useState<{ sessionId: string; text: string } | null>(null);
+  const errorMsg = chatError?.sessionId === activeSessionId ? chatError.text : null;
   const [waitingSeconds, setWaitingSeconds] = useState(0);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -1243,7 +1251,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   const chatFontSizeSlider = useSlidingIndicator<HTMLDivElement>(chatFontSize);
   const presetSlider = useSlidingIndicator<HTMLDivElement>(activePresetLabel, [showPresets, customPresets.length]);
 
-  const stopStreamRef = useRef<((unmounting: boolean) => void) | null>(null);
+  const stopStreamRef = useRef<{ sessionId: string; stop: (unmounting: boolean) => void } | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1339,7 +1347,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       setActiveSessionId(loaded[0].id);
     }
     initializedRef.current = true;
-    return () => stopStreamRef.current?.(true);
+    return () => stopStreamRef.current?.stop(true);
   }, []);
 
   const activeSession = activeSessionId
@@ -1349,14 +1357,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
   const activeMessageSearch = isSearchOpen ? messageSearchQuery.trim() : '';
   const visibleMessages = React.useMemo(() => {
-    if (!activeMessageSearch) return messages;
+    const preview = regeneration?.sessionId === activeSessionId ? regeneration.reply : null;
+    const displayed = preview ? messages.map((message) => message.id === preview.id ? preview : message) : messages;
+    if (!activeMessageSearch) return displayed;
     const q = activeMessageSearch.toLowerCase();
-    return messages.filter(
+    return displayed.filter(
       (m) =>
         m.content.toLowerCase().includes(q) ||
         (m.reasoning ? m.reasoning.toLowerCase().includes(q) : false)
     );
-  }, [messages, activeMessageSearch]);
+  }, [messages, activeMessageSearch, activeSessionId, regeneration]);
 
   const sortedAndFilteredSessions = React.useMemo(() => {
     const sorted = sortSessions(sessions);
@@ -1375,7 +1385,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages, loading]);
+  }, [visibleMessages, loading]);
 
   const handleScroll = () => {
     if (!messagesContainerRef.current) return;
@@ -1384,28 +1394,28 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   };
 
   const toggleReasoningCollapse = (msgId: string) => {
+    const toggle = (message: ChatMessage) => ({
+      ...message,
+      isReasoningCollapsed: !(message.isReasoningCollapsed ?? (streamingId !== message.id || !!message.content)),
+    });
+    if (regeneration?.sessionId === activeSessionId && regeneration.reply.id === msgId) {
+      setRegeneration((current) => current?.reply.id === msgId ? { ...current, reply: toggle(current.reply) } : current);
+      return;
+    }
     setSessions((prev) =>
       prev.map((s) =>
         s.id !== activeSessionId
           ? s
           : {
               ...s,
-              messages: s.messages.map((m) => {
-                if (m.id !== msgId) return m;
-                const isMsgStreaming = streamingId === m.id;
-                const defaultCollapsed = !isMsgStreaming || !!m.content;
-                const currentCollapsed = m.isReasoningCollapsed !== undefined
-                  ? m.isReasoningCollapsed
-                  : defaultCollapsed;
-                return { ...m, isReasoningCollapsed: !currentCollapsed };
-              }),
+              messages: s.messages.map((m) => m.id === msgId ? toggle(m) : m),
             }
       )
     );
   };
 
   const handleStopGeneration = () => {
-    stopStreamRef.current?.(false);
+    stopStreamRef.current?.stop(false);
     setLoading(false);
     setStreamingId(null);
   };
@@ -1455,15 +1465,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
   const handleDeleteSession = (sessId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    const next = sessions.filter((s) => s.id !== sessId);
-    setSessions(next);
-    if (initializedRef.current) persistSessions(next);
+    if (stopStreamRef.current?.sessionId === sessId) handleStopGeneration();
+    setArenaBattle((battle) => battle?.sessionId === sessId ? null : battle);
+    setErrorMsg((current) => current?.sessionId === sessId ? null : current);
+    setSessions((prev) => {
+      const next = prev.filter((session) => session.id !== sessId);
+      if (initializedRef.current) persistSessions(next);
+      return next;
+    });
     if (activeSessionId === sessId) {
-      if (next.length > 0) {
-        setActiveSessionId(next[0].id);
-      } else {
-        handleNewSession();
-      }
+      const nextSession = sessions.find((session) => session.id !== sessId);
+      if (nextSession) setActiveSessionId(nextSession.id);
+      else handleNewSession();
     }
   };
 
@@ -1528,7 +1541,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       nextSessions = [newSession, ...sessions.filter((s) => s.id !== newSession.id)];
       activeId = newSession.id;
     }
-    nextSessions = sortSessions(nextSessions).slice(0, MAX_SESSIONS);
+    nextSessions = retainRecentSessions(nextSessions);
     setSessions(nextSessions);
     setActiveSessionId(activeId);
     if (initializedRef.current) persistSessions(nextSessions);
@@ -1591,7 +1604,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     (slot: 'a' | 'b') => {
       if (!arenaBattle) return;
       if (stopStreamRef.current) {
-        stopStreamRef.current(false);
+        stopStreamRef.current.stop(false);
         setLoading(false);
       }
       const winner = arenaBattle[slot];
@@ -1624,19 +1637,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
 
   const handleDismissArenaBattle = useCallback(() => {
     if (stopStreamRef.current) {
-      stopStreamRef.current(false);
+      stopStreamRef.current.stop(false);
       setLoading(false);
     }
     setArenaBattle(null);
   }, []);
 
   const handleSend = async (textToSend?: string, replaceAnswerId?: string) => {
+    const regenerationSession = replaceAnswerId ? activeSession : null;
+    if (replaceAnswerId && !regenerationSession?.messages.some((message) => message.id === replaceAnswerId)) return;
     const currentAttachments = replaceAnswerId ? [] : attachments;
     const rawText = (textToSend !== undefined ? textToSend : input).trim();
     if ((!rawText && currentAttachments.length === 0) || loading || stopStreamRef.current) return;
 
     setErrorMsg(null);
-    setAttachmentNotice(null);
+    if (!replaceAnswerId) setAttachmentNotice(null);
 
     // 若输入的内容包含了预设提示词，自动清洗提取纯净的用户内容展示在气泡中
     let displayContent = rawText;
@@ -1691,11 +1706,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       mode: modeBadge,
     };
 
-    const putAnswer = (answer: ChatMessage) => upsertSession(activeSessionId, (msgs) =>
-      replaceAnswerId
-        ? msgs.map((m) => m.id === replaceAnswerId ? answer : m)
-        : [...msgs, userMsg, answer]
-    );
+    const putAnswer = (answer: ChatMessage) => upsertSession(activeSessionId, (msgs) => [...msgs, userMsg, answer]);
+    const reportSetupFailure = (warning: ChatMessage, text: string) => {
+      if (regenerationSession) {
+        setErrorMsg({ sessionId: regenerationSession.id, text: `重新生成失败，已保留原回答。${text}` });
+        return;
+      }
+      const { activeId } = putAnswer(warning);
+      if (textToSend === undefined) setInput('');
+      setAttachments([]);
+      setErrorMsg({ sessionId: activeId, text });
+    };
 
     // Pre-flight check for zero model
     if (!llm || allAvailableConfigs.length === 0) {
@@ -1706,10 +1727,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         timestamp: nowTime(),
         model: '未配置模型',
       };
-      putAnswer(warnMsg);
-      if (textToSend === undefined) setInput('');
-      setAttachments([]);
-      setErrorMsg('未配置任何 AI 大模型。请点击【前往设置】添加。');
+      reportSetupFailure(warnMsg, '未配置任何 AI 大模型。请点击【前往设置】添加。');
       return;
     }
 
@@ -1724,10 +1742,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
         timestamp: nowTime(),
         model: resolveModelLabel(llm),
       };
-      putAnswer(warnMsg);
-      if (textToSend === undefined) setInput('');
-      setAttachments([]);
-      setErrorMsg(`未配置 ${vendorName} 的 API 密钥。请点击【前往设置 Key】填写，或切换模型。`);
+      reportSetupFailure(warnMsg, `未配置 ${vendorName} 的 API 密钥。请点击【前往设置 Key】填写，或切换模型。`);
       return;
     }
 
@@ -1769,10 +1784,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       const effectiveMsgs = enableContext ? existingMsgs : [userMsg];
       const apiMessages = buildApiMessages(effectiveMsgs);
 
-      const battleId = `arena_${Date.now()}`;
+      const battleId = `arena_${crypto.randomUUID()}`;
       const streamIdA = `${battleId}_a`;
       const streamIdB = `${battleId}_b`;
       let stopped = false;
+      const flushCandidates: Array<() => void> = [];
 
       const initialBattle: ArenaBattle = {
         id: battleId,
@@ -1800,12 +1816,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       };
       setArenaBattle(initialBattle);
 
-      stopStreamRef.current = (unmounting) => {
+      const stop = (unmounting: boolean) => {
         stopped = true;
         stopStreamRef.current = null;
         void cmdCancelChatStream(streamIdA).catch(() => {});
         void cmdCancelChatStream(streamIdB).catch(() => {});
         if (!unmounting) {
+          flushCandidates.forEach((flush) => flush());
           setArenaBattle((prev) =>
             prev && prev.id === battleId
               ? {
@@ -1821,6 +1838,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           );
         }
       };
+      stopStreamRef.current = { sessionId: activeId, stop };
 
       const runCandidate = async (slot: 'a' | 'b', cfg: LlmConfig, sId: string) => {
         const started = performance.now();
@@ -1870,28 +1888,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
               : prev
           );
         };
+        flushCandidates.push(() => flushDelta(true));
 
         try {
-          let replyText = '';
-          try {
-            replyText = await cmdChatLlmStream(
-              apiMessages,
-              cfg,
-              (delta, reasoning) => {
-                if (stopped) return;
-                if (delta) pendingDelta += delta;
-                if (reasoning) pendingReasoning += reasoning;
-                flushDelta();
-              },
-              sId
-            );
-            if (!stopped) flushDelta(true);
-          } catch (streamErr) {
-            if (stopped) return;
-            console.warn(`Arena ${slot} stream failed, falling back to non-stream:`, streamErr);
-            replyText = await cmdChatLlm(apiMessages, cfg);
-          }
+          const replyText = await cmdChatLlmStream(
+            apiMessages,
+            cfg,
+            (delta, reasoning) => {
+              if (stopped) return;
+              if (delta) pendingDelta += delta;
+              if (reasoning) pendingReasoning += reasoning;
+              flushDelta();
+            },
+            sId
+          );
           if (stopped) return;
+          flushDelta(true);
 
           const elapsedMs = Math.max(1, Math.round(performance.now() - started));
           const parsed = splitThinkTags(replyText);
@@ -1911,16 +1923,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           });
         } catch (err) {
           if (stopped) return;
+          flushDelta(true);
           const elapsedMs = Math.max(1, Math.round(performance.now() - started));
           const rawErr = typeof err === 'string' ? err : (err as Error)?.message || String(err || '');
-          const errContent = `⚠️ **请求失败**：${rawErr || '模型响应异常'}`;
           setArenaBattle((prev) =>
             prev && prev.id === battleId
               ? {
                   ...prev,
                   [slot]: {
                     ...prev[slot],
-                    content: errContent,
                     error: rawErr || '模型响应异常',
                     elapsedMs,
                     streaming: false,
@@ -1958,10 +1969,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       setArenaBattle(null);
     }
 
-    const { activeId, sessions: nextSessions } = putAnswer(aiMsg);
-    if (textToSend === undefined) setInput('');
-    setAttachments([]);
-    setTranslatorContext(null);
+    const { activeId, sessions: nextSessions } = regenerationSession
+      ? { activeId: regenerationSession.id, sessions }
+      : putAnswer(aiMsg);
+    if (regenerationSession) {
+      setRegeneration({ sessionId: activeId, reply: aiMsg });
+    } else {
+      if (textToSend === undefined) setInput('');
+      setAttachments([]);
+      setTranslatorContext(null);
+    }
     setLoading(true);
 
     const targetSession = nextSessions.find((s) => s.id === activeId);
@@ -1972,14 +1989,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     // 若处于特定预设模式或携带文档附件，在后台静默附加指令与上下文
     const apiMessages = buildApiMessages(effectiveMsgs);
 
-    const streamId = `chat_${aiMsgId}`;
+    const streamId = `chat_${crypto.randomUUID()}`;
     let stopped = false;
     let receivedContent = '';
     let receivedReasoning = '';
-    stopStreamRef.current = (unmounting) => {
+    const stop = (unmounting: boolean) => {
       stopped = true;
       stopStreamRef.current = null;
       void cmdCancelChatStream(streamId).catch(() => {});
+      if (regenerationSession) {
+        if (!unmounting) setRegeneration(null);
+        return;
+      }
       const savePartial = (items: ChatSession[]) => {
         const next = items.map((s) => s.id !== activeId ? s : {
           ...s,
@@ -1995,63 +2016,44 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       if (unmounting) savePartial(loadSessions());
       else setSessions(savePartial);
     };
+    stopStreamRef.current = { sessionId: activeId, stop };
 
     try {
-      let replyText = '';
-      try {
-        setStreamingId(aiMsgId);
-        let pendingDelta = '';
-        let pendingReasoning = '';
-        let lastFlushTs = 0;
-        const flushDelta = (force = false) => {
-          const now = Date.now();
-          if (!pendingDelta && !pendingReasoning) return;
-          if (!force && now - lastFlushTs < 80) return;
-          const chunk = pendingDelta;
-          const reasoningChunk = pendingReasoning;
-          pendingDelta = '';
-          pendingReasoning = '';
-          lastFlushTs = now;
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id !== activeId
-                ? s
-                : {
-                    ...s,
-                    messages: s.messages.map((m) =>
-                      m.id === aiMsgId
-                        ? {
-                            ...m,
-                            content: m.content + chunk,
-                            reasoning: (m.reasoning || '') + reasoningChunk,
-                          }
-                        : m
-                    ),
-                  }
-            )
-          );
-        };
-        replyText = await cmdChatLlmStream(apiMessages, llm, (delta, reasoning) => {
-          if (stopped) return;
-          if (delta) { pendingDelta += delta; receivedContent += delta; }
-          if (reasoning) { pendingReasoning += reasoning; receivedReasoning += reasoning; }
-          flushDelta();
-        }, streamId);
-        if (!stopped) flushDelta(true);
-      } catch (streamErr) {
-        if (stopped) return;
-        console.warn('Streaming failed, falling back to non-stream chat:', streamErr);
-        replyText = await cmdChatLlm(apiMessages, llm);
-      }
+      setStreamingId(aiMsgId);
+      let lastFlushTs = 0;
+      const replyText = await cmdChatLlmStream(apiMessages, llm, (delta, reasoning) => {
+        // IPC deltas can arrive after the complete reply. A regenerated answer
+        // reuses the same message ID, so only its current request may update it.
+        if (stopStreamRef.current?.stop !== stop) return;
+        receivedContent += delta;
+        receivedReasoning += reasoning || '';
+        const now = Date.now();
+        if (now - lastFlushTs < 80) return;
+        lastFlushTs = now;
+        const content = receivedContent;
+        const capturedReasoning = receivedReasoning;
+        if (regenerationSession) {
+          setRegeneration((current) => current?.reply.id === aiMsgId ? {
+            ...current,
+            reply: { ...current.reply, content, reasoning: capturedReasoning || undefined },
+          } : current);
+          return;
+        }
+        setSessions((prev) => prev.map((s) => s.id !== activeId ? s : {
+          ...s,
+          messages: s.messages.map((m) => m.id !== aiMsgId ? m : {
+            ...m,
+            content,
+            reasoning: capturedReasoning || undefined,
+          }),
+        }));
+      }, streamId);
       if (stopped) return;
 
-      // 如果非流式或者包含 <think> 标签，拆分出思路文字
-      let finalContent = replyText;
-      let finalReasoning: string | undefined = undefined;
-      if (replyText.includes('<think>') && replyText.includes('</think>')) {
-        const parts = replyText.split('</think>');
-        finalReasoning = parts[0].replace('<think>', '').trim();
-        finalContent = parts.slice(1).join('</think>').trim();
+      const { content: finalContent, reasoning: finalReasoning } = splitThinkTags(replyText);
+      if (regenerationSession && !finalContent.trim()) {
+        setErrorMsg({ sessionId: activeId, text: '模型未返回正文，已保留原回答。' });
+        return;
       }
 
       // 以服务端完整文本兜底校准（防止个别丢包导致的内容缺失）
@@ -2060,13 +2062,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
           if (s.id !== activeId) return s;
           const target = s.messages.find((m) => m.id === aiMsgId);
           if (target) {
-            const nextContent = finalContent.trim() ? finalContent : target.content;
-            const nextReasoning = finalReasoning || target.reasoning;
+            const nextContent = finalContent.trim() || finalReasoning ? finalContent : receivedContent;
+            const nextReasoning = finalReasoning || receivedReasoning || undefined;
             return {
               ...s,
               messages: s.messages.map((m) =>
                 m.id === aiMsgId
-                  ? { ...m, content: nextContent, reasoning: nextReasoning }
+                  ? { ...m, ...aiMsg, content: nextContent, reasoning: nextReasoning }
                   : m
               ),
             };
@@ -2094,8 +2096,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
       } else if (!rawErr) {
         friendly = 'AI 接口请求失败，请检查网络设置与接口配置。';
       }
-      setErrorMsg(friendly);
-      // 失败时将占位消息更新为错误说明，保留用户问题与可追溯性
+      if (regenerationSession) {
+        setErrorMsg({ sessionId: activeId, text: `重新生成失败，已保留原回答。${friendly}` });
+        return;
+      }
+      const hasPartialReply = !!(receivedContent || receivedReasoning);
+      setErrorMsg({
+        sessionId: activeId,
+        text: hasPartialReply ? `生成中断，已保留收到的内容。${friendly}` : friendly,
+      });
       setSessions((prev) => {
         const next = prev.map((s) =>
           s.id !== activeId
@@ -2103,7 +2112,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
             : {
                 ...s,
                 messages: s.messages.map((m) =>
-                  m.id === aiMsgId ? { ...m, content: `⚠️ **请求失败**：${friendly}` } : m
+                  m.id === aiMsgId ? {
+                    ...m,
+                    content: hasPartialReply ? receivedContent : `⚠️ **请求失败**：${friendly}`,
+                    reasoning: receivedReasoning || undefined,
+                  } : m
                 ),
               }
         );
@@ -2113,6 +2126,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
     } finally {
       if (!stopped) {
         stopStreamRef.current = null;
+        if (regenerationSession) setRegeneration(null);
         setStreamingId(null);
         setLoading(false);
       }
@@ -2147,10 +2161,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
   };
 
   const handleNewSession = () => {
-    if (stopStreamRef.current) {
-      stopStreamRef.current(false);
-      setLoading(false);
-    }
+    if (stopStreamRef.current) handleStopGeneration();
     setActiveSessionId(null);
     setErrorMsg(null);
     setActivePresetLabel(null);
@@ -3389,7 +3400,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                               fontSize={chatFontSize}
                               isCompact={chatDensity === 'compact'}
                             />
-                          ) : (
+                          ) : cand.streaming ? (
                             <div className="flex items-center gap-2 py-4 text-xs" style={{ color: 'var(--g-text-3)' }}>
                               <span
                                 className="h-2 w-2 rounded-full animate-ping"
@@ -3397,6 +3408,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({ initialPrompt = '', on
                               />
                               <span>正在流式生成回复...</span>
                             </div>
+                          ) : null}
+                          {cand.error && (
+                            <p role="alert" className="text-xs break-words" style={{ color: 'var(--danger)' }}>
+                              {cand.content || cand.reasoning ? '生成中断' : '请求失败'}。{cand.error}
+                            </p>
                           )}
                         </div>
                       </div>

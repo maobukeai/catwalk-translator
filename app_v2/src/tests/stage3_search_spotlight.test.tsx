@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import React from 'react';
 import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { SearchPanel } from '../components/MainWindow/SearchPanel';
-import { SpotlightModal } from '../components/SpotlightModal';
+import { clearSpotlightLookupCache, SpotlightModal } from '../components/SpotlightModal';
 import { DEFAULT_SETTINGS } from '../services/defaultSettings';
 import * as tauriService from '../services/tauri';
 import { createMockIpcHarness, getActiveHarness } from './harness/tauriIpcMock';
@@ -39,10 +39,72 @@ describe('第 3 站方案 C：SearchPanel 语境副驾抽屉 & Spotlight 灵动�
   beforeEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
+    clearSpotlightLookupCache();
   });
 
   afterEach(() => {
     cleanup();
+  });
+
+  it.each([
+    ['查词助手', false], ['查词助手', true],
+    ['快速查词', false], ['快速查词', true],
+  ] as const)('%s 按智能收藏设置保存专业术语（%s）', async (surface, autoFavoriteQualityTerms) => {
+    vi.spyOn(tauriService, 'cmdQueryText').mockResolvedValue(mockDetailResponse);
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([]);
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    const save = vi.spyOn(tauriService, 'cmdAddHistory').mockResolvedValue();
+    const settings = { ...DEFAULT_SETTINGS, autoFavoriteQualityTerms };
+    render(surface === '查词助手'
+      ? <SearchPanel settings={settings} />
+      : <SpotlightModal isOpen={true} onClose={() => {}} settings={settings} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Principled BSDF' }));
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({
+        original: 'Principled BSDF',
+        isFavorite: autoFavoriteQualityTerms,
+      }));
+      if (surface === '快速查词') {
+        expect(screen.getByTestId('spotlight-fav-btn')).toHaveAttribute('title', autoFavoriteQualityTerms ? '已加入生词本' : '加入生词本');
+      } else {
+        expect(screen.getByRole('button', { name: autoFavoriteQualityTerms ? '已收藏' : '收藏' })).toBeInTheDocument();
+      }
+    });
+  });
+
+  it.each(['查词助手', '快速查词'])('%s 命中缓存时应用新开启的智能收藏，手动取消后不重复收藏', async (surface) => {
+    const lookup = vi.spyOn(tauriService, 'cmdQueryText').mockResolvedValue(mockDetailResponse);
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockResolvedValue([]);
+    const add = vi.spyOn(tauriService, 'cmdAddHistory');
+    const promote = vi.spyOn(tauriService, 'cmdBatchSetFavorite');
+    const history = async () => (await tauriService.cmdGetHistory()).find((item) => item.original === mockDetailResponse.original);
+    await tauriService.cmdClearHistory();
+    const panel = (autoFavoriteQualityTerms: boolean) => {
+      const settings = { ...DEFAULT_SETTINGS, autoFavoriteQualityTerms };
+      return surface === '查词助手'
+        ? <SearchPanel settings={settings} />
+        : <SpotlightModal isOpen onClose={() => {}} settings={settings} />;
+    };
+    const { rerender } = render(panel(false));
+    fireEvent.click(await screen.findByRole('button', { name: mockDetailResponse.original }));
+    await waitFor(async () => expect((await history())?.isFavorite).toBe(false));
+    const existingId = (await history())!.id;
+
+    rerender(panel(true));
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await waitFor(async () => expect(await history()).toMatchObject({ id: existingId, isFavorite: true }));
+    const star = surface === '查词助手'
+      ? await screen.findByRole('button', { name: '已收藏' })
+      : screen.getByTestId('spotlight-fav-btn');
+    fireEvent.click(star);
+    await waitFor(async () => expect((await history())?.isFavorite).toBe(false));
+
+    await act(async () => fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' }));
+    expect((await history())?.isFavorite).toBe(false);
+    expect(promote).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(1);
   });
 
   it.each([true, false])('keeps the flash definition when the main lookup is empty (flash first: %s)', async (flashFirst) => {
@@ -62,6 +124,85 @@ describe('第 3 站方案 C：SearchPanel 语境副驾抽屉 & Spotlight 灵动�
     }
     expect(screen.getAllByText('快译释义').length).toBeGreaterThan(0);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    ['empty', true], ['empty', false], ['rejected', true], ['rejected', false],
+  ] as const)('keeps the Spotlight flash result when the full lookup is %s (flash first: %s)', async (fullOutcome, flashFirst) => {
+    const term = 'Principled BSDF';
+    let finishFull!: () => void;
+    let finishFlash!: (value: Awaited<ReturnType<typeof tauriService.cmdTranslatePhrasesStyled>>) => void;
+    vi.spyOn(tauriService, 'cmdQueryText').mockImplementation(() => new Promise((resolve, reject) => {
+      finishFull = fullOutcome === 'empty'
+        ? () => resolve({ original: term, wordDetail: null, results: [] })
+        : () => reject(new Error('full lookup unavailable'));
+    }));
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockImplementation(() => new Promise((resolve) => { finishFlash = resolve; }));
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    render(<SpotlightModal isOpen={true} onClose={vi.fn()} settings={DEFAULT_SETTINGS} />);
+    fireEvent.click(screen.getByRole('button', { name: term }));
+
+    const provisional = [{ original: term, translated: '快译可用释义', sourceTier: 'Online Fallback' }];
+    if (flashFirst) await act(async () => finishFlash(provisional));
+    await act(async () => finishFull());
+    if (!flashFirst) {
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByText('正在检索词库与多源释义...')).toBeInTheDocument();
+      await act(async () => finishFlash(provisional));
+    }
+
+    expect(screen.getAllByText('快译可用释义').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('spotlight-open-main-btn')).toBeEnabled();
+  });
+
+  it('shows a Spotlight lookup error after both paths fail and allows a fresh attempt', async () => {
+    const full = vi.spyOn(tauriService, 'cmdQueryText')
+      .mockResolvedValueOnce({ original: 'Principled BSDF', wordDetail: null, results: [] })
+      .mockResolvedValueOnce(mockDetailResponse);
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockRejectedValue(new Error('flash lookup unavailable'));
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    vi.spyOn(tauriService, 'cmdAddHistory').mockResolvedValue();
+    render(<SpotlightModal isOpen={true} onClose={vi.fn()} settings={DEFAULT_SETTINGS} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Principled BSDF' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('未取得完整释义');
+
+    fireEvent.click(screen.getByRole('button', { name: '查词' }));
+    expect(await screen.findByText('原理化 BSDF 主着色器')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(full).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a newer complete Spotlight result while flash requests are pending', async () => {
+    type FlashRows = Awaited<ReturnType<typeof tauriService.cmdTranslatePhrasesStyled>>;
+    const finishFlash: Array<(value: FlashRows) => void> = [];
+    vi.spyOn(tauriService, 'cmdTranslatePhrasesStyled').mockImplementation(() => new Promise((resolve) => {
+      finishFlash.push(resolve);
+    }));
+    vi.spyOn(tauriService, 'cmdQueryText')
+      .mockResolvedValueOnce({ original: 'Principled BSDF', wordDetail: null, results: [] })
+      .mockResolvedValueOnce({
+        original: 'Roughness', wordDetail: null,
+        results: [{ engineName: 'Blender 内置词典', translated: '粗糙度', sourceTier: 'Preset Dictionary' }],
+      });
+    vi.spyOn(tauriService, 'cmdGetHistory').mockResolvedValue([]);
+    vi.spyOn(tauriService, 'cmdAddHistory').mockResolvedValue();
+    render(<SpotlightModal isOpen={true} onClose={vi.fn()} settings={DEFAULT_SETTINGS} />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Principled BSDF' })));
+    expect(screen.getByText('正在检索词库与多源释义...')).toBeInTheDocument();
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Roughness' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByText('粗糙度')).toBeInTheDocument();
+
+    await act(async () => {
+      finishFlash[0]([]);
+      finishFlash[1]([{ original: 'Roughness', translated: '迟到的快译释义', sourceTier: 'Online Fallback' }]);
+    });
+    expect(screen.getByText('粗糙度')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('迟到的快译释义')).toBeNull();
   });
 
   it('shows AI usage guidance only for the most recent lookup', async () => {

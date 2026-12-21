@@ -12,7 +12,9 @@
 use crate::models::{BoundingBox, OcrResult, TextBlock};
 use ort::session::Session;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DET_LIMIT_SIDE_LEN: f32 = 736.0;
 /// det 输入最长边硬上限：全屏/大选区按比例等比缩小到 960 内推理，控制 DBNet 计算量。
@@ -311,6 +313,94 @@ static ONNX_ENGINE: OnceLock<Mutex<OnnxOcrEngine>> = OnceLock::new();
 static ENSEMBLE_V6_ENGINE: OnceLock<OnnxOcrEngine> = OnceLock::new();
 static ENSEMBLE_V6T_ENGINE: OnceLock<OnnxOcrEngine> = OnceLock::new();
 
+/// 空闲自动卸载阈值（默认 180 秒；可通过 `CATWALK_OCR_IDLE_UNLOAD_SECS` 覆盖，0 表示禁用）。
+const DEFAULT_OCR_IDLE_UNLOAD_SECS: u64 = 180;
+static LAST_OCR_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCHDOG_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn idle_unload_threshold_ms() -> Option<u64> {
+    let secs = std::env::var("CATWALK_OCR_IDLE_UNLOAD_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_OCR_IDLE_UNLOAD_SECS);
+    (secs > 0).then(|| secs.saturating_mul(1000))
+}
+
+fn is_idle_unload_due(last_ms: u64, now_ms: u64, threshold_ms: u64) -> bool {
+    last_ms > 0 && now_ms.saturating_sub(last_ms) >= threshold_ms
+}
+
+fn any_engine_loaded() -> bool {
+    let main_loaded = ONNX_ENGINE
+        .get()
+        .and_then(|m| m.try_lock().ok().map(|e| e.is_loaded()))
+        .unwrap_or(false);
+    let v6_loaded = ENSEMBLE_V6_ENGINE.get().is_some_and(|e| e.is_loaded());
+    let v6t_loaded = ENSEMBLE_V6T_ENGINE.get().is_some_and(|e| e.is_loaded());
+    main_loaded || v6_loaded || v6t_loaded
+}
+
+/// 卸载全部已载入的 ONNX 会话（主引擎 + 协同复核引擎），归还推理内存与线程池。
+pub fn unload_all_engines() {
+    if let Some(m) = ONNX_ENGINE.get() {
+        if let Ok(eng) = m.lock() {
+            eng.unload();
+        }
+    }
+    if let Some(eng) = ENSEMBLE_V6_ENGINE.get() {
+        eng.unload();
+    }
+    if let Some(eng) = ENSEMBLE_V6T_ENGINE.get() {
+        eng.unload();
+    }
+    crate::ocr::mark_onnx_idle();
+}
+
+/// 记录一次 OCR 活动并按需启动单一看门狗线程：连续空闲超过阈值后自动卸载全部会话并退出线程。
+fn touch_ocr_activity() {
+    LAST_OCR_ACTIVITY_MS.store(now_epoch_ms(), Ordering::SeqCst);
+    let Some(threshold_ms) = idle_unload_threshold_ms() else {
+        return;
+    };
+    if IDLE_WATCHDOG_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(15));
+            if !any_engine_loaded() {
+                IDLE_WATCHDOG_RUNNING.store(false, Ordering::SeqCst);
+                break;
+            }
+            let last = LAST_OCR_ACTIVITY_MS.load(Ordering::SeqCst);
+            let now = now_epoch_ms();
+            if is_idle_unload_due(last, now, threshold_ms) {
+                unload_all_engines();
+                eprintln!(
+                    "[OCR] 连续空闲 {}s，已自动卸载 ONNX 会话释放内存与线程池",
+                    threshold_ms / 1000
+                );
+                IDLE_WATCHDOG_RUNNING.store(false, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+}
+
+fn default_cpu_threads(logical_cores: usize) -> usize {
+    (logical_cores / 2).clamp(2, 4)
+}
+
 /// Global singleton accessor for the ONNX OCR engine.
 pub fn get_engine() -> MutexGuard<'static, OnnxOcrEngine> {
     ONNX_ENGINE
@@ -321,7 +411,7 @@ pub fn get_engine() -> MutexGuard<'static, OnnxOcrEngine> {
 
 /// Module-level helper to unload engine sessions (releases Windows file locks).
 pub fn unload_engine() {
-    get_engine().unload();
+    unload_all_engines();
 }
 
 /// Module-level helper to switch active version and reload sessions.
@@ -343,6 +433,21 @@ pub fn recognize_bmp(bmp: &[u8]) -> Result<OcrResult, String> {
 pub fn recognize_bmp_plain(bmp: &[u8]) -> Result<OcrResult, String> {
     let engine = get_engine();
     engine.recognize_bmp_plain(bmp)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn recognize_bmp_plain_2x(bmp: &[u8]) -> Result<OcrResult, String> {
+    let header = bmp.get(18..26).ok_or("OCR crop lacks BMP geometry")?;
+    let width = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let height = i32::from_le_bytes(header[4..].try_into().unwrap()).unsigned_abs();
+    let bgr = bmp_to_bgr(bmp, width as usize, height as usize);
+    // The resize filter interpolates each channel independently, so BGR can
+    // stay in its native order through RgbImage and the top-down BMP encoder.
+    let source = image::RgbImage::from_raw(width, height, bgr).ok_or("Invalid OCR crop pixels")?;
+    let scaled = image::imageops::resize(&source, width * 2, height * 2, image::imageops::FilterType::CatmullRom);
+    let enlarged = bgr_to_bmp(scaled.as_raw(), scaled.width() as usize, scaled.height() as usize)
+        .ok_or("Unable to encode enlarged OCR crop")?;
+    recognize_bmp_plain(&enlarged)
 }
 
 fn ensemble_engine(version: &str) -> Option<&'static OnnxOcrEngine> {
@@ -466,6 +571,8 @@ impl OnnxOcrEngine {
                 if let Ok(mut err_slot) = self.load_error.lock() {
                     *err_slot = None;
                 }
+                drop(guard);
+                touch_ocr_activity();
                 Ok(())
             }
             Err(e) => {
@@ -506,16 +613,21 @@ impl OnnxOcrEngine {
 
         let (det_name, rec_name, cls_name) = get_model_filenames_for_version(&actual_ver);
 
-        // CPU 侧推理线程数:每个模型会话各自一份,2..8 内按核数取。
-        let cpu_threads = std::thread::available_parallelism()
+        // CPU 侧推理线程数:det/rec 串行运行在互斥锁内，收敛到 2..4 线程即可跑满吞吐，
+        // 避免高核数机器在每个会话上常驻 8×3=24 个闲置线程；cls 模型极小（571KB）固定 1 线程。
+        let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
+            .unwrap_or(4);
+        let cpu_threads = default_cpu_threads(logical_cores);
         // DirectML 在显卡上跑,`with_intra_threads` 帮不到 GPU 算子,反而为
         // det/rec/cls 各驻留一份无用线程池,固定为 1。
         const DML_INTRATHREADS: usize = 1;
 
-        // EP 覆盖:CATWALK_OCR_EP=cpu|directml|auto(默认 auto 基准)。
+        // EP 覆盖:
+        // - 默认走高性能 CPU 多线程：零 DirectML/D3D12/NVIDIA 驱动 DLL 加载（可省 ~350MB
+        //   永久无法卸载的进程私有内存），冷启动更快，且避开部分显卡驱动的 AveragePool 崩溃；
+        // - 显式设置 `CATWALK_OCR_EP=directml|gpu` 强制使用 DirectML；
+        // - 显式设置 `CATWALK_OCR_EP=auto|bench` 启用 CPU vs DirectML 启动基准选择。
         let ep_override = if force_cpu {
             Some("cpu".to_string())
         } else {
@@ -527,7 +639,7 @@ impl OnnxOcrEngine {
 
         // 返回 (session, 该会话是否成功注册 DirectML)。DirectML 注册失败时
         // 内部退回 CPU builder,由 build 标记整组 ep=Cpu。
-        let commit = |name: &str, dml: bool| -> Result<(Session, bool), String> {
+        let commit = |name: &str, dml: bool, is_cls: bool| -> Result<(Session, bool), String> {
             let mut file_path = dir.join(name);
             if !file_path.exists() {
                 if let Some(ovr) = models_dir_override() {
@@ -536,11 +648,15 @@ impl OnnxOcrEngine {
                     }
                 }
             }
-            let threads = if dml { DML_INTRATHREADS } else { cpu_threads };
+            let threads = if dml || is_cls { DML_INTRATHREADS } else { cpu_threads };
             let mut builder = Session::builder()
                 .map_err(|e| format!("onnxruntime init failed: {}", e))?
                 .with_intra_threads(threads)
                 .map_err(|e| format!("failed to configure intra threads: {}", e))?
+                .with_inter_threads(1)
+                .map_err(|e| format!("failed to configure inter threads: {}", e))?
+                .with_memory_pattern(false)
+                .map_err(|e| format!("failed to configure memory pattern: {}", e))?
                 .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
                 .map_err(|e| format!("failed to configure optimization level: {}", e))?;
             let mut dml_registered = false;
@@ -571,16 +687,16 @@ impl OnnxOcrEngine {
         // CPU builder,整体 ep 标记为 Cpu —— 调用方据此决定是否还做基准。
         let build = |dml: bool| -> Result<Sessions, String> {
             let mut dml_ok = dml;
-            let mut mk = |name: &str| -> Result<Session, String> {
-                let (s, reg) = commit(name, dml)?;
+            let mut mk = |name: &str, is_cls: bool| -> Result<Session, String> {
+                let (s, reg) = commit(name, dml, is_cls)?;
                 if dml && !reg {
                     dml_ok = false;
                 }
                 Ok(s)
             };
-            let det = mk(det_name)?;
-            let rec = mk(rec_name)?;
-            let cls = mk(cls_name)?;
+            let det = mk(det_name, false)?;
+            let rec = mk(rec_name, false)?;
+            let cls = mk(cls_name, true)?;
 
             // Character table embedded in rec model metadata (one char per line).
             let raw = rec
@@ -614,17 +730,6 @@ impl OnnxOcrEngine {
         #[cfg(target_os = "windows")]
         {
             match ep_override.as_deref() {
-                Some("cpu") => {
-                    let s = build(false)?;
-                    let info = AccelInfo {
-                        ep: Accelerator::Cpu,
-                        forced: true,
-                        cpu_ms: None,
-                        dml_ms: None,
-                        note: None,
-                    };
-                    Ok((s, info))
-                }
                 Some("directml") | Some("gpu") => {
                     let s = build(true)?;
                     let info = match s.ep {
@@ -645,9 +750,8 @@ impl OnnxOcrEngine {
                     };
                     Ok((s, info))
                 }
-                _ => {
-                    // auto:两套都建,用同一合成图基准,选快的一方。
-                    // 基准在启动预热线程内跑,不占首次识别的路径。
+                Some("auto") | Some("bench") => {
+                    // 显式开启基准模式：两套都建，用同一合成图基准选快的一方。
                     let mut cpu_s = build(false)?;
                     let mut dml_s = build(true)?;
                     if dml_s.ep == Accelerator::Cpu {
@@ -679,8 +783,6 @@ impl OnnxOcrEngine {
                             ));
                         }
                     };
-                    // 真实场景下 DirectML 伴随多文本行切片的 PCIe 显存往返与 D3D12 命令开销。
-                    // 仅当 DirectML 基准显著优于 CPU (>1.5×) 时才选用，否则采用无显存拷贝开销的高性能 CPU 多线程。
                     let (sess, ep) = if dml_ms * 1.5 < cpu_ms {
                         (dml_s, Accelerator::DirectML)
                     } else {
@@ -702,6 +804,18 @@ impl OnnxOcrEngine {
                             note: None,
                         },
                     ))
+                }
+                _ => {
+                    // 默认轻量 CPU 多线程：零 DirectML/D3D12 驱动加载与显存常驻开销
+                    let s = build(false)?;
+                    let info = AccelInfo {
+                        ep: Accelerator::Cpu,
+                        forced: ep_override.as_deref() == Some("cpu"),
+                        cpu_ms: None,
+                        dml_ms: None,
+                        note: None,
+                    };
+                    Ok((s, info))
                 }
             }
         }
@@ -786,6 +900,7 @@ impl OnnxOcrEngine {
 
     fn recognize_bmp_once(&self, bmp: &[u8], run_post_review: bool) -> Result<OcrResult, String> {
         self.ensure_loaded()?;
+        touch_ocr_activity();
         let (w, h) = decode_bmp_size(bmp)?;
         if w == 0 || h == 0 {
             return Ok(OcrResult { blocks: vec![] });
@@ -3407,6 +3522,23 @@ mod tests {
         assert!(!is_vertical(20, 30));
         assert!(is_vertical(20, 32));
         assert!(is_vertical(20, 48));
+    }
+
+    #[test]
+    fn cpu_thread_budget_scales_conservatively() {
+        assert_eq!(default_cpu_threads(1), 2);
+        assert_eq!(default_cpu_threads(4), 2);
+        assert_eq!(default_cpu_threads(6), 3);
+        assert_eq!(default_cpu_threads(8), 4);
+        assert_eq!(default_cpu_threads(20), 4);
+    }
+
+    #[test]
+    fn idle_unload_triggers_only_after_threshold() {
+        assert!(!is_idle_unload_due(0, 500_000, 180_000));
+        assert!(!is_idle_unload_due(100_000, 279_999, 180_000));
+        assert!(is_idle_unload_due(100_000, 280_000, 180_000));
+        assert!(is_idle_unload_due(100_000, 400_000, 180_000));
     }
 }
 

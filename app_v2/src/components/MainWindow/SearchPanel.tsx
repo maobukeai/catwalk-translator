@@ -37,6 +37,7 @@ import {
 import { speakText } from "../../services/tts";
 import { detectSpeechLang } from "../../services/langDetect";
 import { hasUsableTranslation } from "../../services/pipelineDiagnostics";
+import { syncLookupHistory, type LookupCacheEntry } from "../../services/lookupHistory";
 import type {
   TextQueryResponse,
   AppSettings,
@@ -427,13 +428,13 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
   const searchInputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
   const contextSeqRef = useRef(0);
-  const searchCacheRef = useRef<Map<string, TextQueryResponse>>(new Map());
+  const searchCacheRef = useRef<Map<string, LookupCacheEntry>>(new Map());
   const SEARCH_CACHE_MAX = 60;
 
   const getSearchCacheKey = (q: string) =>
     `${q.trim().toLowerCase()}|${settings.defaultPreset || ""}|${settings.translationStyle || ""}`;
 
-  const getCachedSearch = (key: string): TextQueryResponse | undefined => {
+  const getCachedSearch = (key: string): LookupCacheEntry | undefined => {
     const cache = searchCacheRef.current;
     const hit = cache.get(key);
     if (!hit) return undefined;
@@ -442,7 +443,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     return hit;
   };
 
-  const setCachedSearch = (key: string, value: TextQueryResponse): void => {
+  const setCachedSearch = (key: string, value: LookupCacheEntry): void => {
     const cache = searchCacheRef.current;
     if (cache.has(key)) cache.delete(key);
     cache.set(key, value);
@@ -583,24 +584,28 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
     const seq = ++querySeqRef.current;
     ++contextSeqRef.current;
     const cacheKey = getSearchCacheKey(trimmed);
+    const syncHistory = (entry: LookupCacheEntry) => {
+      const isCurrent = () => seq === querySeqRef.current;
+      void syncLookupHistory(entry, settings.autoFavoriteQualityTerms === true, isCurrent)
+        .then((state) => {
+          if (!state || !isCurrent()) return;
+          setIsFavorite(state.favorite);
+          if (state.changed) void loadRecent();
+        })
+        .catch((err) => console.warn("History sync failed:", err));
+    };
     const cached = getCachedSearch(cacheKey);
     if (cached) {
       setLoading(false);
       setQueryError(null);
-      setResult(cached);
+      setResult(cached.response);
       setIsFavorite(false);
       setAiContext(null);
       setAiContextLoading(false);
-      if (cached.wordDetail) {
-        loadAiContext(cached.original, cached.wordDetail.definition, false);
+      if (cached.response.wordDetail) {
+        loadAiContext(cached.response.original, cached.response.wordDetail.definition, false);
       }
-      cmdGetHistory()
-        .then((current) => {
-          if (seq !== querySeqRef.current) return;
-          const existed = current.find((i) => i.original === cached.original);
-          setIsFavorite(Boolean(existed?.isFavorite));
-        })
-        .catch(() => {});
+      syncHistory(cached);
       return;
     }
 
@@ -664,9 +669,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       });
       if (seq !== querySeqRef.current) return;
       const bestResult = res.results.find(hasUsableTranslation);
+      const entry: LookupCacheEntry = { response: res };
       if (bestResult) {
         mainResolved = true;
-        setCachedSearch(cacheKey, res);
+        setCachedSearch(cacheKey, entry);
         setResult(res);
       } else if (!hasFlashResult) {
         setQueryError("没有找到可用释义，请检查翻译通道或换一个词条。");
@@ -678,26 +684,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
       }
 
       // 历史读写改为异步后台执行，不阻塞结果卡片上屏
-      cmdGetHistory()
-        .then(async (current) => {
-          if (seq !== querySeqRef.current) return;
-          const existed = current.find((i) => i.original === res.original);
-          setIsFavorite(Boolean(existed?.isFavorite));
-
-          if (bestResult && !existed) {
-            const newHist: HistoryItem = {
-              id: `hist_${crypto.randomUUID()}`,
-              original: res.original,
-              translated: bestResult.translated,
-              sourceTier: bestResult.sourceTier,
-              timestamp: new Date().toLocaleTimeString(),
-              isFavorite: false,
-            };
-            await cmdAddHistory(newHist);
-            if (seq === querySeqRef.current) loadRecent();
-          }
-        })
-        .catch((err) => console.warn("History sync failed:", err));
+      syncHistory(entry);
 
       // Stage-2：若已配置 AI 大模型且允许渐进精翻，后台无感追加 AI 深度对照卡
       if (activeLlm && settings.enableLlmProgressiveRefine !== false) {
@@ -742,7 +729,8 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
                 ...base,
                 results: [formattedAi, ...filtered],
               };
-              setCachedSearch(cacheKey, updated);
+              entry.response = updated;
+              setCachedSearch(cacheKey, entry);
               return updated;
             });
           })
@@ -802,6 +790,8 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({ settings, onOpenSettin
         await cmdAddHistory(newHist);
         fav = true;
       }
+      const entry = searchCacheRef.current.get(getSearchCacheKey(result.original));
+      if (entry) entry.favoriteHandled = true;
       if (seq !== querySeqRef.current) return;
       setIsFavorite(fav);
       if (fav) setStarAnimKey((k) => k + 1);

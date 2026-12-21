@@ -11,8 +11,9 @@ describe('主窗口智能推荐快慢双流渐进翻译测试', () => {
     localStorage.clear();
   });
 
-  it('在智能推荐模式下先以 skipLlm 极速秒出在线机翻，随后自动后台异步升级大模型精翻', async () => {
+  it.each([false, true])('渐进翻译两个阶段均遵守智能收藏开关（%s）', async (autoFavoriteQualityTerms) => {
     const calls: any[] = [];
+    const saveHistory = vi.spyOn(tauriService, 'saveTranslationHistory').mockResolvedValue(undefined);
     vi.spyOn(tauriService, 'cmdUniversalTranslate').mockImplementation(async (params: any) => {
       calls.push(params);
       if (params.skipLlm) {
@@ -53,6 +54,7 @@ describe('主窗口智能推荐快慢双流渐进翻译测试', () => {
 
     const customSettings = {
       ...DEFAULT_SETTINGS,
+      autoFavoriteQualityTerms,
       enableLlmProgressiveRefine: true,
       llmConfig: {
         id: 'test-llm',
@@ -75,6 +77,14 @@ describe('主窗口智能推荐快慢双流渐进翻译测试', () => {
     // 2. 慢通道验证：后台异步调用大模型
     await waitFor(() => {
       expect(calls.some((c) => c.forcedEngine === 'llm')).toBe(true);
+      const favorite = autoFavoriteQualityTerms ? 'auto' : false;
+      expect(saveHistory).toHaveBeenCalledWith('Roughness Map', '粗糙度贴图 (在线竞速机翻)', 'Online Fallback', favorite);
+      expect(saveHistory).toHaveBeenCalledWith(
+        'Roughness Map',
+        '表面微观粗糙度分布贴图 (AI 精翻)',
+        expect.stringContaining('AI 精翻'),
+        favorite
+      );
     });
   });
 });

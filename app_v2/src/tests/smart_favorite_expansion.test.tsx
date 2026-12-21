@@ -1,10 +1,15 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { evaluateTranslationQuality } from '../services/smartQualityFilter';
+import { cmdGetHistory, saveTranslationHistory } from '../services/tauri';
 import { useSettingsStore } from '../stores/useSettingsStore';
 
 describe('优质生词智能甄选引擎与容量扩容测试', () => {
   beforeEach(() => {
     useSettingsStore.getState().resetSettings();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
   });
 
   describe('evaluateTranslationQuality 规则判定', () => {
@@ -72,6 +77,24 @@ describe('优质生词智能甄选引擎与容量扩容测试', () => {
 
       useSettingsStore.getState().setAutoFavoriteQualityTerms(false);
       expect(useSettingsStore.getState().settings.autoFavoriteQualityTerms).toBe(false);
+    });
+
+    it('only evaluates automatic favorites when requested and still supports manual stars', async () => {
+      await saveTranslationHistory('Displacement Map', '置换贴图', 'Preset');
+      await saveTranslationHistory('Volumetric light filtered through clouds', '透过云层的体积光', 'AI 精翻', false);
+      let history = await cmdGetHistory();
+      const earlierId = history.find((item) => item.original === 'Displacement Map')?.id;
+      expect(earlierId).toBeDefined();
+      expect(history.find((item) => item.original === 'Displacement Map')?.isFavorite).toBe(false);
+      expect(history.find((item) => item.original.startsWith('Volumetric light'))?.isFavorite).toBe(false);
+
+      await saveTranslationHistory('Displacement Map', '置换贴图', 'Preset', 'auto');
+      await saveTranslationHistory('Cancel', '取消', 'Online Fallback', 'auto');
+      await saveTranslationHistory('File', '文件', 'Online Fallback', true);
+      history = await cmdGetHistory();
+      expect(history.find((item) => item.original === 'Displacement Map')).toMatchObject({ id: earlierId, isFavorite: true });
+      expect(history.find((item) => item.original === 'Cancel')?.isFavorite).toBe(false);
+      expect(history.find((item) => item.original === 'File')?.isFavorite).toBe(true);
     });
   });
 });

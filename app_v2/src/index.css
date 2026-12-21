@@ -1866,6 +1866,14 @@ button, input, textarea, a, select {
   background: var(--g-surface-solid);
 }
 
+/* 窗口隐藏到系统托盘或不可见时全局冻结 CSS 动画与过渡，防止后台 GPU 空转 */
+[data-window-hidden="true"] *,
+[data-window-hidden="true"] *::before,
+[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
 /* Respect users who prefer reduced motion: freeze ambient animation */
 @media (prefers-reduced-motion: reduce) {
   .aurora-field,

@@ -132,14 +132,6 @@ function loadVocabNotes(): Record<string, string> {
   }
 }
 
-function persistVocabNotes(notes: Record<string, string>) {
-  try {
-    localStorage.setItem(VOCAB_NOTES_KEY, JSON.stringify(notes));
-  } catch {
-    /* 存储不可用时静默降级 */
-  }
-}
-
 function loadReviewProgress(): Record<string, ReviewProgress> {
   try {
     const raw = localStorage.getItem(REVIEW_KEY);
@@ -215,11 +207,16 @@ export const HistoryPanel: React.FC = () => {
   const { isLight } = useAppTheme();
 
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const historyLoadId = useRef(0);
+  const [historyLoadFailed, setHistoryLoadFailed] = useState(false);
+  const [pendingFavorites, setPendingFavorites] = useState<Set<string>>(() => new Set());
+  const [favoriteErrorId, setFavoriteErrorId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [leitnerBoxFilter, setLeitnerBoxFilter] = useState<"all" | 0 | 1 | 2 | 3 | 4 | 5>("all");
   const [clipSearchQuery, setClipSearchQuery] = useState("");
   const [replaySearchQuery, setReplaySearchQuery] = useState("");
-  const [favoritedClipKeys, setFavoritedClipKeys] = useState<Set<string>>(new Set());
+  const [pendingClipFavorite, setPendingClipFavorite] = useState<string | null>(null);
+  const [clipFavoriteError, setClipFavoriteError] = useState(false);
   const [visibleCount, setVisibleCount] = useState(30);
   const [visibleClipCount, setVisibleClipCount] = useState(20);
   const [visibleSessionCount, setVisibleSessionCount] = useState(10);
@@ -256,15 +253,16 @@ export const HistoryPanel: React.FC = () => {
     cmdGetClipboardHistory().then((list) => setClipHistory(list ?? [])).catch(() => undefined);
   }, []);
   const [replay, setReplay] = useState<CaptureSession | null>(null);
-  const [replayCopied, setReplayCopied] = useState(false);
-  const [copiedClipIdx, setCopiedClipIdx] = useState<number | null>(null);
-  const replayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ key: string; status: "copying" | "copied" | "failed" } | null>(null);
+  const copyAttemptRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copying = copyFeedback?.status === "copying";
+  const replayCopyStatus = replay && copyFeedback?.key === `replay:${replay.id}` ? copyFeedback.status : null;
 
   useEffect(() => {
     return () => {
-      if (replayCopyTimerRef.current) clearTimeout(replayCopyTimerRef.current);
-      if (clipCopyTimerRef.current) clearTimeout(clipCopyTimerRef.current);
+      copyAttemptRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
     };
   }, []);
@@ -293,6 +291,7 @@ export const HistoryPanel: React.FC = () => {
   const [vocabNotes, setVocabNotes] = useState<Record<string, string>>(() => loadVocabNotes());
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
+  const [noteSaveFailed, setNoteSaveFailed] = useState(false);
 
   useEffect(() => {
     setReviewProgress(loadReviewProgress());
@@ -375,12 +374,19 @@ export const HistoryPanel: React.FC = () => {
     setReplay(null);
   };
 
-  const handleCopyReplay = (session: CaptureSession) => {
-    const text = session.blocks.map((b) => b.translated).join("\n");
-    navigator.clipboard?.writeText?.(text)?.catch?.(() => {});
-    setReplayCopied(true);
-    if (replayCopyTimerRef.current) clearTimeout(replayCopyTimerRef.current);
-    replayCopyTimerRef.current = setTimeout(() => setReplayCopied(false), 1800);
+  const copyHistoryText = async (key: string, text: string) => {
+    if (copying) return;
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    const attempt = ++copyAttemptRef.current;
+    setCopyFeedback({ key, status: "copying" });
+    try {
+      await navigator.clipboard.writeText(text);
+      if (attempt !== copyAttemptRef.current) return;
+      setCopyFeedback({ key, status: "copied" });
+      copyTimerRef.current = setTimeout(() => setCopyFeedback(null), 1800);
+    } catch {
+      if (attempt === copyAttemptRef.current) setCopyFeedback({ key, status: "failed" });
+    }
   };
 
   const handleClearSessions = () => {
@@ -403,26 +409,39 @@ export const HistoryPanel: React.FC = () => {
   };
 
   const loadHistory = async () => {
+    const id = ++historyLoadId.current;
     try {
       const items = await cmdGetHistory();
+      if (id !== historyLoadId.current) return;
       setHistory(items);
+      setHistoryLoadFailed(false);
     } catch (err) {
+      if (id === historyLoadId.current) setHistoryLoadFailed(true);
       console.error("Failed to load history:", err);
     }
   };
 
   useEffect(() => {
-    loadHistory();
+    void loadHistory();
   }, []);
 
   const handleToggleFav = async (id: string) => {
+    if (pendingFavorites.has(id)) return;
+    setFavoriteErrorId((previous) => previous === id ? null : previous);
+    setPendingFavorites((prev) => new Set(prev).add(id));
     try {
       const isFavorite = await cmdToggleFavorite(id);
-      setHistory((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, isFavorite } : item))
-      );
+      setHistory((prev) => prev.map((item) => item.id === id ? { ...item, isFavorite } : item));
+      await loadHistory();
     } catch (err) {
+      setFavoriteErrorId(id);
       console.error("Failed to toggle favorite:", err);
+    } finally {
+      setPendingFavorites((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -433,7 +452,7 @@ export const HistoryPanel: React.FC = () => {
   const handleDelete = async (id: string) => {
     try {
       await cmdDeleteHistoryEntry(id);
-      setHistory((prev) => prev.filter((item) => item.id !== id));
+      await loadHistory();
     } catch (err) {
       console.error("Failed to delete history entry:", err);
     }
@@ -450,7 +469,7 @@ export const HistoryPanel: React.FC = () => {
       onConfirm: async () => {
         try {
           await cmdClearUnfavoritedHistory();
-          setHistory((prev) => prev.filter((item) => item.isFavorite));
+          await loadHistory();
         } catch (err) {
           console.error("Failed to clear unfavorited history:", err);
         }
@@ -468,7 +487,7 @@ export const HistoryPanel: React.FC = () => {
       onConfirm: async () => {
         try {
           await cmdClearHistory();
-          setHistory([]);
+          await loadHistory();
         } catch (err) {
           console.error("Failed to clear history:", err);
         }
@@ -494,27 +513,17 @@ export const HistoryPanel: React.FC = () => {
     });
   };
 
-  const handleCopyClipboardEntry = (idx: number, text: string) => {
-    navigator.clipboard?.writeText?.(text)?.catch?.(() => {});
-    setCopiedClipIdx(idx);
-    if (clipCopyTimerRef.current) clearTimeout(clipCopyTimerRef.current);
-    clipCopyTimerRef.current = setTimeout(() => setCopiedClipIdx(null), 1600);
-  };
-
-  const getClipEntryKey = (entry: ClipboardHistoryEntry) =>
-    `${entry.original.trim().toLowerCase()}|${entry.atMs}`;
-
-  const isClipEntryFavorited = (entry: ClipboardHistoryEntry) => {
-    const key = getClipEntryKey(entry);
-    if (favoritedClipKeys.has(key)) return true;
-    const normOrig = entry.original.trim().toLowerCase();
-    return history.some((h) => h.isFavorite && h.original.trim().toLowerCase() === normOrig);
-  };
+  const favoriteOriginals = useMemo(
+    () => new Set(history.filter((item) => item.isFavorite).map((item) => item.original)),
+    [history]
+  );
 
   const handleFavoriteClipboardEntry = async (entry: ClipboardHistoryEntry) => {
-    const key = getClipEntryKey(entry);
+    if (pendingClipFavorite !== null || favoriteOriginals.has(entry.original)) return;
+    setPendingClipFavorite(entry.original);
+    setClipFavoriteError(false);
     const newHist: HistoryItem = {
-      id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `clip_${crypto.randomUUID()}`,
       original: entry.original,
       translated: entry.translated,
       sourceTier: entry.sourceTier || "剪贴板",
@@ -523,21 +532,12 @@ export const HistoryPanel: React.FC = () => {
     };
     try {
       await cmdAddHistory(newHist);
-      setFavoritedClipKeys((prev) => {
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
-      setHistory((prev) => {
-        const normOrig = entry.original.trim().toLowerCase();
-        const existsIdx = prev.findIndex((h) => h.original.trim().toLowerCase() === normOrig);
-        if (existsIdx >= 0) {
-          return prev.map((h, i) => (i === existsIdx ? { ...h, isFavorite: true } : h));
-        }
-        return [newHist, ...prev];
-      });
+      await loadHistory();
     } catch (err) {
+      setClipFavoriteError(true);
       console.error("Failed to favorite clipboard entry:", err);
+    } finally {
+      setPendingClipFavorite(null);
     }
   };
 
@@ -611,9 +611,7 @@ export const HistoryPanel: React.FC = () => {
     setIsBatchProcessing(true);
     try {
       await cmdBatchSetFavorite(Array.from(selectedIds), false);
-      setHistory((prev) =>
-        prev.map((item) => (selectedIds.has(item.id) ? { ...item, isFavorite: false } : item))
-      );
+      await loadHistory();
       setSelectedIds(new Set());
     } catch (err) {
       console.error("Failed to batch unfavorite:", err);
@@ -627,9 +625,7 @@ export const HistoryPanel: React.FC = () => {
     setIsBatchProcessing(true);
     try {
       await cmdBatchSetFavorite(Array.from(selectedIds), true);
-      setHistory((prev) =>
-        prev.map((item) => (selectedIds.has(item.id) ? { ...item, isFavorite: true } : item))
-      );
+      await loadHistory();
       setSelectedIds(new Set());
     } catch (err) {
       console.error("Failed to batch favorite:", err);
@@ -653,7 +649,7 @@ export const HistoryPanel: React.FC = () => {
         setIsBatchProcessing(true);
         try {
           await cmdDeleteHistoryEntries(Array.from(selectedIds));
-          setHistory((prev) => prev.filter((item) => !selectedIds.has(item.id)));
+          await loadHistory();
           setSelectedIds(new Set());
         } catch (err) {
           console.error("Failed to batch delete:", err);
@@ -759,6 +755,7 @@ export const HistoryPanel: React.FC = () => {
   };
 
   const handleOpenNoteEditor = (itemId: string) => {
+    setNoteSaveFailed(false);
     if (editingNoteId === itemId) {
       setEditingNoteId(null);
       setNoteDraft("");
@@ -770,16 +767,17 @@ export const HistoryPanel: React.FC = () => {
 
   const handleSaveNote = (itemId: string) => {
     const trimmed = noteDraft.trim();
-    setVocabNotes((prev) => {
-      const next = { ...prev };
-      if (trimmed) {
-        next[itemId] = trimmed;
-      } else {
-        delete next[itemId];
-      }
-      persistVocabNotes(next);
-      return next;
-    });
+    const next = { ...vocabNotes };
+    if (trimmed) next[itemId] = trimmed;
+    else delete next[itemId];
+    try {
+      localStorage.setItem(VOCAB_NOTES_KEY, JSON.stringify(next));
+    } catch {
+      setNoteSaveFailed(true);
+      return;
+    }
+    setVocabNotes(next);
+    setNoteSaveFailed(false);
     setEditingNoteId(null);
     setNoteDraft("");
   };
@@ -1119,6 +1117,12 @@ export const HistoryPanel: React.FC = () => {
 
       {/* 右侧专注浏览与管理主舞台 */}
       <div className="flex-1 min-w-0 w-full space-y-3">
+      {historyLoadFailed && (
+        <div role="alert" className="flex items-center gap-2 text-xs" style={{ color: "var(--danger)" }}>
+          暂时无法刷新查询记录
+          <button type="button" className="lg-btn lg-btn-ghost" onClick={() => void loadHistory()}>重新加载</button>
+        </div>
+      )}
       {/* 生词本 / 查询历史主视图 */}
       {(activeSubTab === "vocabulary" || activeSubTab === "history") && (
         <>
@@ -2112,6 +2116,8 @@ export const HistoryPanel: React.FC = () => {
                                 handleToggleFav(item.id);
                               }}
                               data-testid={`fav-toggle-${item.id}`}
+                              disabled={pendingFavorites.has(item.id)}
+                              aria-pressed={item.isFavorite}
                               className={`lg-btn lg-btn-ghost !p-1.5 !rounded-full cursor-pointer ${item.isFavorite ? "animate-star-bounce" : ""}`}
                               style={item.isFavorite ? { color: "var(--warn)", background: "color-mix(in srgb, var(--warn) 14%, transparent)" } : undefined}
                               title={item.isFavorite ? "从生词本移除" : "加入生词本"}
@@ -2134,6 +2140,9 @@ export const HistoryPanel: React.FC = () => {
                           </div>
                         </div>
 
+                        {favoriteErrorId === item.id && (
+                          <span role="alert" className="text-xs" style={{ color: "var(--danger)" }}>收藏状态保存失败，请重试</span>
+                        )}
                         {/* 按需展开的行内记忆笔记编辑器 */}
                         {isEditingNote ? (
                           <div
@@ -2160,6 +2169,9 @@ export const HistoryPanel: React.FC = () => {
                               className="lg-input flex-1 !px-3 !py-1.5 text-xs"
                               autoFocus
                             />
+                            {noteSaveFailed && (
+                              <span role="alert" className="text-xs" style={{ color: "var(--danger)" }}>笔记保存失败，请重试</span>
+                            )}
                             <div className="flex items-center gap-1.5 shrink-0 justify-end">
                               <button
                                 type="button"
@@ -2275,6 +2287,11 @@ export const HistoryPanel: React.FC = () => {
             )}
           </div>
 
+          {clipFavoriteError && (
+            <p role="alert" className="text-xs" style={{ color: "var(--danger)" }}>
+              无法确认是否已加入生词本，请重试。
+            </p>
+          )}
           {clipHistory.length === 0 ? (
             <p className="text-xs py-6 text-center" style={{ color: "var(--g-text-3)" }}>
               在设置中开启「剪贴板静默翻译」后，复制的外文会自动翻译并记录在这里
@@ -2286,10 +2303,13 @@ export const HistoryPanel: React.FC = () => {
           ) : (
             <div className="max-h-[62vh] space-y-2 overflow-y-auto pr-1 scrollbar-thin">
               {filteredClipHistory.slice(0, visibleClipCount).map((entry, idx) => {
-                const favAdded = isClipEntryFavorited(entry);
+                const copyKey = `clipboard:${entry.atMs}:${entry.original}`;
+                const copyStatus = copyFeedback?.key === copyKey ? copyFeedback.status : null;
+                const favAdded = favoriteOriginals.has(entry.original);
+                const isAdding = pendingClipFavorite === entry.original;
                 return (
                   <div
-                    key={`${entry.atMs}_${idx}`}
+                    key={copyKey}
                     className="vocab-card-glass rounded-xl px-3.5 py-2.5 text-xs"
                     data-testid="clipboard-history-item"
                   >
@@ -2302,8 +2322,10 @@ export const HistoryPanel: React.FC = () => {
                         <button
                           type="button"
                           data-testid={`clip-fav-btn-${idx}`}
+                          disabled={favAdded || pendingClipFavorite !== null}
+                          aria-busy={isAdding}
                           onClick={() => void handleFavoriteClipboardEntry(entry)}
-                          className={`lg-btn lg-btn-ghost !px-2 !py-0.5 !rounded-full !text-[11px] cursor-pointer ${
+                          className={`lg-btn lg-btn-ghost !px-2 !py-0.5 !rounded-full !text-[11px] enabled:cursor-pointer ${
                             favAdded ? "animate-star-bounce" : ""
                           }`}
                           style={
@@ -2314,7 +2336,7 @@ export const HistoryPanel: React.FC = () => {
                           title={favAdded ? "已加入生词本" : "加入生词本"}
                         >
                           <Star className={`h-3 w-3 ${favAdded ? "fill-current" : ""}`} />
-                          <span>{favAdded ? "已加入" : "加入生词本"}</span>
+                          <span>{favAdded ? "已加入" : isAdding ? "正在加入…" : "加入生词本"}</span>
                         </button>
                         <button
                           type="button"
@@ -2329,13 +2351,18 @@ export const HistoryPanel: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleCopyClipboardEntry(idx, entry.translated)}
-                          className="rounded-full p-1 transition cursor-pointer hover:bg-[var(--g-surface-3)]"
-                          style={{ color: copiedClipIdx === idx ? "var(--ok)" : "var(--g-text-3)" }}
-                          title="复制译文"
+                          disabled={copying}
+                          aria-busy={copyStatus === "copying"}
+                          onClick={() => void copyHistoryText(copyKey, entry.translated)}
+                          className="rounded-full p-1 transition enabled:cursor-pointer hover:bg-[var(--g-surface-3)]"
+                          style={{ color: copyStatus === "copied" ? "var(--ok)" : "var(--g-text-3)" }}
+                          title={copyStatus === "copied" ? "已复制译文" : "复制译文"}
                         >
-                          {copiedClipIdx === idx ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                          {copyStatus === "copied" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         </button>
+                        {copyStatus === "failed" && (
+                          <span role="alert" className="text-[11px]" style={{ color: "var(--danger)" }}>复制失败，请重试</span>
+                        )}
                       </div>
                     </div>
                     <div className="mt-1 font-bold text-[13px] truncate" style={{ color: isLight ? "#059669" : "#34d399" }}>{entry.translated}</div>
@@ -2493,10 +2520,19 @@ export const HistoryPanel: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
-                <button type="button" onClick={() => handleCopyReplay(replay)} className="lg-btn lg-btn-primary !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer">
-                  {replayCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{replayCopied ? '已复制' : '复制全部'}</span>
+                <button
+                  type="button"
+                  disabled={copying}
+                  aria-busy={replayCopyStatus === "copying"}
+                  onClick={() => void copyHistoryText(`replay:${replay.id}`, replay.blocks.map((block) => block.translated).join("\n"))}
+                  className="lg-btn lg-btn-primary !px-3 !py-1.5 !text-xs !rounded-full enabled:cursor-pointer"
+                >
+                  {replayCopyStatus === "copied" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{replayCopyStatus === "copied" ? "已复制" : replayCopyStatus === "copying" ? "正在复制…" : "复制全部"}</span>
                 </button>
+                {replayCopyStatus === "failed" && (
+                  <span role="alert" className="text-xs" style={{ color: "var(--danger)" }}>复制失败，请重试</span>
+                )}
                 <button type="button" onClick={() => handleExportReplay(replay)} className="lg-btn !px-3 !py-1.5 !text-xs !rounded-full cursor-pointer">
                   <FileText className="h-3.5 w-3.5" />
                   <span>导出 TXT</span>

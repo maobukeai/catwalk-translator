@@ -10,7 +10,7 @@
  *  5. Render in-place translated text blocks directly at exact original screen coordinates
  *  6. Right-click or Esc to dismiss and restore main window (unless pinned)
  */
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import {
   cmdBeginCapture,
   cmdShowOverlay,
@@ -103,6 +103,18 @@ interface WatchFeedItem {
   original: string;
   translated: string;
   key: string;
+}
+
+interface OverlaySession {
+  status: 'open' | 'closing' | 'close-failed';
+}
+
+interface WatchTick {
+  overlaySession: OverlaySession;
+  cancelled: boolean;
+  processEpoch?: number;
+  restoringOverlay?: boolean;
+  refreshAfterRestore?: () => void;
 }
 
 const MAX_WATCH_FEED_ITEMS = 30;
@@ -283,6 +295,17 @@ const HANDLE_CURSOR: Record<string, string> = {
 const pointInRect = (p: { x: number; y: number }, r: SelRect): boolean =>
   p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
 
+/** Native crops take integer CSS coordinates. Keep both edges of the selected area. */
+function encloseSelection(rect: SelRect): SelRect {
+  const x = Math.floor(rect.x);
+  const y = Math.floor(rect.y);
+  return {
+    x, y,
+    width: Math.ceil(rect.x + rect.width) - x,
+    height: Math.ceil(rect.y + rect.height) - y,
+  };
+}
+
 /** Last processed selection rect (module scope: survives overlay re-opens),
  *  powering the R key "repeat last region" and the region-watch monitor.
  *  Mirrored into localStorage so R keeps working across app restarts. */
@@ -397,7 +420,16 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const [vh, setVh] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 1080));
   const [altPreview, setAltPreview] = useState(false);
   const [toolbarSize, setToolbarSize] = useState<{ width: number; height: number }>({ width: 480, height: 78 });
-  const [scaleFactor, setScaleFactor] = useState(() => (typeof window !== 'undefined' ? window.devicePixelRatio || 1.0 : 1.0));
+  const captureScaleRef = useRef(1);
+  const readViewport = useCallback((): [
+    scaleFactor: number, width: number | undefined, height: number | undefined,
+  ] => {
+    if (typeof window === 'undefined') return [captureScaleRef.current, undefined, undefined];
+    const { devicePixelRatio, innerWidth, innerHeight } = window;
+    const scale = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+      ? devicePixelRatio : captureScaleRef.current;
+    return [scale, innerWidth, innerHeight];
+  }, []);
   const [selectedEngine, setSelectedEngine] = useState<string>(settings.captureEngine || 'auto');
   const [targetLang, setTargetLang] = useState<LanguageCode>('auto');
 
@@ -617,8 +649,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const watchCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const watchFeedListRef = useRef<HTMLDivElement | null>(null);
   const watchSeqRef = useRef(0);
-  const watchTickBusyRef = useRef(false);
-  // A tick requested while another is in flight is coalesced into a single follow-up
+  const watchTickRef = useRef<WatchTick | null>(null);
+  const watchViewportRef = useRef<ReturnType<typeof readViewport> | null>(null);
   const watchQuietFailuresRef = useRef(0);
   const lastWatchTextRef = useRef<string | null>(null);
 
@@ -673,7 +705,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const [structuredTableFormat, setStructuredTableFormat] = useState<StructuredTableFormat>('markdown');
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const mountedRef = useRef(true);
+  const mountedRef = useRef(false);
+  const overlaySessionRef = useRef<OverlaySession | null>(null);
+  const pendingNativeCloseRef = useRef<Promise<void> | null>(null);
+  const closeNativeOverlay = useCallback(() => {
+    // Native close is idempotent. Keep both attempts in the same promise so
+    // an immediate reopen cannot race the retry and close the new overlay.
+    const pending = cmdCloseOverlay().catch((error) => {
+      console.warn('[CaptureOverlay] Retrying native close:', error);
+      return cmdCloseOverlay();
+    });
+    pendingNativeCloseRef.current = pending;
+    return pending;
+  }, []);
 
   // Dense-text safety: when several OCR lines land close together the in-place
   // translated cards would overlap each other — resolve AABB collisions once per
@@ -811,9 +855,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     hoverBusyRef.current = true;
     const epoch = ++hoverEpochRef.current;
     try {
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
-      const line = await withDeadline(cmdHoverLookup(x, y, scaleFactor, vw, vh), 30_000, '文字识别超时');
+      const line = await withDeadline(cmdHoverLookup(x, y, ...readViewport()), 30_000, '文字识别超时');
       if (!mountedRef.current || epoch !== hoverEpochRef.current) return;
       if (!line || !line.text || line.text.trim().length < 2) {
         setHoverBubble(null);
@@ -856,7 +898,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     } finally {
       if (epoch === hoverEpochRef.current) hoverBusyRef.current = false;
     }
-  }, [scaleFactor, targetLang, selectedEngine, settings]);
+  }, [readViewport, targetLang, selectedEngine, settings]);
 
   useEffect(() => {
     // The component stays mounted between captures. A previous frame's hover
@@ -872,11 +914,17 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
   }, [settings.captureEngine]);
 
-  // 组件实例常驻 App（从不卸载），mountedRef 必须跟随 isOpen 才有意义；
-  // 否则所有 await 之后的 mountedRef 守卫恒为 true，overlay 关闭后仍会继续写状态。
-  useEffect(() => {
+  // The component stays mounted between captures. Switch ownership at commit
+  // time so pending native work cannot reopen a closed or replaced overlay.
+  useLayoutEffect(() => {
     mountedRef.current = isOpen;
-  }, [isOpen]);
+    if (!isOpen) return;
+    overlaySessionRef.current = { status: 'open' };
+    return () => {
+      mountedRef.current = false;
+      overlaySessionRef.current = null;
+    };
+  }, [isOpen, openInHoverMode]);
 
   // 卸载兜底清理（生产常驻不触发，测试环境/热重载会卸载）：
   // 防止 toast 定时器在环境销毁后仍 setState
@@ -952,15 +1000,29 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
 
-    let cancelled = false;
+    const session = overlaySessionRef.current;
+    const isCurrentOverlay = () => session?.status === 'open' && overlaySessionRef.current === session;
     const init = async () => {
       try {
         if (isTauri()) {
+          // A replaced session may still be restoring the main window. Let
+          // its close finish before starting a native capture for this one.
+          const pendingClose = pendingNativeCloseRef.current;
+          if (pendingClose) {
+            try {
+              await pendingClose;
+            } catch {
+              if (!isCurrentOverlay()) return;
+              await closeNativeOverlay();
+            }
+            if (!isCurrentOverlay()) return;
+            if (pendingNativeCloseRef.current === pendingClose) pendingNativeCloseRef.current = null;
+          }
           const captureStartedAt = performance.now();
           const payload = await cmdBeginCapture();   // hides main window (0ms image transfer!)
-          if (cancelled || !mountedRef.current) return;
+          if (!isCurrentOverlay()) return;
           lastCaptureMsRef.current = performance.now() - captureStartedAt;
-          setScaleFactor(payload.scaleFactor || window.devicePixelRatio || 1.0);
+          captureScaleRef.current = payload.scaleFactor || 1;
           const detected = payload.detectedApp ?? null;
           if (detected && useSettingsStore.getState().settings.autoDetectPreset !== false) {
             detectedPresetRef.current = detected;
@@ -969,14 +1031,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             detectedPresetRef.current = null;
           }
           await cmdShowOverlay();                    // expand translucent window to full screen
-          if (!cancelled && mountedRef.current) {
-            setScaleFactor(window.devicePixelRatio || payload.scaleFactor || 1.0);
-          }
         } else {
           lastCaptureMsRef.current = undefined;
-          setScaleFactor(window.devicePixelRatio || 1.0);
+          captureScaleRef.current = 1;
         }
-        if (!cancelled && mountedRef.current) {
+        if (isCurrentOverlay()) {
+          setVw(window.innerWidth);
+          setVh(window.innerHeight);
           setPhase(openInHoverMode ? 'hovering' : 'selecting');
           // One-time discoverability hint for the cheat sheet
           try {
@@ -990,7 +1051,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         }
       } catch (err) {
         console.error('[CaptureOverlay] init failed:', err);
-        if (!cancelled && mountedRef.current) {
+        if (isCurrentOverlay()) {
           setPhase('idle');
           onClose();
         }
@@ -1000,11 +1061,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     init();
 
     return () => {
-      cancelled = true;
       stopSpeech();
-      if (isTauri()) cmdCloseOverlay().catch(console.warn);
+      if (isTauri() && session && session.status !== 'closing') {
+        session.status = 'closing';
+        closeNativeOverlay().catch(console.warn);
+      }
     };
-  }, [isOpen, openInHoverMode]);
+  }, [isOpen, openInHoverMode, closeNativeOverlay]);
 
   // ── 智能解析当前选中的 LLM 实例配置 ──────────────────────────────────────────
   const resolveLlmConfig = useCallback(
@@ -1323,7 +1386,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   // ── Keyboard shortcuts handler (Overlay & Selection phase) ─────────────────
   // CaptureOverlay owns F4 / Esc / capture-hotkey while it is open, so the
   // App-level fallback listener stays out of the way (single handling, pin-aware).
-  useEffect(() => {
+  // Install the matching handler before the new phase is visible and interactive.
+  useLayoutEffect(() => {
     if (!isOpen) return;
     const handler = (e: KeyboardEvent) => {
       // The cheat sheet modal owns every key while open (its own listener
@@ -1878,7 +1942,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         if (adjustHandle.includes('s')) {
           h = Math.max(minS, Math.min(rect.height + dy, maxY - rect.y));
         }
-        setAdjustRect({ x: Math.round(nx), y: Math.round(ny), width: Math.round(w), height: Math.round(h) });
+        setAdjustRect(encloseSelection({ x: nx, y: ny, width: w, height: h }));
       }
     }
   }, [isDragging, startPos, adjustHandle, phase, doHoverLookup]);
@@ -1887,14 +1951,17 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   // Enter fullscreen, R repeat, and the region-watch monitor loop ──────────────
   const applyLayoutAndTranslate = useCallback(async (
     layout: import('../../services/types').OverlayResult,
-    isWatch: boolean = false
+    watchTick?: WatchTick,
   ) => {
     // 与 processSelection / processPendingRects / runWatchTick 共用 epoch：
     // 新选区开始、取消或 overlay 关闭都会 bump epoch，使旧 stage-2 的所有
     // 后续写入作废，防止旧译文按 index 错位覆盖新选区的卡片。
     const epoch = processEpochRef.current;
     const translationEpoch = ++retranslateEpochRef.current;
-    const stale = () => !mountedRef.current || epoch !== processEpochRef.current || translationEpoch !== retranslateEpochRef.current;
+    const isWatch = watchTick !== undefined;
+    const stale = () => !mountedRef.current
+      || (watchTick && (watchTick.cancelled || overlaySessionRef.current !== watchTick.overlaySession))
+      || epoch !== processEpochRef.current || translationEpoch !== retranslateEpochRef.current;
     const translationStartedAt = performance.now();
     setIsAiRefining(false);
 
@@ -2429,9 +2496,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       const root = containerRef.current;
       if (includeTranslations && !root) throw new Error('原位显示已关闭，请重新截图');
       const overlaySnapshot = includeTranslations && root ? serializeOverlayRegion(root, rect) : null;
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
-      const b64 = await cmdGetRegionImageBase64(rect, scaleFactor, vw, vh);
+      const b64 = await cmdGetRegionImageBase64(rect, ...readViewport());
       if (!b64) throw new Error('无法读取选区底图');
 
       return new Promise<string>((resolve, reject) => {
@@ -2540,15 +2605,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         img.src = 'data:image/bmp;base64,' + b64;
       });
     },
-    [scaleFactor, annotations]
+    [readViewport, annotations]
   );
 
   /** Copy the selection region image (clean desktop BMP or composed with annotations/translations) to clipboard. */
   const copyRegionImage = useCallback(
     async (rect: SelRect, options?: { forceComposed?: boolean }) => {
       try {
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
         const hasAnnotations = annotations.length > 0;
         const hasTranslations = phase === 'overlay' && displayMode === 'cover' && !!overlayResult?.blocks?.length;
 
@@ -2563,21 +2626,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           }
         }
 
-        const ok = await cmdCopyRegionImage(rect, scaleFactor, vw, vh);
+        const ok = await cmdCopyRegionImage(rect, ...readViewport());
         showFeedback(ok ? '📷 选区图片已复制到剪贴板' : '⚠️ 图片复制失败');
       } catch (err) {
         showFeedback(`⚠️ 图片复制失败：${err instanceof Error ? err.message.slice(0, 40) : String(err)}`);
       }
     },
-    [scaleFactor, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
+    [readViewport, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
   );
 
   /** Save the selection region image as PNG under Pictures/猫步翻译/. */
   const saveRegionImage = useCallback(
     async (rect: SelRect, options?: { forceComposed?: boolean }) => {
       try {
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
         const hasAnnotations = annotations.length > 0;
         const hasTranslations = phase === 'overlay' && displayMode === 'cover' && !!overlayResult?.blocks?.length;
         const shouldCompose = options?.forceComposed ?? (hasAnnotations || hasTranslations);
@@ -2591,13 +2652,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           }
         }
 
-        const path = await cmdSaveRegionImage(rect, scaleFactor, vw, vh);
+        const path = await cmdSaveRegionImage(rect, ...readViewport());
         showFeedback(`💾 已保存：…${path.slice(-46)}`);
       } catch (err) {
         showFeedback(`⚠️ 图片保存失败：${err instanceof Error ? err.message.slice(0, 40) : String(err)}`);
       }
     },
-    [scaleFactor, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
+    [readViewport, annotations, phase, displayMode, overlayResult, getComposedRegionDataUrl, showFeedback]
   );
 
   /** Stable callback: real card sizes join the AABB collision layout (monotonic max width prevents wrap oscillation). */
@@ -2686,14 +2747,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       // ── Stage 1 (fast, ~100-300ms): OCR + layout + background colors only.
       // Cards render immediately with the ORIGINAL text — the user sees the
       // capture landed exactly where they drew it, no dead spinner time.
-      const viewportW = typeof window !== 'undefined' ? window.innerWidth : undefined;
-      const viewportH = typeof window !== 'undefined' ? window.innerHeight : undefined;
       const ocrStartedAt = performance.now();
       const layout = await withDeadline(cmdRegionOcrLayout(
         selection,
-        scaleFactor,
-        viewportW,
-        viewportH,
+        ...readViewport(),
         detectedOcrPreset(),
       ), 30_000, '文字识别超时，请缩小选区后重试');
 
@@ -2722,7 +2779,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         },
       });
     }
-  }, [scaleFactor, applyLayoutAndTranslate, adjustRect, settings.captureReleaseAction, detectedOcrPreset]);
+  }, [readViewport, applyLayoutAndTranslate, adjustRect, settings.captureReleaseAction, detectedOcrPreset]);
 
   // ── Shift multi-select: OCR every queued rect, merge into a single overlay ──
   const processPendingRects = useCallback(async (override?: SelRect[]) => {
@@ -2739,11 +2796,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setPipelineDiagnostics({ captureMs: lastCaptureMsRef.current });
 
     try {
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1920;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 1080;
+      const viewport = readViewport();
       const ocrStartedAt = performance.now();
       const layouts = await withDeadline(Promise.all(
-        rects.map((sel) => cmdRegionOcrLayout(sel, scaleFactor, vw, vh, detectedOcrPreset())),
+        rects.map((sel) => cmdRegionOcrLayout(sel, ...viewport, detectedOcrPreset())),
       ), 30_000, '多选区文字识别超时，请减少选区后重试');
       if (!mountedRef.current || epoch !== processEpochRef.current) return;
       setPipelineDiagnostics({ captureMs: lastCaptureMsRef.current, ocrLayoutMs: performance.now() - ocrStartedAt });
@@ -2790,12 +2846,24 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         },
       });
     }
-  }, [pendingRects, scaleFactor, applyLayoutAndTranslate, detectedOcrPreset]);
+  }, [pendingRects, readViewport, applyLayoutAndTranslate, detectedOcrPreset]);
 
   // ── Region watch: refresh the pinned region on an interval ─────────────────
+  const cancelWatchTick = useCallback(() => {
+    const tick = watchTickRef.current;
+    if (!tick || tick.cancelled) return;
+    tick.cancelled = true;
+    if (tick.processEpoch === processEpochRef.current) {
+      lastWatchTextRef.current = null;
+      setTranslatingProgress(null);
+    }
+  }, []);
+
   const stopWatch = useCallback(() => {
+    cancelWatchTick();
     watchModeRef.current = false;
     watchPausedRef.current = false;
+    watchViewportRef.current = null;
     setWatchMode(false);
     setWatchPaused(false);
     setWatchExported(false);
@@ -2805,34 +2873,62 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
     lastWatchTextRef.current = null;
     watchQuietFailuresRef.current = 0;
-  }, []);
+  }, [cancelWatchTick]);
 
-  const runWatchTick = useCallback(async () => {
-    if (!watchModeRef.current || watchPausedRef.current || watchTickBusyRef.current) return;
-    if (!LAST_SELECTION) return;
-    watchTickBusyRef.current = true;
+  const runWatchTick = useCallback(async function runWatchTick() {
+    const overlaySession = overlaySessionRef.current;
+    if (overlaySession?.status !== 'open' || !watchModeRef.current || watchPausedRef.current) return;
+    const previous = watchTickRef.current;
+    if (previous?.overlaySession === overlaySession) {
+      if (!previous.cancelled) return;
+      // Cancelled OCR/translation requests can finish in the background.
+      // Only the hide/show pair must finish before we sample the screen again.
+      if (previous.restoringOverlay) {
+        previous.refreshAfterRestore = runWatchTick;
+        return;
+      }
+    }
+    const selection = LAST_SELECTION;
+    const watchViewport = watchViewportRef.current;
+    if (!selection || !watchViewport) return;
+    const tick: WatchTick = { overlaySession, cancelled: false };
+    watchTickRef.current = tick;
     // A poll without a frame change must not cancel translations still running
     // for this region. Invalidate them only when a replacement layout is ready.
     const epoch = processEpochRef.current;
     const ocrStartedAt = performance.now();
+    const isCurrentOverlay = () => overlaySession.status === 'open' && overlaySessionRef.current === overlaySession;
     const isCurrentWatch = () =>
-      watchModeRef.current && !watchPausedRef.current && mountedRef.current && epoch === processEpochRef.current;
+      !tick.cancelled && isCurrentOverlay() && epoch === processEpochRef.current;
+    const desktopLayoutChanged = (error: unknown) => String(error).includes('显示器布局已变化');
     try {
-      const vw = typeof window !== 'undefined' ? window.innerWidth : undefined;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : undefined;
       let layout: OverlayResult;
-      if (isTauri()) {
+      const native = isTauri();
+      const viewport = readViewport();
+      // The watched selection is in CSS pixels from the moment watch starts.
+      // A changed viewport or DPR would map those numbers to different pixels.
+      const viewportChanged = (current: ReturnType<typeof readViewport>) =>
+        native && current.some((value, axis) => value !== watchViewport[axis]);
+      if (viewportChanged(viewport)) {
+        await handleCloseRef.current(true);
+        return;
+      }
+      if (native) {
         try {
           // Quiet path: Rust refreshes only the watched rect in place — the
           // overlay window never hides, so there is zero on-screen flicker.
-          layout = await withDeadline(cmdWatchTick(LAST_SELECTION, scaleFactor, vw, vh, detectedOcrPreset()), 30_000, '区域监控识别超时');
+          layout = await withDeadline(cmdWatchTick(selection, ...viewport, detectedOcrPreset()), 30_000, '区域监控识别超时');
           if (!isCurrentWatch()) return;
           if (!layout || !Array.isArray(layout.blocks)) {
             throw new Error('区域监控返回了无效 OCR 布局');
           }
           watchQuietFailuresRef.current = 0;
-        } catch {
+        } catch (error) {
           if (!isCurrentWatch()) return;
+          if (desktopLayoutChanged(error)) {
+            await handleCloseRef.current(true);
+            return;
+          }
           // Fallback: legacy refresh (hide overlay → capture → restore).
           // Persistent quiet-path failure auto-stops the watch instead of
           // degrading into the old flicker every tick.
@@ -2842,16 +2938,40 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             showFeedback('⚠️ 静默监控通道不可用，已停止区域监控');
             return;
           }
-          await cmdBeginCapture();
+          tick.restoringOverlay = true;
+          try {
+            const payload = await cmdBeginCapture(true);
+            // Begin has already hidden the window. Finish restoring this
+            // overlay even if only the watch was stopped or paused.
+            if (!isCurrentOverlay()) return;
+            captureScaleRef.current = payload.scaleFactor || 1;
+            await cmdShowOverlay();
+          } catch (restoreError) {
+            if (isCurrentOverlay()) {
+              console.warn('[Watch] overlay restoration failed:', restoreError);
+              await handleCloseRef.current(true);
+            }
+            return;
+          } finally {
+            tick.restoringOverlay = false;
+          }
+          if (!isCurrentOverlay()) return;
+          const restoredViewport = readViewport();
+          if (viewportChanged(restoredViewport)) {
+            await handleCloseRef.current(true);
+            return;
+          }
           if (!isCurrentWatch()) return;
-          await cmdShowOverlay();
-          if (!isCurrentWatch()) return;
-          layout = await withDeadline(cmdRegionOcrLayout(LAST_SELECTION, scaleFactor, vw, vh, detectedOcrPreset()), 30_000, '区域监控识别超时');
+          layout = await withDeadline(cmdRegionOcrLayout(selection, ...restoredViewport, detectedOcrPreset()), 30_000, '区域监控识别超时');
         }
       } else {
-        layout = await withDeadline(cmdRegionOcrLayout(LAST_SELECTION, scaleFactor, vw, vh, detectedOcrPreset()), 30_000, '区域监控识别超时');
+        layout = await withDeadline(cmdRegionOcrLayout(selection, ...viewport, detectedOcrPreset()), 30_000, '区域监控识别超时');
       }
       if (!isCurrentWatch()) return;
+      if (viewportChanged(readViewport())) {
+        await handleCloseRef.current(true);
+        return;
+      }
       if (!layout || !Array.isArray(layout.blocks)) {
         throw new Error('区域监控回退后仍未得到有效 OCR 布局');
       }
@@ -2867,16 +2987,23 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         b.bgCss,
       ]));
       if (fingerprint === lastWatchTextRef.current) return;
-      processEpochRef.current += 1;
+      tick.processEpoch = ++processEpochRef.current;
       lastWatchTextRef.current = fingerprint;
       setPipelineDiagnostics({ ocrLayoutMs: performance.now() - ocrStartedAt });
-      await applyLayoutAndTranslate(layout, true);
+      await applyLayoutAndTranslate(layout, tick);
     } catch (e) {
+      if (isCurrentWatch() && desktopLayoutChanged(e)) {
+        await handleCloseRef.current(true);
+        return;
+      }
       console.warn('[Watch] tick failed:', e);
     } finally {
-      watchTickBusyRef.current = false;
+      if (watchTickRef.current === tick) {
+        watchTickRef.current = null;
+        if (isCurrentOverlay()) tick.refreshAfterRestore?.();
+      }
     }
-  }, [scaleFactor, applyLayoutAndTranslate, detectedOcrPreset]);
+  }, [readViewport, applyLayoutAndTranslate, detectedOcrPreset, stopWatch]);
 
   const toggleWatch = useCallback(() => {
     if (watchModeRef.current) {
@@ -2890,12 +3017,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
     watchModeRef.current = true;
     watchPausedRef.current = false;
+    watchViewportRef.current = readViewport();
     setWatchMode(true);
     setWatchPaused(false);
     setWatchHudCollapsed(false);
     setWatchExported(false);
     setWatchFeed([]);
-    lastWatchTextRef.current = overlayResult
+    lastWatchTextRef.current = overlayResult && overlayResult.blocks.every((block) => block.translated)
       ? JSON.stringify(overlayResult.blocks.map((b) => [
           b.original,
           Math.round(b.logicalX / 4),
@@ -2908,7 +3036,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     showFeedback(`🔄 区域监控已开启 · 每 ${watchIntervalSec}s 自动重译 (W 停止)`);
     runWatchTick();
     // 定时器由下方 useEffect 统一创建，watchIntervalMs 变化时自动按新间隔重建
-  }, [phase, overlayResult, runWatchTick, stopWatch, watchIntervalSec]);
+  }, [phase, overlayResult, readViewport, runWatchTick, stopWatch, watchIntervalSec]);
 
   const toggleWatchPause = useCallback(() => {
     if (!watchModeRef.current) return;
@@ -2916,6 +3044,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     watchPausedRef.current = nextPaused;
     setWatchPaused(nextPaused);
     if (nextPaused) {
+      cancelWatchTick();
       if (watchTimerRef.current) {
         clearInterval(watchTimerRef.current);
         watchTimerRef.current = null;
@@ -2925,7 +3054,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       showFeedback('▶ 区域监控已继续');
       void runWatchTick();
     }
-  }, [runWatchTick]);
+  }, [cancelWatchTick, runWatchTick]);
 
   const handleCopyWatchItem = useCallback((item: WatchFeedItem) => {
     void copyTextSafely(item.translated || item.original, '📋 已复制该条监控记录');
@@ -3021,10 +3150,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     const epoch = ++processEpochRef.current;
     setPhase('processing');
     try {
-      const curVw = typeof window !== 'undefined' ? window.innerWidth : vw;
-      const curVh = typeof window !== 'undefined' ? window.innerHeight : vh;
       const layout = await withDeadline(
-        cmdRegionOcrLayout(rectToOcr, scaleFactor, curVw, curVh, detectedOcrPreset()),
+        cmdRegionOcrLayout(rectToOcr, ...readViewport(), detectedOcrPreset()),
         30_000,
         '文字识别超时，请缩小选区后重试'
       );
@@ -3044,7 +3171,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       showFeedback('⚠️ OCR 提取失败');
       setPhase('adjusting');
     }
-  }, [phase, overlayResult, adjustRect, scaleFactor, copyTextSafely, detectedOcrPreset, vw, vh]);
+  }, [phase, overlayResult, adjustRect, readViewport, copyTextSafely, detectedOcrPreset]);
 
   saveRegionImageRef.current = saveRegionImage;
   handleOcrExtractRef.current = handleOcrExtract;
@@ -3079,7 +3206,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
 
-    const rect: SelRect = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) };
+    const rect = encloseSelection({ x, y, width: w, height: h });
     setStartPos(null);
     setCurrPos(null);
 
@@ -3134,9 +3261,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       const snapped = await withDeadline(cmdSnapRegion(
         lx,
         ly,
-        scaleFactor,
-        typeof window !== 'undefined' ? window.innerWidth : undefined,
-        typeof window !== 'undefined' ? window.innerHeight : undefined,
+        ...readViewport(),
       ), 30_000, '文本吸附超时');
       if (!mountedRef.current || snapEpoch !== processEpochRef.current) return;
       if (!snapped || snapped.width < 12 || snapped.height < 12) {
@@ -3148,12 +3273,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setAdjustRect(null);
       snappingRef.current = false;
       setSnapping(false);
-      await processSelection({
-        x: Math.round(snapped.x),
-        y: Math.round(snapped.y),
-        width: Math.round(snapped.width),
-        height: Math.round(snapped.height),
-      });
+      await processSelection(encloseSelection(snapped));
     } catch (err) {
       console.warn('[CaptureOverlay] Snap failed:', err);
       if (mountedRef.current && snapEpoch === processEpochRef.current) showFeedback('⚠️ 文本吸附失败，请手动划框重试');
@@ -3163,7 +3283,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         if (mountedRef.current) setSnapping(false);
       }
     }
-  }, [phase, isDragging, scaleFactor, processSelection, adjustRect]);
+  }, [phase, isDragging, readViewport, processSelection, adjustRect]);
 
   const onContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -3176,9 +3296,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const handleClose = async (force: boolean = false) => {
     stopSpeech();
-    if (isPinned && !force) {
+    const session = overlaySessionRef.current;
+    if ((isPinned && !force) || !session || session.status === 'closing') {
       return;
     }
+    session.status = 'closing';
+    mountedRef.current = false;
     hoverEpochRef.current += 1;
     hoverBusyRef.current = false;
     setPhase('idle');
@@ -3221,12 +3344,22 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     stopWatch();
     if (isTauri()) {
       try {
-        await cmdCloseOverlay();
+        await closeNativeOverlay();
       } catch (e) {
         console.warn('cmdCloseOverlay error:', e);
+        if (overlaySessionRef.current === session) {
+          session.status = 'close-failed';
+          if (actionToastTimerRef.current) clearTimeout(actionToastTimerRef.current);
+          setActionToast({
+            message: '未能退出截图，请重试或按 Esc。',
+            actionLabel: '重试退出',
+            onAction: () => void handleCloseRef.current(true),
+          });
+        }
+        return;
       }
     }
-    onClose();
+    if (overlaySessionRef.current === session) onClose();
   };
   handleCloseRef.current = handleClose;
 

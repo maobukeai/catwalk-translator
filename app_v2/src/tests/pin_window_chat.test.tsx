@@ -51,6 +51,7 @@ vi.mock("../services/tauri", () => ({
     }
   ),
   cmdChatLlm: vi.fn(async () => "AI 回复成功"),
+  cmdCancelChatStream: vi.fn(async () => undefined),
   cmdShowMainWindow: vi.fn(async () => undefined),
 }));
 
@@ -167,7 +168,8 @@ describe("PinWindow AI 对话与双模态协同测试", () => {
           }),
         ]),
         expect.anything(),
-        expect.any(Function)
+        expect.any(Function),
+        expect.stringMatching(/^pin_chat_/),
       );
     });
 
@@ -198,7 +200,11 @@ describe("PinWindow AI 对话与双模态协同测试", () => {
     const input = await screen.findByTestId("pin-chat-input");
     fireEvent.change(input, { target: { value: "第一题" } });
     fireEvent.click(screen.getByTestId("pin-chat-send"));
+    const calls = stream.mock.calls;
+    const streamId = calls[calls.length - 1][3];
+    expect(streamId).toMatch(/^pin_chat_/);
     fireEvent.click(await screen.findByTestId("pin-chat-stop"));
+    expect(tauriService.cmdCancelChatStream).toHaveBeenCalledWith(streamId);
     fireEvent.change(input, { target: { value: "第二题" } });
     fireEvent.click(screen.getByTestId("pin-chat-send"));
     await act(async () => pending[0]("过期回答"));

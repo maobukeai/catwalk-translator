@@ -27,6 +27,7 @@ pub mod webdav;
 pub mod anki;
 pub mod glossary;
 pub mod autostart;
+pub mod webview_power;
 mod window_state;
 
 use commands::AppState;
@@ -45,6 +46,7 @@ pub fn bring_window_to_front(window: &tauri::WebviewWindow) {
         return;
     }
     commands::set_was_main_window_visible(true);
+    webview_power::resume_window(window);
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
@@ -96,6 +98,8 @@ fn wake_window_and_dispatch(app_h: tauri::AppHandle, event_name: &'static str) {
 
 fn dispatch_overlay_event(app_h: tauri::AppHandle, event_name: &'static str) {
     if let Some(window) = app_h.get_webview_window("main") {
+        // 先唤醒可能处于托盘休眠态的 WebView2，再派发截图事件，确保零丢键
+        webview_power::resume_window(&window);
         if !commands::is_overlay_active() {
             let was_vis =
                 window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
@@ -461,6 +465,7 @@ pub fn run() {
                                                     window.is_focused().unwrap_or(false);
                                                 if is_vis && is_focused {
                                                     let _ = window.hide();
+                                                    webview_power::schedule_window_suspend(&window, 800);
                                                 } else {
                                                     wake_window_and_dispatch(app.clone(), "trigger-toggle-window");
                                                 }
@@ -523,6 +528,9 @@ pub fn run() {
                         "minimize" => {
                             commands::set_was_main_window_visible(false);
                             let _ = window.hide();
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                webview_power::schedule_window_suspend(&main_win, 800);
+                            }
                         }
                         _ => {
                             if let Some(main_win) = app.get_webview_window("main") {
@@ -537,6 +545,9 @@ pub fn run() {
                 } else if window.label() == pin::PIN_QUICK_LABEL {
                     api.prevent_close();
                     let _ = window.hide();
+                    if let Some(pin_win) = window.app_handle().get_webview_window(pin::PIN_QUICK_LABEL) {
+                        webview_power::schedule_window_suspend(&pin_win, 800);
+                    }
                 }
             }
         })
@@ -747,51 +758,16 @@ pub fn run() {
                 if is_silent_launch {
                     eprintln!("[Startup] Launched with autostart/silent flag: window will stay hidden in background tray.");
                     commands::set_was_main_window_visible(false);
+                    // 静默自启留 5 秒窗口让前端完成初始化与更新检查，随后自动挂起 WebView2 节能
+                    webview_power::schedule_window_suspend(&main_win, 5000);
                 } else {
                     bring_window_to_front(&main_win);
                 }
             }
 
-
-            // Pre-warm OCR engines in background so first OCR call is instant.
-            // Priority: Rust-native ONNX engine (if models exist) → RapidOCR daemon.
-            crate::ocr::mark_ocr_warming();
-            std::thread::spawn(|| {
-                // ── 先预热 WinRT（发一张 1×1 白色 BMP 唤醒系统 OCR 服务）──
-                #[cfg(target_os = "windows")]
-                {
-                    let tiny_bmp = crate::ocr::make_warmup_bmp();
-                    match crate::ocr::execute_winrt_ocr(&tiny_bmp) {
-                        Ok(_) => eprintln!("[OCR] WinRT 预热完成 — 首次截图即时响应"),
-                        Err(e) => eprintln!("[OCR] WinRT 预热跳过: {}", e),
-                    }
-                }
-
-                if crate::onnx_ocr::model_files_present() {
-                    let engine = crate::onnx_ocr::get_engine();
-                    match engine.ensure_loaded() {
-                        Ok(()) => {
-                            let ver = crate::onnx_ocr::get_active_version().to_uppercase();
-                            let tiny_bmp = crate::ocr::make_warmup_bmp();
-                            let _ = engine.recognize_bmp(&tiny_bmp);
-                            eprintln!("[OCR] Rust 原生 ONNX 引擎已就绪并完成图预热 (PP-OCR{}, 无需 Python)", ver);
-                            crate::ocr::mark_onnx_ready();
-                        }
-                        Err(e) => {
-                            eprintln!("[OCR] ONNX 引擎加载失败, 回退 RapidOCR daemon: {}", e);
-                            crate::ocr::mark_onnx_failed();
-                        }
-                    }
-                } else if !crate::onnx_ocr::model_files_present() {
-                    eprintln!("[OCR] ONNX 模型缺失, 使用 RapidOCR daemon 预热");
-                }
-                // Warm the Python daemon only when the Rust engine is unavailable
-                if !crate::ocr::onnx_available() {
-                    let tiny_bmp = crate::ocr::make_warmup_bmp();
-                    let _ = crate::ocr::execute_native_ocr(&tiny_bmp);
-                    eprintln!("[OCR] Daemon warm-up complete. First OCR will be instant.");
-                }
-            });
+            // OCR 引擎采用完全按需懒加载 + 空闲自动卸载策略：
+            // 启动阶段不预热 WinRT / ONNX / Python daemon，避免未启用任何功能时
+            // 占用数百 MB 内存与 GPU 驱动常驻开销；首次截图或查词时再即时加载。
 
             Ok(())
         })

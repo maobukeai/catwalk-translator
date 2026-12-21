@@ -625,6 +625,7 @@ pub fn cmd_hide_main_window(app: tauri::AppHandle) {
         }
         crate::commands::set_was_main_window_visible(false);
         let _ = win.hide();
+        crate::webview_power::schedule_window_suspend(&win, 800);
     }
 }
 

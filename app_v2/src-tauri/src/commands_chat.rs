@@ -2,13 +2,13 @@
 //! (多端点兼容、鉴权注入、响应解析与密钥脱敏)。
 
 use crate::models::LlmConfig;
-use std::collections::HashMap;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
-};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::Notify;
 
-static ACTIVE_CHAT_STREAMS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+const MAX_EARLY_CHAT_CANCELS: usize = 128;
+static CHAT_STREAMS: OnceLock<Mutex<ChatStreams>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ChatClientKey {
@@ -68,31 +68,77 @@ fn get_pooled_chat_client(timeout_ms: u64) -> reqwest::Client {
     get_pooled_chat_client_in(pool, timeout_ms, &net)
 }
 
-fn active_chat_streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    ACTIVE_CHAT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct ChatStreams {
+    active: HashMap<String, Arc<Notify>>,
+    early_cancels: VecDeque<String>,
 }
 
-struct StreamCancelGuard {
-    id: Option<String>,
+impl ChatStreams {
+    fn start(&mut self, id: String, signal: Arc<Notify>) {
+        if let Some(index) = self.early_cancels.iter().position(|pending| pending == &id) {
+            self.early_cancels.remove(index);
+            signal.notify_one();
+        }
+        if let Some(previous) = self.active.insert(id, signal) {
+            previous.notify_one();
+        }
+    }
+
+    fn cancel(&mut self, id: String) {
+        if let Some(signal) = self.active.get(&id) {
+            signal.notify_one();
+        } else if !self.early_cancels.contains(&id) {
+            // The cancellation IPC can run before the asynchronous command starts.
+            if self.early_cancels.len() == MAX_EARLY_CHAT_CANCELS {
+                self.early_cancels.pop_front();
+            }
+            self.early_cancels.push_back(id);
+        }
+    }
 }
 
-impl Drop for StreamCancelGuard {
+fn chat_streams() -> &'static Mutex<ChatStreams> {
+    CHAT_STREAMS.get_or_init(Mutex::default)
+}
+
+struct ActiveChatStream<'a> {
+    registry: &'a Mutex<ChatStreams>,
+    id: String,
+    signal: Arc<Notify>,
+}
+
+impl Drop for ActiveChatStream<'_> {
     fn drop(&mut self) {
-        if let Some(id) = &self.id {
-            if let Ok(mut map) = active_chat_streams().lock() {
-                map.remove(id);
+        if let Ok(mut registry) = self.registry.lock() {
+            if registry.active.get(&self.id).is_some_and(|current| Arc::ptr_eq(current, &self.signal)) {
+                registry.active.remove(&self.id);
             }
         }
     }
 }
 
-/// 取消指定 stream_id 的后台 SSE 对话流，立即中断上游 HTTP 响应体读取，停止 Token 消耗。
+async fn run_cancellable_chat(
+    registry: &Mutex<ChatStreams>,
+    stream_id: Option<String>,
+    generation: impl Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let Some(id) = stream_id else { return generation.await };
+    let signal = Arc::new(Notify::new());
+    registry.lock().map_err(|_| "AI 对话状态不可用")?.start(id.clone(), Arc::clone(&signal));
+    let active = ActiveChatStream { registry, id, signal };
+    tokio::select! {
+        biased;
+        _ = active.signal.notified() => Err("已取消生成".to_string()),
+        reply = generation => reply,
+    }
+}
+
+/// 取消生成并中断当前的网络请求或重试等待。
 #[tauri::command]
 pub fn cmd_cancel_chat_stream(stream_id: String) {
-    if let Ok(map) = active_chat_streams().lock() {
-        if let Some(flag) = map.get(&stream_id) {
-            flag.store(true, Ordering::SeqCst);
-        }
+    if let Ok(mut registry) = chat_streams().lock() {
+        registry.cancel(stream_id);
     }
 }
 
@@ -863,9 +909,7 @@ fn visit_sse_lines(pending: &mut Vec<u8>, bytes: &[u8], mut visit: impl FnMut(&[
     }
 }
 
-/// 流式 LLM 对话：OpenAI 兼容端点走 SSE 增量解析并经 Channel 推送 delta；
-/// Gemini 原生端点或不支持流式的端点自动回退为一次性返回（单 delta 发完）。
-/// 返回值 = 完整回复文本（与非流式 cmd_chat_llm 一致，便于上层回退）。
+/// 渐进返回正文与思考过程。服务端不支持流式时，在同一可取消请求内回退。
 #[tauri::command]
 pub async fn cmd_chat_llm_stream(
     messages: Vec<ChatMessagePayload>,
@@ -873,28 +917,49 @@ pub async fn cmd_chat_llm_stream(
     on_delta: Channel<ChatStreamDelta>,
     stream_id: Option<String>,
 ) -> Result<String, String> {
+    run_cancellable_chat(chat_streams(), stream_id, async {
+        let mut emitted = false;
+        let reply = match request_chat_stream(&messages, &config, &on_delta, &mut emitted).await {
+            Err(_) if !emitted => {
+                let content = cmd_chat_llm(messages, config).await?;
+                send_chat_delta(&on_delta, content.clone(), None)?;
+                Ok(content)
+            }
+            result => result,
+        }?;
+        let _ = on_delta.send(ChatStreamDelta {
+            delta: String::new(),
+            reasoning: None,
+            done: true,
+        });
+        Ok(reply)
+    }).await
+}
+
+fn send_chat_delta(
+    channel: &Channel<ChatStreamDelta>,
+    delta: String,
+    reasoning: Option<String>,
+) -> Result<(), String> {
+    channel.send(ChatStreamDelta { delta, reasoning, done: false })
+        .map_err(|_| "对话窗口已关闭".to_string())
+}
+
+async fn request_chat_stream(
+    messages: &[ChatMessagePayload],
+    config: &LlmConfig,
+    on_delta: &Channel<ChatStreamDelta>,
+    emitted: &mut bool,
+) -> Result<String, String> {
     use futures_util::StreamExt;
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let _stream_guard = if let Some(ref sid) = stream_id {
-        if let Ok(mut map) = active_chat_streams().lock() {
-            map.insert(sid.clone(), Arc::clone(&cancel_flag));
-        }
-        StreamCancelGuard { id: Some(sid.clone()) }
-    } else {
-        StreamCancelGuard { id: None }
-    };
-
-    let plan = plan_chat_endpoints(&config)?;
+    let plan = plan_chat_endpoints(config)?;
 
     let client = get_pooled_chat_client(65000);
 
     let mut last_err = String::new();
 
     for target_url in &plan.candidate_urls {
-        if cancel_flag.load(Ordering::SeqCst) {
-            return Err("已取消生成".to_string());
-        }
         let final_url = finalize_chat_url(&plan, target_url);
         let is_native_gemini_endpoint = final_url.contains(":generateContent");
 
@@ -912,7 +977,7 @@ pub async fn cmd_chat_llm_stream(
             final_url.clone()
         };
 
-        let body = build_chat_body(&plan, &messages, is_native_gemini_endpoint, !is_native_gemini_endpoint);
+        let body = build_chat_body(&plan, messages, is_native_gemini_endpoint, !is_native_gemini_endpoint);
 
         let res = match crate::translator::send_request_with_retry(|| {
             apply_chat_auth(client.post(&req_url), &plan, is_native_gemini_endpoint).json(&body)
@@ -963,10 +1028,6 @@ pub async fn cmd_chat_llm_stream(
             let mut stream_err: Option<String> = None;
             let mut done = false;
             loop {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    stream_err = Some("已取消生成".to_string());
-                    break;
-                }
                 let next_res = tokio::time::timeout(
                     std::time::Duration::from_secs(25),
                     stream.next(),
@@ -984,10 +1045,6 @@ pub async fn cmd_chat_llm_stream(
                         break;
                     }
                 };
-                if cancel_flag.load(Ordering::SeqCst) {
-                    stream_err = Some("已取消生成".to_string());
-                    break;
-                }
                 // Some compatible endpoints omit the final newline.
                 let bytes = chunk.as_deref().unwrap_or(b"\n");
                 visit_sse_lines(&mut pending_line, bytes, |line| {
@@ -1007,12 +1064,9 @@ pub async fn cmd_chat_llm_stream(
 
                         if content_opt.is_some() || reasoning_opt.is_some() {
                             let c_str = content_opt.unwrap_or_default();
-                            if on_delta.send(ChatStreamDelta {
-                                delta: c_str.clone(),
-                                reasoning: reasoning_opt.clone(),
-                                done: false,
-                            }).is_err() {
-                                cancel_flag.store(true, Ordering::SeqCst);
+                            *emitted = true;
+                            if let Err(error) = send_chat_delta(on_delta, c_str.clone(), reasoning_opt.clone()) {
+                                stream_err = Some(error);
                                 done = true;
                                 return;
                             }
@@ -1031,17 +1085,12 @@ pub async fn cmd_chat_llm_stream(
             if let Some(error) = stream_err {
                 // Retrying after the first delta would append a second reply to
                 // the partial one already delivered to the UI.
-                if !full.is_empty() || !full_reasoning.is_empty() { return Err(error); }
+                if *emitted { return Err(error); }
                 last_err = error;
                 continue;
             }
 
             if !full.trim().is_empty() || !full_reasoning.trim().is_empty() {
-                let _ = on_delta.send(ChatStreamDelta {
-                    delta: String::new(),
-                    reasoning: None,
-                    done: true,
-                });
                 if !full_reasoning.trim().is_empty() && !full.trim().is_empty() {
                     return Ok(format!("<think>\n{}\n</think>\n\n{}", full_reasoning.trim(), full));
                 } else if !full.trim().is_empty() {
@@ -1051,6 +1100,7 @@ pub async fn cmd_chat_llm_stream(
                 }
             }
             last_err = "流式响应结束但未产出文本".to_string();
+            if *emitted { return Err(last_err); }
             continue;
         }
 
@@ -1068,16 +1118,8 @@ pub async fn cmd_chat_llm_stream(
         };
 
         if let Some(content) = extract_chat_reply(&json) {
-            let _ = on_delta.send(ChatStreamDelta {
-                delta: content.clone(),
-                reasoning: None,
-                done: false,
-            });
-            let _ = on_delta.send(ChatStreamDelta {
-                delta: String::new(),
-                reasoning: None,
-                done: true,
-            });
+            *emitted = true;
+            send_chat_delta(on_delta, content.clone(), None)?;
             return Ok(content);
         }
 
@@ -1094,6 +1136,65 @@ pub async fn cmd_chat_llm_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_before_registration_skips_the_generation() {
+        let registry = Mutex::new(ChatStreams::default());
+        registry.lock().unwrap().cancel("early".to_string());
+
+        let result = run_cancellable_chat(&registry, Some("early".to_string()), async {
+            panic!("cancelled generation started")
+        }).await;
+
+        assert_eq!(result, Err("已取消生成".to_string()));
+        let registry = registry.lock().unwrap();
+        assert!(registry.active.is_empty());
+        assert!(registry.early_cancels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_chat_closes_http_while_the_provider_is_silent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{timeout, Duration};
+
+        for send_headers in [false, true] {
+            let registry = Mutex::new(ChatStreams::default());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let (body_ready, body_started) = tokio::sync::oneshot::channel();
+
+            let generation = async {
+                let mut reply = client.get(url).send().await.map_err(|e| e.to_string())?;
+                let _ = body_ready.send(());
+                reply.chunk().await.map_err(|e| e.to_string())?;
+                Ok("unexpected response".to_string())
+            };
+            let provider = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                if send_headers {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+                    body_started.await.unwrap();
+                }
+                registry.lock().unwrap().cancel("quiet".to_string());
+                match socket.read(&mut [0_u8]).await {
+                    Ok(n) => assert_eq!(n, 0),
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+                }
+            };
+
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(run_cancellable_chat(&registry, Some("quiet".to_string()), generation), provider)
+            }).await.expect("cancelling must wake the pending HTTP request and close its connection");
+            assert_eq!(result, Err("已取消生成".to_string()));
+            assert!(registry.lock().unwrap().active.is_empty());
+        }
+    }
 
     #[test]
     fn fragmented_stream_preserves_multibyte_text() {

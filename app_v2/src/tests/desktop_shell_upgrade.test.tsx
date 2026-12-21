@@ -8,9 +8,20 @@ import App from "../App";
 import * as tauriService from "../services/tauri";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import { DEFAULT_SETTINGS } from "../services/defaultSettings";
+import type { EventCallback, listen as listenEvent } from "@tauri-apps/api/event";
+import type { ClipboardPayload } from "../components/ClipboardToast";
 
 const mockStartResizeDragging = vi.fn().mockResolvedValue(undefined);
 const mockStartDragging = vi.fn().mockResolvedValue(undefined);
+const mockListen = vi.hoisted(() => vi.fn<typeof listenEvent>());
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: mockListen,
+  once: vi.fn(async () => () => {}),
+  emit: vi.fn(async () => {}),
+  emitTo: vi.fn(async () => {}),
+  TauriEvent: {},
+}));
 
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
@@ -41,6 +52,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 describe("Desktop Shell Upgrade Test Suite", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockListen.mockReset().mockResolvedValue(() => {});
     localStorage.clear();
     sessionStorage.clear();
     localStorage.setItem("catwalk_onboarding_v1", "1");
@@ -202,7 +214,7 @@ describe("Desktop Shell Upgrade Test Suite", () => {
     const input = await screen.findByRole("textbox", { name: "原文输入" });
     expect(input).toHaveValue("Subsurface Scattering");
 
-    // catwalk:ask-ai persists pending context, switches to AI tab and dispatches ai-context-ready
+    // The lazy AI tab consumes the handoff once it opens.
     await act(async () => {
       window.dispatchEvent(
         new CustomEvent("catwalk:ask-ai", {
@@ -210,11 +222,14 @@ describe("Desktop Shell Upgrade Test Suite", () => {
         })
       );
     });
-    expect(JSON.parse(sessionStorage.getItem("catwalk_pending_ai_context") || "{}")).toEqual({
+    const context = await screen.findByTestId("ai-chat-context-banner");
+    expect(context).toHaveTextContent("Ambient Occlusion");
+    expect(context).toHaveTextContent("环境光遮蔽");
+    expect(aiReadySpy).toHaveBeenCalledTimes(1);
+    expect(aiReadySpy.mock.calls[0][0].detail).toEqual({
       source: "Ambient Occlusion",
       translation: "环境光遮蔽",
     });
-    expect(aiReadySpy).toHaveBeenCalledTimes(1);
 
     // request-close-confirm DOM fallback opens CloseConfirmModal
     await act(async () => {
@@ -224,6 +239,55 @@ describe("Desktop Shell Upgrade Test Suite", () => {
 
     window.removeEventListener("catwalk:ai-context-ready", aiReadySpy);
     showMainSpy.mockRestore();
+  });
+
+  it("receives a native lookup popup handoff, opens the translator and disposes its listener", async () => {
+    vi.spyOn(tauriService, "isTauri").mockReturnValue(true);
+    const showMain = vi.spyOn(tauriService, "cmdShowMainWindow").mockResolvedValue(undefined);
+    const unlisten = vi.fn();
+    const eventName = "catwalk:open-in-translator";
+    let receive: EventCallback<{ text: string }> | undefined;
+    mockListen.mockImplementation(async (name, handler) => {
+      if (name === eventName) {
+        receive = handler as typeof receive;
+        return unlisten;
+      }
+      return () => {};
+    });
+    const { unmount } = render(<App />);
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    await screen.findByTestId("settings-workspace-sidebar");
+    await waitFor(() => expect(mockListen).toHaveBeenCalledWith(eventName, expect.any(Function), { target: "main" }));
+
+    act(() => receive?.({ event: eventName, id: 1, payload: { text: "Fresnel reflection" } }));
+    expect(await screen.findByRole("textbox", { name: "原文输入" })).toHaveValue("Fresnel reflection");
+    expect(showMain).toHaveBeenCalledTimes(1);
+    unmount();
+    await waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps a queued clipboard-watch result when the previous pin finishes in the same update", async () => {
+    vi.spyOn(tauriService, "isTauri").mockReturnValue(true);
+    let finishPin!: () => void;
+    const pin = vi.spyOn(tauriService, "cmdOpenPin").mockImplementation(() => new Promise((resolve) => { finishPin = resolve; }));
+    const eventName = "clipboard-watched";
+    type WatchResult = Pick<ClipboardPayload, "original" | "translated" | "sourceTier">;
+    let receive: EventCallback<WatchResult> | undefined;
+    mockListen.mockImplementation(async (name, handler) => {
+      if (name === eventName) receive = handler as typeof receive;
+      return () => {};
+    });
+    render(<App />);
+    await waitFor(() => expect(receive).toBeDefined());
+    act(() => receive?.({ event: eventName, id: 1, payload: { original: "Roughness", translated: "粗糙度", sourceTier: "Preset" } }));
+    fireEvent.click(screen.getByTestId("clipboard-pin-btn"));
+    expect(pin).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      receive?.({ event: eventName, id: 2, payload: { original: "Normal Map", translated: "法线贴图", sourceTier: "Preset" } });
+      finishPin();
+    });
+    expect(screen.getByTestId("clipboard-toast-card")).toHaveTextContent("法线贴图");
   });
 
   it("CheatSheetModal includes main window shortcuts while retaining all 4 category testIds", () => {

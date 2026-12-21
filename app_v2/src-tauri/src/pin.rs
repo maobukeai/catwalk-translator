@@ -175,7 +175,8 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
         let is_vis = win.is_visible().unwrap_or(false);
         let is_min = win.is_minimized().unwrap_or(false);
         if !is_vis || is_min {
-            // 没打开或最小化状态：弹出到鼠标位置
+            // 没打开或最小化状态：先唤醒 WebView2，再弹出到鼠标位置
+            crate::webview_power::resume_window(&win);
             let (cx, cy) = cursor_pos().unwrap_or((960, 540));
             let scale = monitor_dpi_scale(cx, cy).unwrap_or(1.0);
             let phys_w = (logical_w * scale) as u32;
@@ -237,6 +238,7 @@ pub async fn cmd_reposition_pin_to_cursor(app: tauri::AppHandle, label: String) 
         format!("pin_{}", label)
     };
     if let Some(win) = app.get_webview_window(&actual_label) {
+        crate::webview_power::resume_window(&win);
         let (logical_w, logical_h) = (460.0, 520.0);
         let (px, py) = calculate_popup_position(logical_w, logical_h);
         let (cx, cy) = cursor_pos().unwrap_or((960, 540));

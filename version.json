@@ -1,21 +1,21 @@
 {
-  "version": "0.4.3",
+  "version": "0.4.4",
   "name": "猫步翻译",
-  "release_date": "2026-12-04",
+  "release_date": "2026-12-21",
   "download_url": "https://github.com/maobukeai/catwalk-translator/releases",
-  "release_notes": "1. 彻底修复设置页切换左侧出现空白右移的 Bug：将默认 position: relative 移入 CSS @layer base（避免覆盖 Tailwind v4 的 fixed/absolute/sticky 定位类），并将设置保存提示 Toast 通过 Portal 挂载至 document.body，同时左锚定设置页容器并移除 <main> transform 截留，彻底杜绝保存提示挤占左侧栏位；\n2. 同步修复全局 fixed/absolute 玻璃浮层（快捷热键 Toast、有道浮窗、标注输入框）在 Tailwind v4 下的定位层叠冲突；\n3. 包含 v0.4.2 全部核心升级：单行紧凑翻译工具栏、多语种极速并发广播、全系统 14+ 处真实半透明磨砂模糊弹窗、防下滑闪烁、Tauri 36+ 格式文件拖入、760px 小窗适配与全设置页文案精简。",
+  "release_notes": "1. 彻底修复后台空闲 CPU 飙高与内存占用过高问题：新增 Windows WebView2 隐藏即不可见、低内存模式与延迟 TrySuspend 休眠机制（唤起/热键前毫秒级自动 Resume），后台托盘空闲 CPU 降至 0%；\n2. 重构 OCR 与缓存内存策略：移除启动无条件预热，改为首次按需懒加载 + 空闲 3 分钟自动卸载 ONNX 会话与线程池，默认零 GPU 驱动常驻开销的轻量 CPU 推理（主进程私有内存降低 95%+，总私有内存直降 74%），关闭截图覆盖层立即释放整屏 BMP 缓存；\n3. 前端渲染降载：极光背景改为零帧耗静态径向光晕、移除首页常驻脉冲动画，窗口隐藏时全局冻结 CSS 动画并暂停 OCR 状态轮询；\n4. 包含近期多项功能与细节增强：双语导出、查词历史、原位擦除（inpaint）与窗口几何恢复优化。",
   "assets": [
     {
-      "name": "MaobuTranslator_0.4.3_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.3/MaobuTranslator_0.4.3_x64-setup.exe",
-      "size": 9414408,
-      "sha256": "a0bcb35fcab50bcb46fecefdda1701858ab56adb0cc228c81cc210b3e1744d6d"
+      "name": "MaobuTranslator_0.4.4_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.4/MaobuTranslator_0.4.4_x64-setup.exe",
+      "size": 9577695,
+      "sha256": "5fe5e71a1d33a05f3e9b30f70d14a7ba53796871b8e3dedfa8d595495c5c6c49"
     },
     {
-      "name": "猫步翻译_0.4.3_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.3/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.3_x64-setup.exe",
-      "size": 9414408,
-      "sha256": "a0bcb35fcab50bcb46fecefdda1701858ab56adb0cc228c81cc210b3e1744d6d"
+      "name": "猫步翻译_0.4.4_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.4/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.4_x64-setup.exe",
+      "size": 9577695,
+      "sha256": "5fe5e71a1d33a05f3e9b30f70d14a7ba53796871b8e3dedfa8d595495c5c6c49"
     }
   ]
 }

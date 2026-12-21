@@ -35,6 +35,33 @@ describe('translation request lifecycle', () => {
     await waitFor(() => expect(translate).toHaveBeenCalledWith(expect.objectContaining({ targetLang: 'zh-CN' })));
   });
 
+  it('does not duplicate the full comparison request for long passages in auto mode', async () => {
+    const original = 'Long source sentence. '.repeat(52).trim();
+    const translate = vi.spyOn(api, 'cmdUniversalTranslate').mockResolvedValue(result(original, '整段译文'));
+    render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText={original} />);
+
+    expect(await screen.findAllByText('整段译文')).not.toHaveLength(0);
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(api.cmdTranslatePhrasesStyled).not.toHaveBeenCalled();
+  });
+
+  it('applies newly enabled auto-favorite only once when reusing a translation', async () => {
+    const source = 'Roughness Map';
+    const translate = vi.spyOn(api, 'cmdUniversalTranslate').mockResolvedValue(result(source, '粗糙度贴图'));
+    const { rerender } = render(<DualPaneTranslator settings={DEFAULT_SETTINGS} initialText={source} />);
+    await waitFor(() => expect(api.saveTranslationHistory).toHaveBeenCalledWith(source, '粗糙度贴图', 'Online Fallback', false));
+    rerender(<DualPaneTranslator settings={{ ...DEFAULT_SETTINGS, autoFavoriteQualityTerms: true }} initialText={source} />);
+    const input = screen.getByRole('textbox');
+    for (let i = 0; i < 2; i++) {
+      fireEvent.change(input, { target: { value: '' } });
+      fireEvent.change(input, { target: { value: source } });
+      expect(await screen.findByTestId('export-text-button')).toBeEnabled();
+    }
+    expect(api.saveTranslationHistory).toHaveBeenCalledTimes(2);
+    expect(api.saveTranslationHistory).toHaveBeenLastCalledWith(source, '粗糙度贴图', 'Online Fallback', 'auto');
+    expect(translate).toHaveBeenCalledTimes(1);
+  });
+
   it('does not restore a late translation after clearing the input', async () => {
     const pending = deferred<UniversalTranslationResponse>();
     const translate = vi.spyOn(api, 'cmdUniversalTranslate').mockReturnValue(pending.promise);

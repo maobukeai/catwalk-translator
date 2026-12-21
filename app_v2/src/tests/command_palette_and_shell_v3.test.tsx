@@ -13,8 +13,10 @@ import { createMockIpcHarness, getActiveHarness } from "./harness/tauriIpcMock";
 import type { PinPayload, UserGlossaryEntry } from "../services/types";
 
 const eventListeners = vi.hoisted(() => new Map<string, (ev: { payload: any }) => void>());
+const emitTo = vi.hoisted(() => vi.fn(async (_target: string, _event: string, _payload: unknown) => {}));
 
 vi.mock("@tauri-apps/api/event", () => ({
+  emitTo,
   listen: vi.fn(async (eventName: string, cb: (ev: { payload: any }) => void) => {
     eventListeners.set(eventName, cb);
     return () => {
@@ -289,7 +291,6 @@ describe("Wave 3 Command Hub & Desktop Shell v3 Suite", () => {
     function wireLookupIpc(initialPayload: LookupPayload) {
       createMockIpcHarness();
       const glossarySaved: UserGlossaryEntry[] = [];
-      let showMainCount = 0;
       let hideCount = 0;
 
       (getActiveHarness()!.invokeMock as any).mockImplementation(async (cmd: string, args?: any) => {
@@ -297,10 +298,6 @@ describe("Wave 3 Command Hub & Desktop Shell v3 Suite", () => {
         if (cmd === "cmd_get_lookup_payload") return initialPayload;
         if (cmd === "cmd_upsert_custom_glossary_entry") {
           glossarySaved.push(args.entry);
-          return undefined;
-        }
-        if (cmd === "cmd_show_main_window") {
-          showMainCount += 1;
           return undefined;
         }
         if (cmd === "cmd_hide_lookup_popup") {
@@ -312,7 +309,6 @@ describe("Wave 3 Command Hub & Desktop Shell v3 Suite", () => {
       (window as any).__TAURI_INTERNALS__ = {};
       return {
         glossarySaved,
-        getShowMainCount: () => showMainCount,
         getHideCount: () => hideCount,
       };
     }
@@ -331,10 +327,7 @@ describe("Wave 3 Command Hub & Desktop Shell v3 Suite", () => {
         },
         tsMs: 9001,
       };
-      const { glossarySaved, getShowMainCount, getHideCount } = wireLookupIpc(payload);
-      const openEvents: string[] = [];
-      const onOpen = (e: Event) => openEvents.push((e as CustomEvent<{ text: string }>).detail.text);
-      window.addEventListener("catwalk:open-in-translator", onOpen);
+      const { glossarySaved, getHideCount } = wireLookupIpc(payload);
 
       render(<LookupPopupApp />);
       expect(await screen.findByText("Subsurface Scattering")).toBeInTheDocument();
@@ -361,12 +354,11 @@ describe("Wave 3 Command Hub & Desktop Shell v3 Suite", () => {
       fireEvent.click(openMainBtn);
 
       await waitFor(() => {
-        expect(getShowMainCount()).toBe(1);
+        expect(emitTo).toHaveBeenCalledExactlyOnceWith("main", "catwalk:open-in-translator", {
+          text: "Subsurface Scattering",
+        });
         expect(getHideCount()).toBe(1);
       });
-      expect(openEvents).toEqual(["Subsurface Scattering"]);
-
-      window.removeEventListener("catwalk:open-in-translator", onOpen);
     });
   });
 

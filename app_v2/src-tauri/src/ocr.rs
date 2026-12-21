@@ -24,6 +24,10 @@ fn mark_ocr_failed() {
     OCR_RUNTIME_STATE.store(3, Ordering::SeqCst);
 }
 
+pub fn mark_onnx_idle() {
+    ONNX_RUNTIME_STATE.store(0, Ordering::SeqCst);
+}
+
 pub fn mark_onnx_ready() {
     ONNX_RUNTIME_STATE.store(2, Ordering::SeqCst);
 }
@@ -46,13 +50,17 @@ pub fn runtime_status() -> crate::models::OcrEngineStatus {
         let onnx_state = ONNX_RUNTIME_STATE.load(Ordering::SeqCst);
         let onnx_note = match onnx_state {
             // 状态文案与真实执行提供器一致:DirectML 可能注册失败或基准输给 CPU,
-            // 由 onnx_ocr 的启动基准给出结论,不再无条件宣称"GPU 加速"。
+            // 由 onnx_ocr 的执行提供器选择给出结论,不再无条件宣称"GPU 加速"。
             2 => format!(
                 "· Rust 原生 PP-OCR{} 引擎已就绪 ({})",
                 active_ver,
                 crate::onnx_ocr::accel_status_text()
             ),
             3 => "· Rust 原生 ONNX 引擎加载失败".to_string(),
+            _ if crate::onnx_ocr::model_files_present() => format!(
+                "· Rust 原生 PP-OCR{} 引擎已就绪 (按需加载 · 省内存)",
+                active_ver
+            ),
             _ => "· Rust 原生 ONNX 引擎待命".to_string(),
         };
         let detail = if rapid_state == 2 {
@@ -332,8 +340,23 @@ fn launch_daemon() -> Result<OcrDaemon, String> {
 
 // ─── Windows Native WinRT OCR (Sub-20ms Ultra-Fast Extraction) ─────────────────
 
+#[cfg(any(target_os = "windows", test))]
+struct WinRtWord {
+    text: String,
+    left: i32,
+    right: i32,
+}
+
 #[cfg(target_os = "windows")]
 pub fn execute_winrt_ocr(crop_bmp_bytes: &[u8]) -> Result<OcrResult, String> {
+    recognize_winrt(crop_bmp_bytes, None)
+}
+
+#[cfg(target_os = "windows")]
+fn recognize_winrt(
+    crop_bmp_bytes: &[u8],
+    mut word_rows: Option<&mut Vec<Vec<WinRtWord>>>,
+) -> Result<OcrResult, String> {
     use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::BitmapDecoder;
@@ -420,14 +443,22 @@ pub fn execute_winrt_ocr(crop_bmp_bytes: &[u8]) -> Result<OcrResult, String> {
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
+        let mut line_words = Vec::new();
 
         if let Ok(words_vec) = line.Words() {
             for word in words_vec {
                 if let Ok(rect) = word.BoundingRect() {
-                    min_x = min_x.min(rect.X.round() as i32);
+                    let left = rect.X.round() as i32;
+                    let right = (rect.X + rect.Width).round() as i32;
+                    min_x = min_x.min(left);
                     min_y = min_y.min(rect.Y.round() as i32);
-                    max_x = max_x.max((rect.X + rect.Width).round() as i32);
+                    max_x = max_x.max(right);
                     max_y = max_y.max((rect.Y + rect.Height).round() as i32);
+                    if word_rows.is_some() {
+                        if let Ok(text) = word.Text() {
+                            line_words.push(WinRtWord { text: text.to_string(), left, right });
+                        }
+                    }
                 }
             }
         }
@@ -453,6 +484,9 @@ pub fn execute_winrt_ocr(crop_bmp_bytes: &[u8]) -> Result<OcrResult, String> {
                 height,
             },
         });
+        if let Some(word_rows) = word_rows.as_mut() {
+            word_rows.push(line_words);
+        }
     }
 
     mark_ocr_ready();
@@ -616,15 +650,20 @@ fn execute_native_ocr_with_retry(crop_bmp_bytes: &[u8], restart_depth: u32) -> R
         drop(engine);
         match onnx_result {
             Ok(res) if !res.blocks.is_empty() => {
+                mark_onnx_ready();
                 let ver = crate::onnx_ocr::get_active_version().to_uppercase();
                 eprintln!("[OCR] Rust 原生 ONNX OCR (PP-OCR{}) 完成 — 纯离线推理", ver);
                 return Ok(rescue_fragmented_onnx(crop_bmp_bytes, res));
             }
             Ok(_) => {
+                mark_onnx_ready();
                 any_native_succeeded = true;
                 eprintln!("[OCR] ONNX OCR 返回空结果，尝试 WinRT...");
             }
             Err(e) => {
+                if !crate::onnx_ocr::get_engine().is_loaded() {
+                    mark_onnx_failed();
+                }
                 eprintln!("[OCR] ONNX OCR 错误 ({})，降级 WinRT...", e);
                 last_err = Some(format!("ONNX OCR error: {}", e));
             }
@@ -1221,8 +1260,13 @@ fn rescue_large_fragmented_rows(primary: &OcrResult, alternate: &OcrResult) -> O
 /// A recognizer can append a few letters from a nearby icon to an otherwise
 /// correct prose row. Only drop that tail when a second engine sees the same
 /// physical row, ends before the suspect pixels, and agrees on the preceding
-/// words. This is deliberately stricter than choosing the shorter OCR result.
-fn rescue_unconfirmed_short_tails(primary: &OcrResult, alternate: &OcrResult) -> Option<OcrResult> {
+/// words. The caller must also verify the disputed pixels before replacement.
+#[cfg(any(target_os = "windows", test))]
+fn repair_short_tails(
+    primary: &OcrResult,
+    alternate: &OcrResult,
+    mut confirm: impl FnMut(&TextBlock, &TextBlock) -> bool,
+) -> Option<OcrResult> {
     let mut replaced = vec![false; primary.blocks.len()];
     let mut additions = Vec::new();
     for alt in &alternate.blocks {
@@ -1255,10 +1299,7 @@ fn rescue_unconfirmed_short_tails(primary: &OcrResult, alternate: &OcrResult) ->
         }
         let primary_text = matching.iter().map(|&i| primary.blocks[i].text.as_str())
             .collect::<Vec<_>>().join(" ");
-        let Some((before_tail, tail)) = primary_text.trim().rsplit_once(' ') else { continue };
-        if !(1..=3).contains(&tail.len()) || !tail.chars().all(|c| c.is_ascii_alphabetic()) {
-            continue;
-        }
+        let Some(before_tail) = short_icon_tail_prefix(&primary_text) else { continue };
         let preceding_word = before_tail.split_whitespace().last().unwrap_or_default();
         if preceding_word.chars().count() < 4
             || !alt.text.trim_end().to_ascii_lowercase().ends_with(&preceding_word.to_ascii_lowercase())
@@ -1274,6 +1315,9 @@ fn rescue_unconfirmed_short_tails(primary: &OcrResult, alternate: &OcrResult) ->
         let mut recovered = alt.clone();
         recovered.box_rect.y = top;
         recovered.box_rect.height = (bottom - top).max(1) as u32;
+        if !confirm(last, &recovered) {
+            continue;
+        }
         for i in matching {
             replaced[i] = true;
         }
@@ -1290,19 +1334,215 @@ fn rescue_unconfirmed_short_tails(primary: &OcrResult, alternate: &OcrResult) ->
     Some(OcrResult { blocks })
 }
 
-#[cfg(target_os = "windows")]
-fn suspected_icon_tail(text: &str) -> Option<&str> {
+#[cfg(any(target_os = "windows", test))]
+fn short_icon_tail_prefix(text: &str) -> Option<&str> {
     let (prefix, tail) = text.trim().rsplit_once(' ')?;
-    if prefix.split_whitespace().count() < 3 || !(1..=2).contains(&tail.len())
+    if !(1..=2).contains(&tail.len())
         || !tail.bytes().all(|c| c.is_ascii_lowercase())
         || matches!(tail, "a" | "an" | "as" | "at" | "be" | "by" | "do" | "go"
             | "he" | "if" | "in" | "is" | "it" | "me" | "my" | "no"
-            | "of" | "on" | "or" | "so" | "to" | "up" | "us" | "we")
+            | "of" | "on" | "or" | "so" | "to" | "up" | "us" | "we"
+            | "px" | "pt" | "em" | "ms" | "ns" | "mm" | "cm" | "km" | "kg" | "hz")
         || prefix.split_whitespace().last()?.len() < 4
     {
         return None;
     }
     Some(prefix)
+}
+
+#[cfg(target_os = "windows")]
+fn suspected_icon_tail(text: &str) -> Option<&str> {
+    let prefix = short_icon_tail_prefix(text)?;
+    (prefix.split_whitespace().count() >= 3).then_some(prefix)
+}
+
+#[cfg(target_os = "windows")]
+fn looks_like_split_icon_tail(block: &TextBlock) -> bool {
+    let rect = block.box_rect;
+    block.confidence < 0.96
+        && (20..=64).contains(&rect.height)
+        && rect.width >= rect.height.saturating_mul(2)
+        && short_icon_tail_prefix(&block.text)
+            .is_some_and(|prefix| prefix.bytes().all(|byte| byte.is_ascii_alphabetic() || byte == b' '))
+}
+
+#[cfg(target_os = "windows")]
+fn has_aligned_left_phrase(blocks: &[TextBlock], last: &TextBlock) -> bool {
+    let rect = last.box_rect;
+    blocks.iter().any(|previous| {
+        let other = previous.box_rect;
+        let gap = rect.x - (other.x + other.width as i32);
+        let center_delta = ((rect.y + rect.height as i32 / 2)
+            - (other.y + other.height as i32 / 2)).abs();
+        (-2..=rect.height as i32 / 2).contains(&gap)
+            && center_delta <= rect.height.min(other.height) as i32 / 3
+            && previous.text.split_whitespace()
+                .filter(|word| word.bytes().all(|byte| byte.is_ascii_alphabetic()))
+                .count() >= 2
+    })
+}
+
+/// Review a suspect tail only when the recognizer also found an adjacent
+/// preceding phrase on the same row. A stand-alone short label cannot trigger it.
+#[cfg(target_os = "windows")]
+fn should_review_split_icon_tails(result: &OcrResult) -> bool {
+    result.blocks.iter().any(|last|
+        looks_like_split_icon_tail(last) && has_aligned_left_phrase(&result.blocks, last))
+}
+
+/// Look for a clear gap followed by a short, wide colored mark on a light
+/// background. Return the end of the text ink and a safe crop edge in the gap.
+#[cfg(any(target_os = "windows", test))]
+fn inline_icon_boundary(
+    image: &[u8], frame_width: u32, frame_height: u32, rect: BoundingBox,
+) -> Option<(i32, i32)> {
+    if rect.x < 0 || rect.y < 0 || !(20..=54).contains(&rect.height)
+        || rect.width < rect.height * 2
+        || (rect.x as u32).checked_add(rect.width)? > frame_width
+        || (rect.y as u32).checked_add(rect.height)? > frame_height
+    {
+        return None;
+    }
+    let h = rect.height as i32;
+    let right = rect.x + rect.width as i32;
+    let start = right - h * 3 / 2;
+    let mut columns = Vec::new();
+    for x in start..right {
+        let mut clear = true;
+        let mut colored = None;
+        for y in rect.y..rect.y + h {
+            let offset = 54 + ((y as usize * frame_width as usize + x as usize) * 4);
+            let channels = image.get(offset..offset + 3)?;
+            let low = channels[0].min(channels[1]).min(channels[2]);
+            let high = channels[0].max(channels[1]).max(channels[2]);
+            clear &= low >= 205;
+            if low < 170 && high - low >= 45 {
+                let (top, _) = colored.unwrap_or((y, y));
+                colored = Some((top, y));
+            }
+        }
+        columns.push((clear, colored));
+    }
+    let last_ink = columns.iter().rposition(|(_, color)| color.is_some())?;
+    if right - 1 - (start + last_ink as i32) > h / 5 { return None; }
+
+    let mut index = 1;
+    while index < last_ink {
+        if !columns[index].0 {
+            index += 1;
+            continue;
+        }
+        let gap = index;
+        while index < last_ink && columns[index].0 { index += 1; }
+        let gap_width = (index - gap) as i32;
+        if gap_width < (h / 7).max(3) || columns[gap - 1].1.is_none() { continue; }
+        let tail = &columns[index..=last_ink];
+        let tail_w = tail.len() as i32;
+        if !(h * 3 / 5..=h).contains(&tail_w) { continue; }
+        let mut top = i32::MAX;
+        let mut bottom = i32::MIN;
+        let mut ink_columns = 0;
+        for (_, colored) in tail {
+            if let Some((lo, hi)) = colored {
+                top = top.min(*lo);
+                bottom = bottom.max(*hi);
+                ink_columns += 1;
+            }
+        }
+        if ink_columns * 4 < tail_w * 3 { continue; }
+        let tail_h = bottom - top + 1;
+        if (h / 4..=h * 3 / 5).contains(&tail_h) && tail_w * 3 >= tail_h * 4 {
+            let text_right = start + gap as i32;
+            return Some((text_right, text_right + gap_width / 2));
+        }
+    }
+    None
+}
+
+// A crop ending at WinRT's last word cannot tell an icon from a real unit
+// that WinRT missed. Check the excluded pixels in the original image first.
+#[cfg(any(target_os = "windows", test))]
+fn icon_follows_text(
+    image: &[u8], width: u32, height: u32, rect: BoundingBox, text_right: i32,
+) -> bool {
+    inline_icon_boundary(image, width, height, rect)
+        .is_some_and(|(ink_end, _)| ink_end.abs_diff(text_right) <= rect.height / 6)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn confirms_unchanged_inline_word(source: &TextBlock, blocks: &[TextBlock]) -> bool {
+    matches!(blocks, [one] if one.confidence >= 0.97 && one.text.trim() == source.text.trim())
+}
+
+/// The transcript can already be right while its detector box includes a
+/// link icon. Only shorten the right edge if the narrow crop rereads the
+/// entire word exactly, leaving other rows and the transcript untouched.
+#[cfg(target_os = "windows")]
+fn tighten_confirmed_inline_icon_bounds(image: &[u8], mut primary: OcrResult) -> OcrResult {
+    if image.len() < 54 || &image[..2] != b"BM" { return primary; }
+    let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
+    let height = i32::from_le_bytes(image[22..26].try_into().unwrap());
+    if width == 0 || width > 10000 || !(-10000..=-1).contains(&height) { return primary; }
+    let height = height.unsigned_abs();
+    let mut attempts = 0;
+    for index in 0..primary.blocks.len() {
+        if attempts >= 2 { break; }
+        let block = &primary.blocks[index];
+        let word = block.text.trim();
+        if block.confidence < 0.98 || block.box_rect.width > 210 || !(5..=20).contains(&word.len())
+            || !word.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || !has_aligned_left_phrase(&primary.blocks, block)
+        { continue; }
+        let rect = block.box_rect;
+        let Some((text_right, crop_right)) = inline_icon_boundary(image, width, height, rect) else { continue; };
+        let x = (rect.x - 4).max(0);
+        let y = (rect.y - 4).max(0);
+        let bottom = (rect.y + rect.height as i32 + 4).min(height as i32);
+        let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
+            x, y, width: (crop_right - x) as u32, height: (bottom - y) as u32,
+        }) else { continue; };
+        attempts += 1;
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue; };
+        if confirms_unchanged_inline_word(block, &found.blocks) {
+            primary.blocks[index].box_rect.width = (text_right - rect.x) as u32;
+        }
+    }
+    primary
+}
+
+/// WinRT must agree on the source row and its shorter right edge. Then re-read
+/// at most two tight, enlarged source crops to confirm the whole phrase.
+#[cfg(target_os = "windows")]
+fn rescue_confirmed_split_icon_tails(
+    image: &[u8], primary: &OcrResult, alternate: &OcrResult,
+) -> Option<OcrResult> {
+    if image.len() < 54 || &image[..2] != b"BM" { return None; }
+    let width = u32::from_le_bytes(image[18..22].try_into().ok()?);
+    let signed_height = i32::from_le_bytes(image[22..26].try_into().ok()?);
+    if signed_height >= 0 || width == 0 || width > 10000 { return None; }
+    let height = signed_height.unsigned_abs();
+    let mut reviewed = 0;
+    repair_short_tails(primary, alternate, |last, candidate| {
+        let rect = candidate.box_rect;
+        if reviewed >= 2 || !looks_like_split_icon_tail(last) || candidate.confidence < 0.95
+            || rect.width > 640 || rect.height > 72
+            || !icon_follows_text(image, width, height, last.box_rect, rect.x + rect.width as i32)
+        {
+            return false;
+        }
+        let x = (rect.x - 4).max(0);
+        let y = (rect.y - 4).max(0);
+        let right = (rect.x + rect.width as i32 + 4).min(width as i32);
+        let bottom = (rect.y + rect.height as i32 + 4).min(height as i32);
+        if right <= x || bottom <= y { return false; }
+        let Some(crop) = crop_bmp(image, width, height, PhysicalRect {
+            x, y, width: (right - x) as u32, height: (bottom - y) as u32,
+        }) else { return false; };
+        reviewed += 1;
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain_2x(&crop) else { return false; };
+        let [confirmed] = found.blocks.as_slice() else { return false; };
+        confirmed.confidence >= 0.95 && ocr_texts_nearly_equal(&confirmed.text, &candidate.text, 0)
+    })
 }
 
 /// A link icon may be read as a short word attached to the end of a correct
@@ -1334,6 +1574,9 @@ fn rescue_attached_icon_tails(image: &[u8], primary: &OcrResult, alternate: &Ocr
                 && (8..=(rect.height as i32 * 5 / 4)).contains(&gap)
         }) else { continue };
         let other = alt.box_rect;
+        if !icon_follows_text(image, width, height, rect, other.x + other.width as i32) {
+            continue;
+        }
         let x = (other.x - 4).max(0);
         let y = (rect.y - 4).max(0);
         let right = (other.x + other.width as i32 + 4).min(width as i32);
@@ -1786,7 +2029,8 @@ fn tighten_unseen_leading_pixels(image: &[u8], mut primary: OcrResult) -> OcrRes
     for block in &mut primary.blocks {
         let rect = block.box_rect;
         let transcript = compact_ocr_alnum(&block.text);
-        if reviewed >= 8 || rect.x < 0 || rect.x > rect.height as i32 + 4
+        if reviewed >= 8 || block.text.trim_start().starts_with('>')
+            || rect.x < 0 || rect.x > rect.height as i32 + 4
             || rect.width < rect.height.saturating_mul(3)
             || transcript.chars().count() < 5
         {
@@ -1825,6 +2069,112 @@ fn tighten_unseen_leading_pixels(image: &[u8], mut primary: OcrResult) -> OcrRes
             block.box_rect.x = new_left;
             block.box_rect.width = (new_right - new_left) as u32;
             break;
+        }
+    }
+    primary
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn list_marker_dot(image: &[u8], width: usize, region: PhysicalRect) -> Option<BoundingBox> {
+    let mut left = i32::MAX;
+    let mut right = i32::MIN;
+    let mut top = i32::MAX;
+    let mut bottom = i32::MIN;
+    let mut ink = 0;
+    let mut light = 0;
+    for y in region.y..region.y + region.height as i32 {
+        for x in region.x..region.x + region.width as i32 {
+            let offset = 54 + ((y as usize * width + x as usize) * 4);
+            let bgr = image.get(offset..offset + 3)?;
+            if bgr.iter().all(|&channel| channel > 180) {
+                light += 1;
+            } else if bgr.iter().all(|&channel| channel < 160) {
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+                ink += 1;
+            }
+        }
+    }
+    if ink == 0 || light * 4 < region.width * region.height * 3 {
+        return None;
+    }
+    let dot_w = right - left + 1;
+    let dot_h = bottom - top + 1;
+    let edge = region.x + region.width as i32 - 1;
+    if left <= region.x || right >= edge || top <= region.y
+        || bottom >= region.y + region.height as i32 - 1
+        || !(3..=14).contains(&dot_w) || dot_w.abs_diff(dot_h) > 2
+        || ink * 3 < dot_w * dot_h
+    {
+        return None;
+    }
+    Some(BoundingBox { x: left, y: top, width: dot_w as u32, height: dot_h as u32 })
+}
+
+/// Some recognizers emit an attached middle dot for a real list marker.
+/// Normalize only when a nearby, explicitly recognized bullet has the same
+/// horizontal alignment and an equally sized isolated dot in the source.
+#[cfg(any(target_os = "windows", test))]
+fn restore_aligned_list_markers(image: &[u8], mut primary: OcrResult) -> OcrResult {
+    if image.len() < 54 || &image[..2] != b"BM" { return primary; }
+    let width = i32::from_le_bytes(image[18..22].try_into().unwrap());
+    let Some(height) = i32::from_le_bytes(image[22..26].try_into().unwrap()).checked_neg() else {
+        return primary;
+    };
+    if width <= 0 || height <= 0 { return primary; }
+    let explicit: Vec<_> = primary.blocks.iter()
+        .filter(|block| block.text.trim_start().starts_with("• "))
+        .map(|block| block.box_rect).collect();
+    for block in &mut primary.blocks {
+        let text = block.text.trim_start();
+        let Some(marker) = text.chars().next() else { continue };
+        if !matches!(marker, '·' | '•') || text.starts_with("• ") { continue; }
+        let body = text[marker.len_utf8()..].trim_start();
+        if !body.chars().next().is_some_and(char::is_alphanumeric) { continue; }
+        let rect = block.box_rect;
+        let same_marker = explicit.iter().any(|sibling| {
+            let h = rect.height.min(sibling.height) as i32;
+            let center = rect.y + rect.height as i32 / 2;
+            let other_center = sibling.y + sibling.height as i32 / 2;
+            if !(16..=64).contains(&h) || rect.height.abs_diff(sibling.height) > h as u32 / 3
+                || rect.x.abs_diff(sibling.x) > h as u32 * 2
+                || !(h..=h * 2).contains(&(center - other_center).abs())
+            {
+                return false;
+            }
+            let band_width = (h * 3 / 4).clamp(10, 32);
+            let radius = h / 3;
+            let gutter = (h / 4).max(4);
+            let read_dot = |x: i32, mid: i32| {
+                if mid < radius || mid + radius >= height {
+                    return None;
+                }
+                let dot = list_marker_dot(image, width as usize, PhysicalRect {
+                    x, y: mid - radius, width: band_width as u32, height: (radius * 2 + 1) as u32,
+                })?;
+                // Text tied to a literal middle dot has ink immediately
+                // to its right. A list marker has an empty column gutter.
+                (x + band_width - (dot.x + dot.width as i32) >= gutter).then_some(dot)
+            };
+            // One OCR box may start at its body text, and the other may
+            // extend left onto window chrome. Align the actual dot pixels
+            // in the same band instead of aligning those detector edges.
+            let start = (sibling.x - h * 3 / 4).max(0);
+            let end = (sibling.x + h / 2).min(width - band_width);
+            (start..=end).any(|x| {
+                let Some(other) = read_dot(x, other_center) else { return false };
+                let Some(dot) = read_dot(x, center) else { return false };
+                (rect.x - h..=rect.x + h * 3 / 2).contains(&dot.x)
+                    && dot.x.abs_diff(other.x) <= 2
+                    && (dot.y - center).abs_diff(other.y - other_center) <= 2
+                    && dot.width.abs_diff(other.width) <= 2
+                    && dot.height.abs_diff(other.height) <= 2
+            })
+        });
+        if same_marker {
+            block.text = format!("• {body}");
         }
     }
     primary
@@ -1940,8 +2290,34 @@ fn rescue_overlapping_rows(image: &[u8], mut primary: OcrResult) -> OcrResult {
     primary
 }
 
+fn confirm_ascii_gap_with_context(
+    local: &str, left: &str, right: &str, alternate_extra: &str,
+) -> Option<String> {
+    let left = left.trim_end();
+    let anchor_start = left.char_indices().rev().nth(2)?.0;
+    let left_anchor = &left[anchor_start..];
+    if !left_anchor.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let right = right.trim_start();
+    let right_start = right.chars().next().filter(|ch| ch.is_ascii_alphanumeric())?;
+    let (_, remainder) = local.rsplit_once(left_anchor)?;
+    remainder.match_indices(right_start).find_map(|(offset, _)| {
+        let (extra, right_anchor) = remainder.split_at(offset);
+        let extra = extra.trim_end();
+        if !extra.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+            || !right.starts_with(right_anchor)
+            || compact_ocr_alnum(extra) != compact_ocr_alnum(alternate_extra)
+        {
+            return None;
+        }
+        Some(extra.to_owned())
+    })
+}
+
 fn refine_gap_insert_from_pixels(
-    image: &[u8], left: BoundingBox, right: BoundingBox, alternate_extra: &str,
+    image: &[u8], left: &TextBlock, right: &TextBlock, alternate_extra: &str,
+    joins_left_ascii: bool,
 ) -> Option<String> {
     if image.len() < 54 || &image[..2] != b"BM" {
         return None;
@@ -1956,11 +2332,21 @@ fn refine_gap_insert_from_pixels(
     if image.len() < 54usize.checked_add(pixel_bytes)? {
         return None;
     }
-    let x = left.x + left.width as i32;
-    let end = right.x;
-    let top = (left.y.min(right.y) - 2).max(0);
-    let bottom = (left.y + left.height as i32)
-        .max(right.y + right.height as i32).saturating_add(2).min(height as i32);
+    let left_rect = left.box_rect;
+    let right_rect = right.box_rect;
+    let gap_start = left_rect.x + left_rect.width as i32;
+    let row_bottom = (left_rect.y + left_rect.height as i32)
+        .max(right_rect.y + right_rect.height as i32);
+    // A letter fused into the word at the left edge can lie outside the gap
+    // itself. Include that word's tail and the start of the next word.
+    let (x, end, vertical_pad, bottom_pad) = if joins_left_ascii {
+        ((gap_start - left_rect.height as i32 * 3).max(left_rect.x),
+            (right_rect.x + 4).min(width as i32), 3, 1)
+    } else {
+        (gap_start, right_rect.x, 2, 2)
+    };
+    let top = (left_rect.y.min(right_rect.y) - vertical_pad).max(0);
+    let bottom = row_bottom.saturating_add(bottom_pad).min(height as i32);
     if x < 0 || end > width as i32 || end <= x || bottom <= top
         || end - x > 120 || bottom - top > 64
     {
@@ -1980,6 +2366,9 @@ fn refine_gap_insert_from_pixels(
         || block.box_rect.x + block.box_rect.width as i32 > gap.width as i32
     {
         return None;
+    }
+    if joins_left_ascii {
+        return confirm_ascii_gap_with_context(local, &left.text, &right.text, alternate_extra);
     }
     let local_alnum = compact_ocr_alnum(local);
     if local_alnum.is_empty() || local_alnum != compact_ocr_alnum(alternate_extra) {
@@ -2029,6 +2418,37 @@ fn restore_agreed_mixed_script_spaces(primary: &str, alternate: &str) -> String 
             result = result.replacen(adjacent.as_str(), &format!("{left} {right}"), 1);
         }
     }
+    // The alternate sometimes misreads one edge glyph next to a Latin word.
+    // When it agrees on the whole unique word and on the other CJK edge,
+    // restore the word's spacing without replacing either neighboring glyph.
+    for context in words.windows(3) {
+        let [before, latin, after] = context else { continue };
+        let (Some(left), Some(right)) = (before.chars().next_back(), after.chars().next()) else { continue };
+        if !is_cjk_char(left) || !is_cjk_char(right)
+            || latin.chars().filter(|ch| ch.is_ascii_alphanumeric()).count() < 4
+            || !latin.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        {
+            continue;
+        }
+        let mut matches = result.match_indices(*latin);
+        let Some((start, _)) = matches.next() else { continue };
+        if matches.next().is_some() { continue; }
+        let end = start + latin.len();
+        let prefix = &result[..start];
+        let suffix = &result[end..];
+        let (Some(primary_left), Some(primary_right)) = (
+            prefix.trim_end().chars().next_back(), suffix.trim_start().chars().next()
+        ) else { continue };
+        if !is_cjk_char(primary_left) || !is_cjk_char(primary_right)
+            || (primary_left != left && primary_right != right)
+        {
+            continue;
+        }
+        let needs_left = !prefix.ends_with(char::is_whitespace);
+        let needs_right = !suffix.starts_with(char::is_whitespace);
+        if needs_right { result.insert(end, ' '); }
+        if needs_left { result.insert(start, ' '); }
+    }
     result
 }
 
@@ -2056,8 +2476,7 @@ fn restore_row_spacing_from_alternate(mut primary: OcrResult, alternate: &OcrRes
 }
 
 fn refine_line_tail_from_pixels(
-    image: &[u8], last: BoundingBox, alternate: BoundingBox, extra: &str,
-    anchor_last: char,
+    image: &[u8], last: &TextBlock, alternate: BoundingBox, extra: &str,
 ) -> Option<String> {
     if image.len() < 54 || &image[..2] != b"BM" {
         return None;
@@ -2068,16 +2487,22 @@ fn refine_line_tail_from_pixels(
         return None;
     }
     let height = signed_height.unsigned_abs();
+    let text = last.text.trim_end();
+    let anchor_start = text.char_indices().rev().nth(1)?.0;
+    let anchor = &text[anchor_start..];
+    let last = last.box_rect;
     let last_right = last.x + last.width as i32;
     let alternate_right = alternate.x + alternate.width as i32;
     let tail_width = alternate_right - last_right;
     if tail_width <= 0 || tail_width > (last.height as i32 * 3 / 2).max(12) {
         return None;
     }
-    let x = (last_right - 6).max(0);
-    let right = (alternate_right + 5).min(width as i32);
+    // Include both previous glyphs. A smaller crop can read only the
+    // missing glyph, providing no evidence that it belongs to this line.
+    let x = (last_right - last.height as i32 * 3 / 2).max(last.x);
+    let right = (alternate_right + 6).min(width as i32);
     let top = (last.y - 3).max(0);
-    let bottom = (last.y + last.height as i32 + 5).min(height as i32);
+    let bottom = (last.y + last.height as i32).min(height as i32);
     if right <= x || bottom <= top || right - x > 72 || bottom - top > 48 {
         return None;
     }
@@ -2089,7 +2514,7 @@ fn refine_line_tail_from_pixels(
         return None;
     }
     let local = found.blocks[0].text.trim();
-    let confirmation = format!("{anchor_last}{extra}");
+    let confirmation = format!("{anchor}{extra}");
     local.ends_with(&confirmation).then_some(extra.to_owned())
 }
 
@@ -2125,7 +2550,7 @@ fn fill_primary_row_gaps_with_image(
         let left: Vec<char> = block.text.trim().chars().collect();
         let right: Vec<char> = next.text.trim().chars().collect();
         let max_extra = ((gap as f32 / height) * 2.5).ceil() as usize + 2;
-        let mut best: Option<(usize, usize, String)> = None;
+        let mut best: Option<(usize, usize, String, bool)> = None;
         for left_len in (1..=left.len().min(6)).rev() {
             let left_anchor: String = left[left.len() - left_len..].iter().collect();
             for (left_at, _) in alternate_text.match_indices(&left_anchor) {
@@ -2134,7 +2559,8 @@ fn fill_primary_row_gaps_with_image(
                     let right_anchor: String = right[..right_len].iter().collect();
                     for (relative_right_at, _) in alternate_text[after_left..].match_indices(&right_anchor) {
                         let right_at = after_left + relative_right_at;
-                        let extra = alternate_text[after_left..right_at].trim();
+                        let raw_extra = &alternate_text[after_left..right_at];
+                        let extra = raw_extra.trim();
                         let extra_len = extra.chars().filter(|c| !c.is_whitespace()).count();
                         if extra_len == 0 || extra_len > max_extra.min(16)
                             || !extra.chars().any(char::is_alphanumeric)
@@ -2142,39 +2568,45 @@ fn fill_primary_row_gaps_with_image(
                             continue;
                         }
                         let score = left_len + right_len;
-                        if best.as_ref().is_none_or(|(old_score, old_len, _)| {
+                        if best.as_ref().is_none_or(|(old_score, old_len, _, _)| {
                             score > *old_score || (score == *old_score && extra_len < *old_len)
                         }) {
-                            best = Some((score, extra_len, extra.to_owned()));
+                            let joins_left_ascii = left_len >= 3
+                                && left_anchor.chars().rev().take(3).all(|ch| ch.is_ascii_alphanumeric())
+                                && raw_extra.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                                && right_anchor.starts_with(|ch: char| ch.is_ascii_alphanumeric());
+                            best = Some((score, extra_len, extra.to_owned(), joins_left_ascii));
                         }
                     }
                 }
             }
         }
-        if let Some((_, _, mut extra)) = best {
+        if let Some((_, _, mut extra, joins_left_ascii)) = best {
+            let mut join_confirmed = false;
             if pixel_reviews < 3 {
                 if let Some(image) = image {
                     pixel_reviews += 1;
                     if let Some(local) = refine_gap_insert_from_pixels(
-                        image, block.box_rect, next.box_rect, &extra,
+                        image, block, next, &extra, joins_left_ascii,
                     ) {
                         extra = local;
+                        join_confirmed = joins_left_ascii;
                     }
                 }
             }
-            append_ocr_piece(&mut reconstructed, &extra);
+            if join_confirmed {
+                reconstructed.push_str(&extra);
+            } else {
+                append_ocr_piece(&mut reconstructed, &extra);
+            }
             inserted_any = true;
         }
     }
     if let (Some(image), Some(alternate_box), Some(last)) = (image, alternate_box, boxes.last()) {
         if let Some(extra) = cjk_line_tail_extra(&last.text, alternate_text) {
-            if let Some(anchor_last) = last.text.trim().chars().last() {
-                if let Some(local) = refine_line_tail_from_pixels(
-                    image, last.box_rect, alternate_box, &extra, anchor_last,
-                ) {
-                    append_ocr_piece(&mut reconstructed, &local);
-                    inserted_any = true;
-                }
+            if let Some(local) = refine_line_tail_from_pixels(image, last, alternate_box, &extra) {
+                append_ocr_piece(&mut reconstructed, &local);
+                inserted_any = true;
             }
         }
     }
@@ -2317,8 +2749,8 @@ fn colored_toolbar_icon_split(image: &[u8], bbox: BoundingBox) -> Option<i32> {
         return None;
     }
     let height = signed_height.unsigned_abs();
-    if bbox.x < 8 || bbox.y < 0 || bbox.x + bbox.width as i32 + 8 >= width as i32
-        || bbox.y + bbox.height as i32 > height as i32
+    if bbox.x < 0 || bbox.y < 0 || (bbox.x as u32).checked_add(bbox.width)? > width
+        || (bbox.y as u32).checked_add(bbox.height)? > height
         || image.len() < 54usize.checked_add(width.checked_mul(height)?.checked_mul(4)? as usize)?
     {
         return None;
@@ -2365,6 +2797,29 @@ fn colored_toolbar_icon_split(image: &[u8], bbox: BoundingBox) -> Option<i32> {
     None
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn confirms_toolbar_label(original: &TextBlock, cropped: &TextBlock) -> bool {
+    if cropped.confidence < 0.90 {
+        return false;
+    }
+    let source = original.text.trim();
+    let label = cropped.text.trim();
+    let Some(suffix) = source.chars().last() else { return false };
+    if is_cjk_char(suffix) {
+        return label == source && source.chars().any(|c| c.is_ascii_alphanumeric());
+    }
+    if source.strip_suffix(suffix) != Some(label) || label.chars().count() < 4 {
+        return false;
+    }
+    // The colour boundary is already confirmed. For a joined CJK/Latin edge,
+    // a clean crop can nearly saturate the recognizer while the icon-inclusive
+    // candidate is also above 0.96. A fixed confidence gain is impossible there.
+    let attached_latin_glyph = suffix.is_ascii_alphabetic()
+        && label.chars().last().is_some_and(is_cjk_char);
+    cropped.confidence > original.confidence + 0.04
+        || (attached_latin_glyph && cropped.confidence >= 0.97)
+}
+
 #[cfg(target_os = "windows")]
 fn rescue_colored_icon_suffix(image: &[u8], mut primary: OcrResult) -> OcrResult {
     let mut reviewed = 0;
@@ -2377,17 +2832,7 @@ fn rescue_colored_icon_suffix(image: &[u8], mut primary: OcrResult) -> OcrResult
         if source.chars().count() < 5 || !source.chars().any(is_cjk_char) {
             continue;
         }
-        // A mixed-script label can already read correctly while its detector
-        // box also covers the next coloured icon. Recheck the crop before the
-        // icon and shrink only the geometry in that case. The older branch
-        // additionally removes a hallucinated non-CJK trailing character.
-        let geometry_only = is_cjk_char(last) && source.chars().any(|c| c.is_ascii_alphanumeric());
-        let expected = if geometry_only {
-            source
-        } else {
-            &source[..source.len() - last.len_utf8()]
-        };
-        if !geometry_only && (is_cjk_char(last) || expected.chars().count() < 4) {
+        if is_cjk_char(last) && !source.chars().any(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
         let Some(split) = colored_toolbar_icon_split(image, block.box_rect) else { continue };
@@ -2404,24 +2849,321 @@ fn rescue_colored_icon_suffix(image: &[u8], mut primary: OcrResult) -> OcrResult
         let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
         let Some(crop) = crop_bmp(image, width, height, crop_rect) else { continue };
         let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
-        if found.blocks.len() != 1 || found.blocks[0].confidence < 0.90
-            || (!geometry_only && found.blocks[0].confidence <= block.confidence + 0.04)
-            || found.blocks[0].text.trim() != expected
-        {
+        let [cropped] = found.blocks.as_slice() else { continue };
+        if !confirms_toolbar_label(block, cropped) {
             continue;
         }
-        block.text = expected.to_owned();
-        block.confidence = found.blocks[0].confidence;
+        block.text = cropped.text.trim().to_owned();
+        block.confidence = cropped.confidence;
         block.box_rect.width = (split - block.box_rect.x).max(1) as u32;
     }
     primary
 }
 
+/// Tab controls that a detector fuses into a title occupy their own islands
+/// of ink on either side of the text. Require both gutters, a distinct leading
+/// icon background, and the diagonal strokes of a separate close button.
+#[cfg(any(target_os = "windows", test))]
+fn terminal_tab_title_crop(
+    image: &[u8],
+    rect: BoundingBox,
+    look_for_external_close: bool,
+) -> Option<(PhysicalRect, BoundingBox)> {
+    let header = image.get(..54)?;
+    if &header[..2] != b"BM" || u16::from_le_bytes(header[28..30].try_into().ok()?) != 32
+        || !(12..=36).contains(&rect.height) || !(80..=720).contains(&rect.width)
+        || !(0..=rect.height as i32 * 3).contains(&rect.x)
+        || !(0..=rect.height as i32 * 2).contains(&rect.y)
+    {
+        return None;
+    }
+    let width = u32::from_le_bytes(header[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(header[22..26].try_into().ok()?);
+    let offset = u32::from_le_bytes(header[10..14].try_into().ok()?) as usize;
+    let glyph_height = rect.height as i32;
+    let right = rect.x + rect.width as i32;
+    let bottom = rect.y + glyph_height;
+    if height >= 0 || right as u32 > width || bottom as u32 > height.unsigned_abs() {
+        return None;
+    }
+    let stride = (width as usize).checked_mul(4)?;
+    let end = offset.checked_add(stride.checked_mul(height.unsigned_abs() as usize)?)?;
+    let pixels = image.get(offset..end)?;
+    let pixel = |x: i32, y: i32| {
+        let start = y as usize * stride + x as usize * 4;
+        let [b, g, r]: [u8; 3] = pixels[start..start + 3].try_into().unwrap();
+        (b.max(g).max(r), b.min(g).min(r))
+    };
+    let ink = |x: i32, y: i32| pixel(x, y).0 >= 65;
+    let scan_right = if look_for_external_close {
+        (right + glyph_height * 3 / 2).min(width as i32)
+    } else {
+        right
+    };
+    let mut spans: Vec<std::ops::Range<i32>> = Vec::new();
+    for x in rect.x..scan_right {
+        if !(rect.y..bottom).any(|y| ink(x, y)) {
+            continue;
+        }
+        if let Some(span) = spans.last_mut().filter(|span| span.end == x) {
+            span.end = x + 1;
+        } else {
+            spans.push(x..x + 1);
+        }
+    }
+    let [icon, title @ .., close] = spans.as_slice() else { return None };
+    let text_left = title.first()?.start;
+    let text_right = title.last()?.end;
+    let internal_gap = title.windows(2).map(|pair| pair[1].start - pair[0].end).max()?;
+    let gutter = (glyph_height / 2).max(internal_gap * 2);
+    if text_left - icon.end < gutter || close.start - text_right < gutter
+        || !(glyph_height * 2 / 5..=glyph_height * 6 / 5).contains(&(icon.end - icon.start))
+        || !(glyph_height / 4..=glyph_height * 3 / 4).contains(&(close.end - close.start))
+    {
+        return None;
+    }
+    if look_for_external_close {
+        if text_right > right + 2 || close.start < right + glyph_height / 3 {
+            return None;
+        }
+        // A real leading dot has only baseline ink. Inspect the first
+        // physical text column even when the dot touches the next letter.
+        let title_rows = || (rect.y..bottom).filter(|&y| (text_left..text_right).any(|x| ink(x, y)));
+        let title_center = (title_rows().next()? + title_rows().next_back()?) / 2;
+        if !(rect.y..=title_center).any(|y| ink(text_left, y)) {
+            return None;
+        }
+    }
+
+    let background = pixel((icon.end + text_left) / 2, rect.y + glyph_height / 2).0;
+    let mut inset_pixels = 0;
+    let mut colored_pixels = 0;
+    for x in icon.clone() {
+        for y in rect.y..bottom {
+            let (high, low) = pixel(x, y);
+            inset_pixels += i32::from(high.saturating_add(6) <= background);
+            colored_pixels += i32::from(high >= 65 && high - low >= 24);
+        }
+    }
+    if background > 45
+        || (inset_pixels < (icon.end - icon.start) * glyph_height / 8 && colored_pixels < 4)
+    {
+        return None;
+    }
+
+    let mut strokes = (rect.y..bottom).filter(|&y| close.clone().any(|x| ink(x, y)));
+    let close_top = strokes.next()?;
+    let close_bottom = strokes.next_back()?;
+    let close_height = close_bottom - close_top + 1;
+    let close_width = close.end - close.start;
+    if !(close_width * 2 / 3..=close_width * 3 / 2).contains(&close_height) {
+        return None;
+    }
+    for (x, y) in [
+        (close.start, close_top), (close.end - 1, close_top),
+        ((close.start + close.end - 1) / 2, (close_top + close_bottom) / 2),
+        (close.start, close_bottom), (close.end - 1, close_bottom),
+    ] {
+        let radius = (close_width / 4).max(1);
+        if !((y - radius).max(close_top)..=(y + radius).min(close_bottom)).any(|y| {
+            ((x - radius).max(close.start)..=(x + radius).min(close.end - 1)).any(|x| ink(x, y))
+        }) {
+            return None;
+        }
+    }
+
+    let x = (text_left - glyph_height / 3).max(icon.end);
+    let right = (text_right + glyph_height / 3).min(close.start);
+    let y = (rect.y - glyph_height / 5).max(0);
+    let bottom = (bottom + glyph_height / 5).min(height.unsigned_abs() as i32);
+    Some((
+        PhysicalRect { x, y, width: (right - x) as u32, height: (bottom - y) as u32 },
+        BoundingBox { x: text_left, y: rect.y, width: (text_right - text_left) as u32, height: rect.height },
+    ))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn tab_title_between_controls(text: &str) -> Option<&str> {
+    let (prefix, remainder) = text.trim().split_once(char::is_whitespace)?;
+    let (title, close) = remainder.trim_start().rsplit_once(char::is_whitespace)?;
+    let title = title.trim_end();
+    ((1..=3).contains(&prefix.chars().count())
+        && !prefix.chars().all(char::is_alphabetic)
+        && matches!(close, "×" | "✕" | "✖" | "X")
+        && title.chars().filter(|ch| ch.is_alphanumeric()).count() >= 8)
+        .then_some(title)
+}
+
+#[cfg(target_os = "windows")]
+fn rescue_terminal_tab_title(image: &[u8], mut primary: OcrResult) -> OcrResult {
+    for block in &mut primary.blocks {
+        let candidate = tab_title_between_controls(&block.text).map(|title| (title, false))
+            .or_else(|| {
+                let title = block.text.trim().strip_prefix('.')?;
+                let (command, arguments) = title.split_once(char::is_whitespace)?;
+                (command.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                    && command.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+                    && arguments.chars().filter(|ch| ch.is_alphanumeric()).count() >= 4)
+                    .then_some((title, true))
+            });
+        let Some((expected, look_for_external_close)) = candidate else { continue };
+        let Some((crop_rect, title_rect)) =
+            terminal_tab_title_crop(image, block.box_rect, look_for_external_close)
+        else { continue; };
+        let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
+        let Some(crop) = crop_bmp(image, width, height, crop_rect) else { break };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { break };
+        if let [title] = found.blocks.as_slice() {
+            if title.confidence >= 0.95 && title.text.trim() == expected {
+                block.text = expected.to_owned();
+                block.box_rect = title_rect;
+                block.confidence = title.confidence;
+            }
+        }
+        // An active tab has only one title; bound additional inference to one crop.
+        break;
+    }
+    primary
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn inline_code_icon_text_range(text: &str) -> Option<std::ops::Range<usize>> {
+    for (slash, _) in text.match_indices('/') {
+        let Some((start, open)) = text[..slash].char_indices().next_back() else { continue };
+        let Some(close) = text[slash + 1..].chars().next() else { continue };
+        // The literal ASCII code glyph is valid source text. Review only
+        // the malformed forms produced when OCR reads the link control.
+        if !matches!(open, '(' | '（' | '《' | '〈')
+            || !matches!(close, ')' | '）' | '>' | '＞' | '》' | '〉')
+        {
+            continue;
+        }
+        let end = slash + 1 + close.len_utf8();
+        if text[..start].trim_end().chars().rev().take(3).filter(|&ch| is_cjk_char(ch)).count() == 3
+            && text[end..].trim_start().chars().take(3).filter(|&ch| is_cjk_char(ch)).count() == 3
+        {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+/// Locate the smaller blue </> control immediately before full-height blue
+/// link text. Both chevrons and the intervening diagonal must be visible.
+#[cfg(any(target_os = "windows", test))]
+fn inline_code_link_icon_left(image: &[u8], rect: BoundingBox) -> Option<i32> {
+    let header = image.get(..54)?;
+    if &header[..2] != b"BM" || u16::from_le_bytes(header[28..30].try_into().ok()?) != 32
+        || rect.x < 0 || rect.y < 0
+        || !(12..=38).contains(&rect.height) || !(100..=1200).contains(&rect.width)
+    {
+        return None;
+    }
+    let width = u32::from_le_bytes(header[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(header[22..26].try_into().ok()?);
+    let offset = u32::from_le_bytes(header[10..14].try_into().ok()?) as usize;
+    let right = rect.x.checked_add(rect.width as i32)?;
+    let bottom = rect.y.checked_add(rect.height as i32)?;
+    if height >= 0 || right as u32 > width || bottom as u32 > height.unsigned_abs() {
+        return None;
+    }
+    let stride = (width as usize).checked_mul(4)?;
+    let end = offset.checked_add(stride.checked_mul(height.unsigned_abs() as usize)?)?;
+    let pixels = image.get(offset..end)?;
+    let blue = |x: i32, y: i32| {
+        let at = y as usize * stride + x as usize * 4;
+        let (b, g, r) = (pixels[at], pixels[at + 1], pixels[at + 2]);
+        b.saturating_sub(r) >= 35 && b.saturating_sub(g) >= 15
+    };
+    let mut runs: Vec<BoundingBox> = Vec::new();
+    for x in rect.x..right {
+        let mut rows = (rect.y..bottom).filter(|&y| blue(x, y));
+        let Some(top) = rows.next() else { continue };
+        let bottom = rows.next_back().unwrap_or(top) + 1;
+        if let Some(run) = runs.last_mut().filter(|run| run.x + run.width as i32 == x) {
+            let combined_bottom = (run.y + run.height as i32).max(bottom);
+            run.y = run.y.min(top);
+            run.height = (combined_bottom - run.y) as u32;
+            run.width += 1;
+        } else {
+            runs.push(BoundingBox { x, y: top, width: 1, height: (bottom - top) as u32 });
+        }
+    }
+    let band = |component: BoundingBox, tip_x: i32| {
+        let last = component.y + component.height as i32 - 1;
+        !blue(tip_x, component.y) && !blue(tip_x, last)
+            && (component.y + 1..last).any(|y| blue(tip_x, y))
+    };
+    runs.windows(4).find_map(|group| {
+        let [open, slash, close, label] = *group else { return None };
+        let small = group[..3].iter().all(|run| {
+            ((rect.height / 8).max(2)..=rect.height * 3 / 8).contains(&run.width)
+                && (rect.height * 3 / 8..=rect.height * 2 / 3).contains(&run.height)
+                && (run.y - open.y).abs() <= (rect.height as i32 / 6).max(2)
+        });
+        let neighboring = group.windows(2).all(|pair| {
+            let gap = pair[1].x - pair[0].x - pair[0].width as i32;
+            (1..=(rect.height as i32 / 4).max(3)).contains(&gap)
+        });
+        let slash_right = slash.x + slash.width as i32 - 1;
+        let slash_bottom = slash.y + slash.height as i32 - 1;
+        (small && neighboring && label.width >= rect.height / 2
+            && label.height >= close.height + (rect.height / 6).max(2)
+            && band(open, open.x) && band(close, close.x + close.width as i32 - 1)
+            && (slash.y..=slash.y + 1).any(|y| blue(slash_right, y))
+            && (slash_bottom - 1..=slash_bottom).any(|y| blue(slash.x, y)))
+            .then_some(open.x)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn remove_confirmed_inline_code_icon(image: &[u8], mut result: OcrResult) -> OcrResult {
+    for block in &mut result.blocks {
+        let Some(icon_text) = inline_code_icon_text_range(&block.text) else { continue };
+        let Some(icon_x) = inline_code_link_icon_left(image, block.box_rect) else { continue };
+        let rect = block.box_rect;
+        let x = (rect.x - 4).max(0);
+        let y = (rect.y - 4).max(0);
+        let cut = icon_x - 2;
+        if cut - x < 30 {
+            continue;
+        }
+        let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
+        let crop_rect = PhysicalRect {
+            x, y, width: (cut - x) as u32, height: rect.height + (rect.y - y) as u32 + 2,
+        };
+        let Some(crop) = crop_bmp(image, width, height, crop_rect) else { break };
+        let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { break };
+        if let [left] = found.blocks.as_slice() {
+            // The crop ending at the icon independently proves which source
+            // prefix precedes it. Keep the right-hand text and all geometry.
+            let prefix_right = x + left.box_rect.x + left.box_rect.width as i32;
+            if left.confidence >= 0.95 && left.text.trim() == block.text[..icon_text.start].trim()
+                && (x + left.box_rect.x - rect.x).abs() <= rect.height as i32 / 2
+                && (2..=rect.height as i32).contains(&(icon_x - prefix_right))
+            {
+                block.text.replace_range(icon_text, "");
+            }
+        }
+        // An inline control should not trigger repeated reads of a page.
+        break;
+    }
+    result
+}
+
 /// WinRT often preserves word gaps in compact terminal rows while replacing
 /// dots in version numbers with spaces. Borrow only gap positions where both
-/// engines agree on every ASCII letter/digit, and never insert beside source
-/// punctuation (so `v7.3.6` stays intact).
-fn agreed_ascii_word_spaces(primary: &str, alternate: &str) -> Option<String> {
+/// engines agree on every ASCII letter/digit and the corresponding word boxes
+/// show a gap of comparable width to other word boundaries in the same row.
+#[cfg(any(target_os = "windows", test))]
+fn agreed_ascii_word_spaces<'a>(
+    primary: &str,
+    alternate: &str,
+    words: impl Iterator<Item = &'a WinRtWord>,
+    row_height: u32,
+) -> Option<String> {
     if (!primary.chars().any(|c| c.is_ascii_digit())
         && primary.split_whitespace().count() < 3)
         || !primary.chars().any(|c| c.is_ascii_alphabetic())
@@ -2439,6 +3181,35 @@ fn agreed_ascii_word_spaces(primary: &str, alternate: &str) -> Option<String> {
     {
         return None;
     }
+    // Align native word boxes with the same ASCII sequence used for text
+    // comparison. A missing word box or mismatched sequence cannot authorize
+    // an insertion. Punctuation-only boxes do not supply word boundaries.
+    let mut measured_gaps = vec![None; other.len()];
+    let mut ordinal = 0;
+    let mut previous_right = None;
+    for word in words {
+        let mut letters = word.text.chars().filter(char::is_ascii_alphanumeric).peekable();
+        if letters.peek().is_none() {
+            previous_right = None;
+            continue;
+        }
+        if word.left < word.right {
+            if let (Some(right), Some(gap)) = (previous_right, measured_gaps.get_mut(ordinal)) {
+                *gap = Some(word.left - right);
+            }
+        }
+        for letter in letters {
+            if !other.get(ordinal).is_some_and(|ch| ch.eq_ignore_ascii_case(&letter)) {
+                return None;
+            }
+            ordinal += 1;
+        }
+        previous_right = (word.left < word.right).then_some(word.right);
+    }
+    if ordinal != other.len() {
+        return None;
+    }
+
     let mut count = 0usize;
     let mut boundaries = Vec::new();
     let mut in_gap = false;
@@ -2456,27 +3227,36 @@ fn agreed_ascii_word_spaces(primary: &str, alternate: &str) -> Option<String> {
             in_gap = false;
         }
     }
+    let minimum_gap = (i32::try_from(row_height).ok()? / 8).max(2);
     let mut insert_at = Vec::new();
-    let mut agreed_existing = 0usize;
+    let mut agreed_gaps = Vec::new();
     for boundary in boundaries {
+        let Some(width) = measured_gaps[boundary].filter(|&width| width >= minimum_gap) else {
+            continue;
+        };
         let previous_end = source[boundary - 1].0 + source[boundary - 1].1.len_utf8();
         let next_start = source[boundary].0;
         if previous_end == next_start {
-            insert_at.push(next_start);
+            insert_at.push((next_start, width));
         } else if primary[previous_end..next_start].chars().any(char::is_whitespace) {
-            agreed_existing += 1;
+            agreed_gaps.push(width);
         }
     }
-    insert_at.sort_unstable();
-    insert_at.dedup();
-    // Two new gaps were the original conservative threshold. A partially
-    // spaced line can also provide independent alignment evidence: two word
-    // boundaries already agree, so one missing boundary is safe to transfer.
-    if insert_at.len() < 2 && !(insert_at.len() == 1 && agreed_existing >= 2) {
+    // Prefer the measured width of known word boundaries. When the entire
+    // row is fused, use the proposed gaps to calibrate one another.
+    let mut reference_widths = if agreed_gaps.len() >= 2 {
+        agreed_gaps.clone()
+    } else {
+        insert_at.iter().map(|&(_, width)| width).collect()
+    };
+    reference_widths.sort_unstable();
+    let typical_width = *reference_widths.get(reference_widths.len() / 2)?;
+    insert_at.retain(|&(_, width)| width as i64 * 3 >= typical_width as i64 * 2);
+    if insert_at.len() < 2 && !(insert_at.len() == 1 && agreed_gaps.len() >= 2) {
         return None;
     }
     let mut recovered = primary.to_owned();
-    for index in insert_at.into_iter().rev() {
+    for (index, _) in insert_at.into_iter().rev() {
         recovered.insert(index, ' ');
     }
     Some(recovered)
@@ -2507,8 +3287,106 @@ fn should_review_missing_terminal_prompt(result: &OcrResult) -> bool {
     })
 }
 
+/// npm and other script runners echo a package/version line followed by a
+/// command, with the same chevron in both rows. Use the two visible glyphs
+/// to recover a prefix the detector cropped away, without re-reading the text.
+#[cfg(any(target_os = "windows", test))]
+fn restore_paired_terminal_prompts(image: &[u8], mut result: OcrResult) -> OcrResult {
+    let Some(header) = image.get(..54).filter(|header| &header[..2] == b"BM") else {
+        return result;
+    };
+    let width = i32::from_le_bytes(header[18..22].try_into().unwrap());
+    let height = i32::from_le_bytes(header[22..26].try_into().unwrap());
+    let offset = u32::from_le_bytes(header[10..14].try_into().unwrap()) as usize;
+    let bpp = u16::from_le_bytes(header[28..30].try_into().unwrap());
+    if width <= 0 || height >= 0 || bpp != 32 {
+        return result;
+    }
+    let stride = width as usize * 4;
+    let Some(pixels) = stride.checked_mul(height.unsigned_abs() as usize)
+        .and_then(|len| offset.checked_add(len))
+        .and_then(|end| image.get(offset..end))
+    else { return result; };
+
+    for index in 0..result.blocks.len() {
+        let header = &result.blocks[index];
+        let Some((package, _script)) = header.text.trim().split_once(' ') else { continue; };
+        let Some((name, version)) = package.rsplit_once('@') else { continue; };
+        if !name.bytes().any(|byte| byte.is_ascii_alphabetic())
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@/_-.".contains(&byte))
+            || !version.contains('.')
+            || !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            || header.confidence < 0.90
+        { continue; }
+        let Some(prompt) = terminal_chevron_pixels(pixels, stride, header.box_rect) else { continue; };
+        let header_rect = header.box_rect;
+        let command = result.blocks.iter().enumerate().filter(|(_, candidate)| {
+            let rect = candidate.box_rect;
+            candidate.confidence >= 0.90 && candidate.text.trim().is_ascii()
+                && candidate.text.trim().starts_with(|ch: char| ch.is_ascii_alphabetic())
+                && (rect.x - header_rect.x).abs() <= header_rect.height as i32
+                && (header_rect.height as i32 * 3 / 4..=header_rect.height as i32 * 3 / 2)
+                    .contains(&(rect.y - header_rect.y))
+        }).min_by_key(|(_, candidate)| (candidate.box_rect.y, candidate.box_rect.x));
+        let Some((command_index, command)) = command else { continue; };
+        let Some(other) = terminal_chevron_pixels(pixels, stride, command.box_rect) else { continue; };
+        if (prompt.x - other.x).abs() > 2 || prompt.width.abs_diff(other.width) > 2
+            || prompt.height.abs_diff(other.height) > 2
+        { continue; }
+
+        for (block_index, glyph) in [(index, prompt), (command_index, other)] {
+            let block = &mut result.blocks[block_index];
+            block.text = format!("> {}", block.text.trim());
+            block.box_rect.width += (block.box_rect.x - glyph.x) as u32;
+            block.box_rect.x = glyph.x;
+        }
+    }
+    result
+}
+
+/// Inspect the blank gutter before one OCR box. A right chevron has a
+/// right-facing tip and two distinct arms that return to the left.
+#[cfg(any(target_os = "windows", test))]
+fn terminal_chevron_pixels(pixels: &[u8], stride: usize, rect: BoundingBox) -> Option<BoundingBox> {
+    if !(10..=40).contains(&rect.height) || !(6..=64).contains(&rect.x) || rect.y < 0
+        || rect.x as usize * 4 > stride
+        || (rect.y as usize + rect.height as usize) * stride > pixels.len()
+    { return None; }
+    let mut rows = Vec::new();
+    let left = (rect.x - rect.height as i32 * 5 / 4).max(0);
+    for y in rect.y..rect.y + rect.height as i32 {
+        let ink = (left..rect.x).filter(|&x| {
+            let p = y as usize * stride + x as usize * 4;
+            pixels[p..p + 3].iter().copied().max().unwrap_or(0) >= 95
+        });
+        if let Some((start, end)) = ink.fold(None, |span, x| {
+            Some((span.map_or(x, |(first, _)| first), x))
+        }) {
+            rows.push((y, start, end));
+        }
+    }
+    let &(top, top_left, top_right) = rows.first()?;
+    let &(bottom, bottom_left, bottom_right) = rows.last()?;
+    let min_x = rows.iter().map(|&(_, start, _)| start).min()?;
+    let &(tip_y, _, max_x) = rows.iter().max_by_key(|&&(_, _, end)| end)?;
+    let height = bottom - top + 1;
+    let width = max_x - min_x + 1;
+    if !(4..=rect.height as i32).contains(&height) || !(4..=rect.height as i32).contains(&width)
+        || !(height / 2..=height * 2).contains(&width)
+        || rows.len() != height as usize || max_x >= rect.x - 1
+        || (tip_y - (top + bottom) / 2).abs() > (height / 4).max(1)
+        || max_x - top_right < width / 3 || max_x - bottom_right < width / 3
+        || (top_left - bottom_left).abs() > (width / 4).max(1)
+    { return None; }
+    Some(BoundingBox { x: min_x, y: top, width: width as u32, height: height as u32 })
+}
+
 #[cfg(target_os = "windows")]
-fn restore_agreed_terminal_row_spacing(mut primary: OcrResult, alternate: &OcrResult) -> OcrResult {
+fn restore_agreed_terminal_row_spacing(
+    mut primary: OcrResult,
+    alternate: &OcrResult,
+    alternate_words: &[Vec<WinRtWord>],
+) -> OcrResult {
     for block in &mut primary.blocks {
         if block.confidence < 0.80 {
             continue;
@@ -2519,7 +3397,7 @@ fn restore_agreed_terminal_row_spacing(mut primary: OcrResult, alternate: &OcrRe
         // WinRT may include a closing punctuation mark just beyond the ONNX
         // box; exact alphanumeric agreement below still guards the transfer.
         let right = bbox.x + bbox.width as i32 + bbox.height.max(6) as i32;
-        let mut row: Vec<&TextBlock> = alternate.blocks.iter().filter(|candidate| {
+        let mut row: Vec<_> = alternate.blocks.iter().zip(alternate_words).filter(|(candidate, _)| {
             let rect = candidate.box_rect;
             let other_center = rect.y as f32 + rect.height as f32 * 0.5;
             (other_center - center).abs() <= bbox.height.min(rect.height) as f32 * 0.65
@@ -2528,10 +3406,11 @@ fn restore_agreed_terminal_row_spacing(mut primary: OcrResult, alternate: &OcrRe
         if row.is_empty() {
             continue;
         }
-        row.sort_by_key(|candidate| candidate.box_rect.x);
-        let alternate_text = row.iter().map(|candidate| candidate.text.as_str())
+        row.sort_by_key(|(candidate, _)| candidate.box_rect.x);
+        let alternate_text = row.iter().map(|(candidate, _)| candidate.text.as_str())
             .collect::<Vec<_>>().join(" ");
-        if let Some(recovered) = agreed_ascii_word_spaces(&block.text, &alternate_text) {
+        let words = row.iter().flat_map(|(_, words)| words.iter());
+        if let Some(recovered) = agreed_ascii_word_spaces(&block.text, &alternate_text, words, bbox.height) {
             block.text = recovered;
         }
     }
@@ -2554,7 +3433,7 @@ fn restore_agreed_terminal_row_spacing(mut primary: OcrResult, alternate: &OcrRe
         // WinRT can split the same sentence into boxes with a >8px gap, so
         // gather the matching physical row by y and bounded x instead of
         // asking the stricter layout clusterer to join those boxes.
-        let mut other: Vec<&TextBlock> = alternate.blocks.iter().filter(|block| {
+        let mut other: Vec<_> = alternate.blocks.iter().zip(alternate_words).filter(|(block, _)| {
             let rect = block.box_rect;
             let other_center = rect.y + rect.height as i32 / 2;
             (other_center - center).abs() <= 6
@@ -2562,13 +3441,14 @@ fn restore_agreed_terminal_row_spacing(mut primary: OcrResult, alternate: &OcrRe
                 && rect.x + rect.width as i32 <= right + first.box_rect.height as i32
         }).collect();
         if other.is_empty() { continue; }
-        other.sort_by_key(|block| block.box_rect.x);
-        if (other[0].box_rect.x - left).abs() > 12 { continue; }
-        let other_right = other.iter().map(|block| block.box_rect.x + block.box_rect.width as i32)
+        other.sort_by_key(|(block, _)| block.box_rect.x);
+        if (other[0].0.box_rect.x - left).abs() > 12 { continue; }
+        let other_right = other.iter().map(|(block, _)| block.box_rect.x + block.box_rect.width as i32)
             .max().unwrap_or(left);
         if (other_right - right).abs() > first.box_rect.height as i32 { continue; }
-        let other_text = other.iter().map(|block| block.text.as_str()).collect::<Vec<_>>().join(" ");
-        let Some(recovered) = agreed_ascii_word_spaces(&joined, &other_text) else { continue; };
+        let other_text = other.iter().map(|(block, _)| block.text.as_str()).collect::<Vec<_>>().join(" ");
+        let words = other.iter().flat_map(|(_, words)| words.iter());
+        let Some(recovered) = agreed_ascii_word_spaces(&joined, &other_text, words, first.box_rect.height) else { continue; };
         let target_nonspace = first.text.bytes().filter(|byte| !byte.is_ascii_whitespace()).count();
         let mut seen = 0usize;
         let end = recovered.char_indices().find_map(|(index, ch)| {
@@ -2701,11 +3581,11 @@ fn dark_pixel_text_rows(image: &[u8]) -> Vec<PhysicalRect> {
     rows
 }
 
-fn dark_uncovered_text_rows(image: &[u8], primary: &OcrResult) -> Vec<PhysicalRect> {
+fn dark_uncovered_text_rows(rows: &[PhysicalRect], primary: &OcrResult) -> Vec<PhysicalRect> {
     // Without several trusted neighboring rows there is no evidence that the
     // bright strokes belong to a text-dense terminal rather than artwork.
     if primary.blocks.len() < 3 { return Vec::new(); }
-    dark_pixel_text_rows(image).into_iter().filter(|row| {
+    rows.iter().copied().filter(|row| {
         let ink_top = row.y + 5;
         let ink_bottom = row.y + row.height as i32 - 5;
         !primary.blocks.iter().any(|block| {
@@ -2716,14 +3596,14 @@ fn dark_uncovered_text_rows(image: &[u8], primary: &OcrResult) -> Vec<PhysicalRe
     }).collect()
 }
 
-fn rescue_dark_uncovered_text_rows(image: &[u8], mut primary: OcrResult) -> OcrResult {
+fn rescue_dark_uncovered_text_rows(image: &[u8], rows: &[PhysicalRect], mut primary: OcrResult) -> OcrResult {
     let image_width = if image.len() >= 22 {
         u32::from_le_bytes(image[18..22].try_into().unwrap_or([0; 4]))
     } else { 0 };
     let image_height = if image.len() >= 26 {
         i32::from_le_bytes(image[22..26].try_into().unwrap_or([0; 4])).unsigned_abs()
     } else { 0 };
-    for row in dark_uncovered_text_rows(image, &primary).into_iter().take(3) {
+    for row in dark_uncovered_text_rows(rows, &primary).into_iter().take(3) {
         let Some(crop) = crop_bmp(image, image_width, image_height, row) else { continue };
         let Ok(found) = crate::onnx_ocr::recognize_bmp_plain(&crop) else { continue };
         for mut block in found.blocks {
@@ -2752,7 +3632,7 @@ fn rescue_dark_uncovered_text_rows(image: &[u8], mut primary: OcrResult) -> OcrR
 /// A detector can read the start of a terminal command but miss its trailing
 /// switches. Only a whole-row crop that preserves all previously recognized
 /// alphanumeric content and extends to the visible ink may replace that row.
-fn rescue_dark_command_tails(image: &[u8], mut primary: OcrResult) -> OcrResult {
+fn rescue_dark_command_tails(image: &[u8], rows: &[PhysicalRect], mut primary: OcrResult) -> OcrResult {
     if primary.blocks.len() < 6 || image.len() < 26 { return primary; }
     let width = u32::from_le_bytes(image[18..22].try_into().unwrap_or([0; 4]));
     let height = i32::from_le_bytes(image[22..26].try_into().unwrap_or([0; 4])).unsigned_abs();
@@ -2761,7 +3641,7 @@ fn rescue_dark_command_tails(image: &[u8], mut primary: OcrResult) -> OcrResult 
             .flat_map(char::to_lowercase).collect()
     };
     let mut recovered = 0;
-    for row in dark_pixel_text_rows(image) {
+    for &row in rows {
         if recovered >= 2 { break; }
         let ink_top = row.y + 5;
         let ink_bottom = row.y + row.height as i32 - 5;
@@ -2843,16 +3723,103 @@ fn one_missing_cjk_at_fragment_gap(row: &[TextBlock], candidate: &str) -> Option
     found
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn cjk_replacement_at_digit_gap(left: &str, right: &str, candidate: &str) -> Option<char> {
+    let digit = right.chars().next().filter(char::is_ascii_digit)?;
+    let suffix = right.strip_prefix(digit)?;
+    let candidate = candidate.trim();
+    if !candidate.chars().all(is_cjk_char) {
+        return None;
+    }
+    let mut replacement = None;
+    for (index, glyph) in candidate.char_indices() {
+        let before = &candidate[..index];
+        let after = &candidate[index + glyph.len_utf8()..];
+        if !before.is_empty() && !after.is_empty() && left.ends_with(before) && suffix.starts_with(after) {
+            if replacement.is_some() {
+                return None;
+            }
+            replacement = Some(glyph);
+        }
+    }
+    replacement
+}
+
+/// Only re-read a digit attached to a CJK fragment if bright ink in the
+/// detector gap is wide enough for a full-width glyph. The enlarged crop
+/// includes neighboring text on both sides so a single glyph cannot win alone.
+#[cfg(any(target_os = "windows", test))]
+fn dark_cjk_digit_gap_crop(
+    image: &[u8], width: u32, height: u32, left: &TextBlock, right: &TextBlock,
+) -> Option<(PhysicalRect, Vec<u8>)> {
+    let a = left.box_rect;
+    let b = right.box_rect;
+    let h = a.height.min(b.height) as i32;
+    let left_end = a.x + a.width as i32;
+    if !(14..=26).contains(&h) || a.height.abs_diff(b.height) > 4
+        || (a.y - b.y).abs() > 3 || !(4..=h * 3 / 4).contains(&(b.x - left_end))
+        || left.confidence < 0.90 || !(0.70..0.98).contains(&right.confidence)
+        || !left.text.chars().last().is_some_and(is_cjk_char)
+        || !right.text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || right.text[1..].chars().take(3).take_while(|&ch| is_cjk_char(ch)).count() < 3
+    {
+        return None;
+    }
+    let x = (left_end - h * 3 / 2).max(0);
+    let y = (a.y.min(b.y) - 6).max(0);
+    let right_edge = (b.x + h * 8 / 5).min(width as i32);
+    let bottom = ((a.y + a.height as i32).max(b.y + b.height as i32) + 6).min(height as i32);
+    let rect = PhysicalRect { x, y, width: u32::try_from(right_edge - x).ok()?,
+        height: u32::try_from(bottom - y).ok()? };
+    let crop = crop_bmp(image, width, height, rect)?;
+    let columns = (left_end - h / 5).max(x)..(b.x + h / 5).min(right_edge);
+    let ink_top = a.y.max(b.y).max(y);
+    let ink_bottom = (a.y + a.height as i32).min(b.y + b.height as i32).min(bottom);
+    let mut run = 0;
+    for column in columns {
+        let has_ink = (ink_top..ink_bottom).any(|row| {
+            let offset = 54 + (((row - y) as usize * rect.width as usize) + (column - x) as usize) * 4;
+            crop.get(offset..offset + 3).is_some_and(|rgb| rgb.iter().any(|&channel| channel >= 95))
+        });
+        run = if has_ink { run + 1 } else { 0 };
+        if run * 2 >= h {
+            return Some((rect, crop));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn confirm_digit_gap_replacement(
+    left: &TextBlock, right: &TextBlock, crop: PhysicalRect, candidates: &[TextBlock],
+) -> Option<char> {
+    let [candidate] = candidates else { return None; };
+    let a = left.box_rect;
+    let b = right.box_rect;
+    let h = a.height.min(b.height) as i32;
+    let left_end = a.x + a.width as i32;
+    let candidate_left = crop.x * 2 + candidate.box_rect.x;
+    let candidate_right = candidate_left + candidate.box_rect.width as i32;
+    let candidate_center = crop.y * 2 + candidate.box_rect.y + candidate.box_rect.height as i32 / 2;
+    if candidate.confidence < 0.95 || candidate_left > (left_end - h / 3) * 2
+        || candidate_right < (b.x + h / 3) * 2
+        || (candidate_center - (b.y * 2 + b.height as i32)).abs() > h / 2
+    {
+        return None;
+    }
+    cjk_replacement_at_digit_gap(&left.text, &right.text, &candidate.text)
+}
+
 /// A whole-row crop can recover a single glyph lost in a narrow CJK fragment
 /// gap. Keep the original boxes and every other recognized character: the
 /// crop often misreads final punctuation even when its missing glyph is clear.
-fn rescue_dark_cjk_fragment_gaps(image: &[u8], mut primary: OcrResult) -> OcrResult {
+fn rescue_dark_cjk_fragment_gaps(image: &[u8], rows: &[PhysicalRect], mut primary: OcrResult) -> OcrResult {
     if primary.blocks.len() < 12 || image.len() < 26 { return primary; }
     let width = u32::from_le_bytes(image[18..22].try_into().unwrap_or([0; 4]));
     let height = i32::from_le_bytes(image[22..26].try_into().unwrap_or([0; 4])).unsigned_abs();
     let mut attempts = 0usize;
     let mut recovered = 0usize;
-    for row in dark_pixel_text_rows(image) {
+    for row in rows {
         if attempts >= 4 || recovered >= 2 { break; }
         let ink_top = row.y + 5;
         let ink_bottom = row.y + row.height as i32 - 5;
@@ -2864,6 +3831,29 @@ fn rescue_dark_cjk_fragment_gaps(image: &[u8], mut primary: OcrResult) -> OcrRes
         }).cloned().collect();
         if row_blocks.len() < 3 { continue; }
         row_blocks.sort_by_key(|block| block.box_rect.x);
+        #[cfg(target_os = "windows")]
+        if let Some((pair, crop_rect, crop)) = row_blocks.windows(2).find_map(|pair| {
+            let (rect, crop) = dark_cjk_digit_gap_crop(image, width, height, &pair[0], &pair[1])?;
+            Some((pair, rect, crop))
+        }) {
+            attempts += 1;
+            let [left, right] = pair else { continue; };
+            let glyph = crate::onnx_ocr::recognize_bmp_plain_2x(&crop).ok().and_then(|result|
+                confirm_digit_gap_replacement(left, right, crop_rect, &result.blocks));
+            if let Some(glyph) = glyph {
+                if let Some(block) = primary.blocks.iter_mut().find(|block|
+                    block.box_rect == right.box_rect && block.text == right.text)
+                {
+                    let left_end = left.box_rect.x + left.box_rect.width as i32;
+                    block.text.replace_range(..1, &glyph.to_string());
+                    block.box_rect.width += (block.box_rect.x - left_end) as u32;
+                    block.box_rect.x = left_end;
+                    recovered += 1;
+                    continue;
+                }
+            }
+            if attempts >= 4 { break; }
+        }
         let plausible_gap = row_blocks.windows(2).any(|pair| {
             let gap = pair[1].box_rect.x - pair[0].box_rect.x - pair[0].box_rect.width as i32;
             (4..=22).contains(&gap)
@@ -2916,21 +3906,46 @@ fn rescue_dark_cjk_fragment_gaps(image: &[u8], mut primary: OcrResult) -> OcrRes
 
 #[cfg(target_os = "windows")]
 fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
+    let reviewed = review_fragmented_onnx(image, primary);
+    let reviewed = remove_confirmed_inline_code_icon(image, reviewed);
+    let reviewed = tighten_confirmed_inline_icon_bounds(image, reviewed);
+    restore_aligned_list_markers(image, reviewed)
+}
+
+#[cfg(target_os = "windows")]
+fn review_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
     let rescue_started = std::time::Instant::now();
-    let primary = rescue_dark_cjk_fragment_gaps(image, primary);
+    let primary = restore_paired_terminal_prompts(image, primary);
+    // All three terminal repairs use the same pixel rows. Recognition may
+    // change which rows are covered, but the underlying screenshot never does.
+    let dark_rows = if primary.blocks.len() >= 3 {
+        dark_pixel_text_rows(image)
+    } else {
+        Vec::new()
+    };
+    let primary = rescue_dark_cjk_fragment_gaps(image, &dark_rows, primary);
+    let primary = rescue_terminal_tab_title(image, primary);
+    let primary = if rescue_started.elapsed().as_millis() < 250 {
+        let primary = tighten_unseen_leading_pixels(image, primary);
+        let primary = rescue_overlapping_rows(image, primary);
+        let primary = rescue_punctuation_tail_artifacts(image, primary);
+        let primary = rescue_dark_uncovered_text_rows(image, &dark_rows, primary);
+        let primary = rescue_dark_command_tails(image, &dark_rows, primary);
+        let primary = rescue_mixed_script_urls(image, primary);
+        // A selected region can contain just one label and its adjacent icon.
+        rescue_colored_icon_suffix(image, primary)
+    } else {
+        primary
+    };
+    let split_icon_tail = should_review_split_icon_tails(&primary);
     if rescue_started.elapsed().as_millis() >= 250 {
-        return primary;
-    }
-    let primary = tighten_unseen_leading_pixels(image, primary);
-    let primary = rescue_overlapping_rows(image, primary);
-    let primary = rescue_punctuation_tail_artifacts(image, primary);
-    let primary = rescue_dark_uncovered_text_rows(image, primary);
-    let primary = rescue_dark_command_tails(image, primary);
-    let primary = rescue_mixed_script_urls(image, primary);
-    // A small user-selected crop may contain only one toolbar label and one
-    // icon, so it must not depend on the full-screen dense-toolbar heuristic.
-    let primary = rescue_colored_icon_suffix(image, primary);
-    if rescue_started.elapsed().as_millis() >= 250 {
+        // A strong split-row candidate warrants its bounded local confirmation
+        // even when the budget for broad alternate-engine replacement is gone.
+        if split_icon_tail {
+            if let Ok(alternate) = execute_winrt_ocr(image) {
+                return rescue_confirmed_split_icon_tails(image, &primary, &alternate).unwrap_or(primary);
+            }
+        }
         return primary;
     }
     let fragmented = should_review_fragmented_result(&primary);
@@ -2946,19 +3961,20 @@ fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
         suspected_icon_tail(&block.text).is_some() && block.box_rect.height >= 24
             && block.box_rect.width >= 180 && block.confidence < 0.98
     });
-    if !fragmented && !suspicious_gaps && !dense_toolbar && !large_fragmented_rows
-        && !compact_spacing && !missing_prompt && !large_word_rows && !impossible_suffix
-        && !attached_icon_tail
-    {
+    let general_review = fragmented || suspicious_gaps || dense_toolbar || large_fragmented_rows
+        || compact_spacing || missing_prompt || large_word_rows || impossible_suffix
+        || attached_icon_tail;
+    if !general_review && !split_icon_tail {
         return primary;
     }
-    let alternate = match execute_winrt_ocr(image) {
+    let mut alternate_words = Vec::new();
+    let alternate = match recognize_winrt(image, Some(&mut alternate_words)) {
         Ok(result) => result,
         Err(_) if dense_toolbar => OcrResult { blocks: Vec::new() },
         Err(_) => return primary,
     };
     let primary = restore_agreed_prompt_prefix(
-        restore_agreed_terminal_row_spacing(primary, &alternate), &alternate);
+        restore_agreed_terminal_row_spacing(primary, &alternate, &alternate_words), &alternate);
     let primary = if impossible_suffix {
         rescue_impossible_mixed_suffix(primary, &alternate)
     } else {
@@ -2969,6 +3985,14 @@ fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
     } else {
         primary
     };
+    let primary = if split_icon_tail {
+        rescue_confirmed_split_icon_tails(image, &primary, &alternate).unwrap_or(primary)
+    } else {
+        primary
+    };
+    if !general_review {
+        return primary;
+    }
     // A spacing-only review grants the second engine authority over *gaps in
     // agreeing rows*, never the entire image. WinRT reads the VITE spaces but
     // corrupts the terminal's URL, numbers and paths; generic whole-result
@@ -2985,7 +4009,7 @@ fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
     if large_fragmented_rows && !dense_toolbar {
         if let Some(fused) = rescue_large_fragmented_rows(&primary, &alternate) {
             eprintln!("[OCR] 大字标题局部碎裂：仅采用备用引擎修复对应文字行");
-            return rescue_unconfirmed_short_tails(&fused, &alternate).unwrap_or(fused);
+            return fused;
         }
     }
     if large_word_rows && !dense_toolbar {
@@ -3020,9 +4044,6 @@ fn rescue_fragmented_onnx(image: &[u8], primary: OcrResult) -> OcrResult {
     if toolbar_augmented || dense_toolbar {
         return primary;
     }
-    if let Some(recovered) = rescue_unconfirmed_short_tails(&primary, &alternate) {
-        primary = recovered;
-    }
     if prefer_alternate_result(&primary, &alternate) {
         if fragmented {
             eprintln!("[OCR] ONNX 输出被切成过多短碎片，改用 WinRT 的完整行结果");
@@ -3045,24 +4066,30 @@ mod fragmentation_review_tests {
     #[cfg(target_os = "windows")]
     use super::{restore_agreed_terminal_row_spacing, rescue_impossible_mixed_suffix,
         impossible_mixed_suffix_prefix, suspected_icon_tail,
-        restore_agreed_prompt_prefix, should_review_missing_terminal_prompt};
+        restore_agreed_prompt_prefix, should_review_missing_terminal_prompt,
+        should_review_split_icon_tails};
     use super::{
         alternate_covers_more_text, prefer_alternate_result, should_review_fragmented_result,
         should_review_suspicious_row_gaps, rescue_suspicious_rows, fill_primary_row_gaps,
         repair_dangling_closer, should_review_dense_toolbar, rescue_missing_toolbar_labels,
         toolbar_gap_rects, should_replace_compact_broken_lines,
         should_review_large_fragmented_rows, rescue_large_fragmented_rows,
-        rescue_unconfirmed_short_tails,
+        repair_short_tails, icon_follows_text,
         cjk_line_tail_extra, is_plausible_url_repair,
-        restore_agreed_mixed_script_spaces,
-        colored_toolbar_icon_split,
+        restore_agreed_mixed_script_spaces, restore_paired_terminal_prompts,
+        tab_title_between_controls, terminal_tab_title_crop,
+        inline_code_icon_text_range, inline_code_link_icon_left,
+        colored_toolbar_icon_split, confirms_toolbar_label,
         confirmed_punctuation_tail_artifact,
-        dark_uncovered_text_rows, rescue_dark_uncovered_text_rows,
+        restore_aligned_list_markers,
+        inline_icon_boundary, confirms_unchanged_inline_word,
+        dark_pixel_text_rows, dark_uncovered_text_rows, rescue_dark_uncovered_text_rows,
         rescue_dark_command_tails, one_missing_cjk_at_fragment_gap,
+        dark_cjk_digit_gap_crop, confirm_digit_gap_replacement,
         rescue_dark_cjk_fragment_gaps, rescue_fragmented_onnx,
-        agreed_ascii_word_spaces,
+        agreed_ascii_word_spaces, WinRtWord,
         should_review_compact_ascii_spacing,
-        BoundingBox, OcrResult, TextBlock,
+        BoundingBox, OcrResult, PhysicalRect, TextBlock,
     };
 
     fn result(texts: &[&str]) -> OcrResult {
@@ -3108,11 +4135,9 @@ mod fragmentation_review_tests {
             "two extra glyphs must not be silently accepted");
     }
 
-    #[test]
-    #[ignore = "needs installed v6 Tiny ONNX model; run with CATWALK_OCR_MODELS_DIR"]
-    fn recovers_a_wholly_missed_dark_terminal_row_without_reading_separator_lines() {
+    fn fixture_bmp(name: &str) -> Vec<u8> {
         let png = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/windows_terminal_dense.png")).unwrap();
+            .join("tests/fixtures").join(name)).unwrap();
         let rgba = image::load_from_memory(&png).unwrap().to_rgba8();
         let (width, height) = rgba.dimensions();
         let mut bmp = vec![0u8; 54 + (width * height * 4) as usize];
@@ -3128,9 +4153,252 @@ mod fragmentation_review_tests {
         for (dst, pixel) in bmp[54..].chunks_exact_mut(4).zip(rgba.pixels()) {
             dst.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
+        bmp
+    }
+
+    fn terminal_fixture_bmp() -> Vec<u8> {
+        fixture_bmp("windows_terminal_dense.png")
+    }
+
+    #[test]
+    fn terminal_digit_gap_needs_wide_ink_and_two_confirmed_cjk_neighbors() {
+        let mut bmp = terminal_fixture_bmp();
+        let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap()).unsigned_abs();
+        let left = TextBlock { text: "端".into(), confidence: 0.99,
+            box_rect: BoundingBox { x: 231, y: 102, width: 22, height: 19 } };
+        let right = TextBlock { text: "1与历史进程".into(), confidence: 0.93,
+            box_rect: BoundingBox { x: 261, y: 102, width: 93, height: 19 } };
+        let (rect, _) = dark_cjk_digit_gap_crop(&bmp, width, height, &left, &right)
+            .expect("the wide glyph bridges the detector gap");
+        assert_eq!(rect, PhysicalRect { x: 225, y: 96, width: 66, height: 31 });
+        let mut candidate = TextBlock { text: "端口与".into(), confidence: 0.99,
+            box_rect: BoundingBox { x: 0, y: 13, width: 132, height: 36 } };
+        let confirm = |candidate| confirm_digit_gap_replacement(&left, &right, rect, &[candidate]);
+        assert_eq!(confirm(candidate.clone()), Some('口'));
+        candidate.text = "端口历".into();
+        assert_eq!(confirm(candidate.clone()), None);
+        candidate.text = "端口与".into();
+        candidate.box_rect.y += 12;
+        assert_eq!(confirm(candidate), None);
+
+        // A narrow digit-shaped mark still has ink, but it does not supply
+        // the full-width stroke needed to spend a second OCR pass.
+        for row in 102..121 {
+            for column in 249..265 {
+                let offset = 54 + (row * width as usize + column) * 4;
+                let level = if (255..258).contains(&column) { 210 } else { 15 };
+                bmp[offset..offset + 3].fill(level);
+            }
+        }
+        assert!(dark_cjk_digit_gap_crop(&bmp, width, height, &left, &right).is_none());
+    }
+
+    #[test]
+    fn inline_code_link_requires_the_real_control_and_a_malformed_transcript() {
+        let mut bmp = fixture_bmp("dense_chinese_prose_source.png");
+        let row = BoundingBox { x: 42, y: 57, width: 734, height: 16 };
+        assert_eq!(inline_code_link_icon_left(&bmp, row), Some(373));
+        let installer_row = BoundingBox { x: 42, y: 17, width: 433, height: 20 };
+        assert_eq!(inline_code_link_icon_left(&bmp, installer_row), None);
+
+        for artifact in ["《/>", "（/)"] {
+            let mut text = format!("原位翻译并加入{artifact}真实截图视觉验收页；翻译失败可重试");
+            let range = inline_code_icon_text_range(&text).unwrap();
+            assert_eq!(&text[range.clone()], artifact);
+            text.replace_range(range, "");
+            assert_eq!(text, "原位翻译并加入真实截图视觉验收页；翻译失败可重试");
+        }
+        assert!(inline_code_icon_text_range("原位翻译并加入</>真实截图视觉验收页").is_none());
+
+        let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap()) as usize;
+        for y in 60..68 {
+            let start = 54 + (y * width + 378) * 4;
+            bmp[start..start + 4 * 4].fill(255);
+        }
+        assert_eq!(inline_code_link_icon_left(&bmp, row), None);
+    }
+
+    #[test]
+    fn password_link_icon_boundary_requires_the_gutter_and_preserves_complete_text() {
+        let mut image = fixture_bmp("password_dialog_dense.png");
+        let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
+        let rect = BoundingBox { x: 238, y: 393, width: 133, height: 31 };
+        assert_eq!(inline_icon_boundary(&image, width, height, rect), Some((341, 344)));
+        assert!(icon_follows_text(&image, width, height, rect, 341));
+        assert!(icon_follows_text(&image, width, height, BoundingBox {
+            x: 36, width: 335, ..rect
+        }, 341));
+        assert!(!icon_follows_text(&image, width, height, rect, 321));
+        let trimmed = BoundingBox { width: 103, ..rect };
+        assert_eq!(inline_icon_boundary(&image, width, height, trimmed), None);
+
+        let original = TextBlock { text: "settings".into(), confidence: 0.99, box_rect: rect };
+        let mut reread = TextBlock { box_rect: trimmed, ..original.clone() };
+        assert!(confirms_unchanged_inline_word(&original, &[reread.clone()]));
+        reread.text.pop();
+        assert!(!confirms_unchanged_inline_word(&original, &[reread]));
+
+        for x in 341..347 {
+            let offset = 54 + ((406 * width + x) * 4) as usize;
+            image[offset..offset + 4].copy_from_slice(&[208, 85, 13, 255]);
+        }
+        assert_eq!(inline_icon_boundary(&image, width, height, rect), None);
+        assert!(!icon_follows_text(&image, width, height, rect, 341));
+    }
+
+    #[test]
+    fn aligns_real_list_bullet_only_when_neighbour_and_pixels_agree() {
+        let mut image = fixture_bmp("password_dialog_dense.png");
+        let primary = OcrResult { blocks: vec![
+            TextBlock { text: "• The device you are on now".into(), confidence: 0.97,
+                box_rect: BoundingBox { x: 62, y: 216, width: 363, height: 34 } },
+            TextBlock { text: "·Android".into(), confidence: 0.97,
+                box_rect: BoundingBox { x: 29, y: 272, width: 155, height: 37 } },
+            TextBlock { text: "中·文".into(), confidence: 0.97,
+                box_rect: BoundingBox { x: 33, y: 331, width: 132, height: 37 } },
+        ] };
+        let corrected = restore_aligned_list_markers(&image, primary.clone());
+        assert_eq!(corrected.blocks[1].text, "• Android");
+        assert_eq!(corrected.blocks[1].box_rect, primary.blocks[1].box_rect);
+        assert_eq!(corrected.blocks[2], primary.blocks[2]);
+
+        let mut loose = primary.clone();
+        loose.blocks[0].box_rect.x = 31;
+        loose.blocks[0].box_rect.width = 392;
+        loose.blocks[1].box_rect.x = 0;
+        loose.blocks[1].box_rect.width = 182;
+        assert_eq!(restore_aligned_list_markers(&image, loose).blocks[1].text, "• Android");
+
+        let mut no_sibling = primary.clone();
+        no_sibling.blocks.remove(0);
+        assert_eq!(restore_aligned_list_markers(&image, no_sibling).blocks[0].text, "·Android");
+        let width = u32::from_le_bytes(image[18..22].try_into().unwrap()) as usize;
+        let mut attached_mid_dot = image.clone();
+        for y in 284..297 {
+            for x in 54..57 {
+                let offset = 54 + (y * width + x) * 4;
+                attached_mid_dot[offset..offset + 3].fill(65);
+            }
+        }
+        assert_eq!(
+            restore_aligned_list_markers(&attached_mid_dot, primary.clone()).blocks[1].text,
+            "·Android",
+            "a real mid-dot just before text is not a list marker",
+        );
+        for y in 286..=296 {
+            for x in 42..=52 {
+                let offset = 54 + (y * width + x) * 4;
+                image[offset..offset + 4].fill(255);
+            }
+        }
+        assert_eq!(restore_aligned_list_markers(&image, primary).blocks[1].text, "·Android");
+    }
+
+    #[test]
+    fn terminal_tab_crops_only_the_title_between_a_real_icon_and_close_button() {
+        let mut bmp = terminal_fixture_bmp();
+        let joined = BoundingBox { x: 18, y: 12, width: 228, height: 20 };
+        let (crop, title) = terminal_tab_title_crop(&bmp, joined, false).unwrap();
+        assert_eq!(crop, PhysicalRect { x: 45, y: 8, width: 175, height: 28 });
+        assert_eq!(title, BoundingBox { x: 51, y: 12, width: 163, height: 20 });
+        assert_eq!(
+            tab_title_between_controls("5] npm list @tauri-apps/api @ta ×"),
+            Some("npm list @tauri-apps/api @ta"),
+        );
+        assert_eq!(tab_title_between_controls("5] ssh metadata X ×"), Some("ssh metadata X"));
+        assert_eq!(tab_title_between_controls("npm list @tauri-apps/api X"), None);
+
+        // The same geometry without the crossed strokes is not a tab close.
+        let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap()) as usize;
+        for y in 16..25 {
+            let start = 54 + (y * width + 229) * 4;
+            bmp[start..start + 9 * 4].fill(12);
+            let columns = if y == 20 { 0..9 } else { 4..5 };
+            for x in columns {
+                bmp[start + x * 4..start + x * 4 + 3].fill(220);
+            }
+        }
+        assert!(terminal_tab_title_crop(&bmp, joined, false).is_none());
+    }
+
+    #[test]
+    fn terminal_tab_requires_an_external_close_and_no_visible_leading_dot() {
+        let mut bmp = terminal_fixture_bmp();
+        let left_only = BoundingBox { x: 24, y: 12, width: 190, height: 19 };
+        let (crop, title) = terminal_tab_title_crop(&bmp, left_only, true).unwrap();
+        assert_eq!(crop, PhysicalRect { x: 45, y: 9, width: 175, height: 25 });
+        assert_eq!(title, BoundingBox { x: 51, y: 12, width: 163, height: 19 });
+        assert!(terminal_tab_title_crop(&bmp, left_only, false).is_none());
+
+        // Dot at the baseline directly beside the first letter.
+        let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap()) as usize;
+        for y in 24..26 {
+            let start = 54 + (y * width + 50) * 4;
+            bmp[start..start + 3].fill(220);
+        }
+        assert!(terminal_tab_title_crop(&bmp, left_only, true).is_none());
+    }
+
+    #[test]
+    fn paired_terminal_prompt_uses_real_chevrons_and_preserves_command_text() {
+        let mut bmp = terminal_fixture_bmp();
+        let blocks = [
+            ("app_v2@0.3.14 tauri", 34, 217, 168, 19),
+            ("tauri dev", 25, 236, 95, 14),
+            ("app_v2@0.3.14 dev", 34, 311, 151, 20),
+            ("vite", 34, 331, 35, 17),
+        ].into_iter().map(|(text, x, y, width, height)| TextBlock {
+            text: text.into(), confidence: 0.99,
+            box_rect: BoundingBox { x, y, width, height },
+        }).collect::<Vec<_>>();
+        let result = restore_paired_terminal_prompts(&bmp, OcrResult { blocks: blocks.clone() });
+        for (before, after) in blocks.iter().zip(&result.blocks) {
+            assert_eq!(after.text, format!("> {}", before.text));
+            assert_eq!(after.box_rect.x, 16);
+            assert_eq!(after.box_rect.x + after.box_rect.width as i32,
+                before.box_rect.x + before.box_rect.width as i32);
+        }
+
+        // A script-shaped pair with only one chevron must stay untouched.
+        let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap()) as usize;
+        for y in 241..248 {
+            let start = 54 + (y * width + 16) * 4;
+            bmp[start..start + 8 * 4].fill(12);
+        }
+        let result = restore_paired_terminal_prompts(&bmp, OcrResult { blocks: blocks.clone() });
+        assert_eq!(&result.blocks[..2], &blocks[..2]);
+        assert_eq!(result.blocks[3].text, "> vite");
+    }
+
+    #[test]
+    fn cached_dark_rows_follow_updated_recognition_coverage() {
+        let rows = dark_pixel_text_rows(&terminal_fixture_bmp());
+        let status_row = *rows.iter().find(|row| row.y <= 123 && row.y + row.height as i32 >= 137)
+            .expect("green terminal status line must have a projected ink row");
+        let mut recognized = result(&["earlier row", "another row", "later row"]);
+        assert!(dark_uncovered_text_rows(&rows, &recognized).contains(&status_row));
+
+        recognized.blocks.push(TextBlock {
+            text: "recognized status".into(),
+            box_rect: BoundingBox {
+                x: status_row.x, y: status_row.y,
+                width: status_row.width, height: status_row.height,
+            },
+            confidence: 0.95,
+        });
+        assert!(!dark_uncovered_text_rows(&rows, &recognized).contains(&status_row));
+    }
+
+    #[test]
+    #[ignore = "needs installed v6 Tiny ONNX model; run with CATWALK_OCR_MODELS_DIR"]
+    fn recovers_a_wholly_missed_dark_terminal_row_without_reading_separator_lines() {
+        let bmp = terminal_fixture_bmp();
+        let rows = dark_pixel_text_rows(&bmp);
         crate::onnx_ocr::switch_active_version("v6t").unwrap();
         let mut detected = crate::onnx_ocr::recognize_bmp(&bmp).unwrap();
-        let cjk_repaired = rescue_dark_cjk_fragment_gaps(&bmp, detected.clone());
+        let cjk_repaired = rescue_dark_cjk_fragment_gaps(&bmp, &rows, detected.clone());
         assert!(cjk_repaired.blocks.iter().any(|block|
             (95..115).contains(&block.box_rect.y) && block.text.contains("端口")),
             "full-row reread should recover the missing CJK glyph");
@@ -3140,7 +4408,7 @@ mod fragmentation_review_tests {
             "later OCR review stages must preserve the verified glyph: {:?}",
             whole_pipeline.blocks.iter().filter(|block| block.box_rect.y < 130)
                 .map(|block| block.text.as_str()).collect::<Vec<_>>());
-        let repaired_tails = rescue_dark_command_tails(&bmp, detected.clone());
+        let repaired_tails = rescue_dark_command_tails(&bmp, &rows, detected.clone());
         assert!(repaired_tails.blocks.iter().any(|block| {
             block.text.contains("Running DevCommand")
                 && block.text.contains("--no-default-features --color always --")
@@ -3149,12 +4417,12 @@ mod fragmentation_review_tests {
             let center = block.box_rect.y + block.box_rect.height as i32 / 2;
             !(120..142).contains(&center)
         });
-        let gaps = dark_uncovered_text_rows(&bmp, &detected);
+        let gaps = dark_uncovered_text_rows(&rows, &detected);
         assert!(gaps.iter().any(|row| row.y <= 123 && row.y + row.height as i32 >= 137),
             "green status row should be an uncovered pixel row: {gaps:?}");
         assert!(!gaps.iter().any(|row| row.y <= 72 && row.y + row.height as i32 >= 75),
             "two-pixel rule characters are not a text row: {gaps:?}");
-        let restored = rescue_dark_uncovered_text_rows(&bmp, detected);
+        let restored = rescue_dark_uncovered_text_rows(&bmp, &rows, detected);
         assert!(restored.blocks.iter().any(|block| block.text.contains("端口1420/1421")),
             "a cropped, high-confidence OCR result should restore the status row");
     }
@@ -3196,6 +4464,42 @@ mod fragmentation_review_tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn split_icon_tail_requires_an_adjacent_phrase_and_confirmed_shorter_row() {
+        let last = TextBlock { text: "settings ca".into(), confidence: 0.90,
+            box_rect: BoundingBox { x: 238, y: 392, width: 133, height: 32 } };
+        assert!(!should_review_split_icon_tails(&OcrResult { blocks: vec![last.clone()] }));
+        let primary = OcrResult { blocks: vec![
+            TextBlock { text: "devices in you".into(), confidence: 0.98,
+                box_rect: BoundingBox { x: 36, y: 392, width: 189, height: 32 } },
+            last,
+        ] };
+        assert!(should_review_split_icon_tails(&primary));
+        let mut far = primary.clone();
+        far.blocks[0].box_rect.y -= 18;
+        assert!(!should_review_split_icon_tails(&far));
+        let mut ordinary = primary.clone();
+        ordinary.blocks[1].text = "setting up".into();
+        assert!(!should_review_split_icon_tails(&ordinary));
+        let mut confident = primary.clone();
+        confident.blocks[1].confidence = 0.98;
+        assert!(!should_review_split_icon_tails(&confident));
+
+        let alternate = OcrResult { blocks: vec![TextBlock {
+            text: "devices in your settings".into(), confidence: 0.99,
+            box_rect: BoundingBox { x: 36, y: 395, width: 305, height: 28 },
+        }] };
+        assert!(repair_short_tails(&primary, &alternate, |_, _| false).is_none());
+        let recovered = repair_short_tails(&primary, &alternate, |suffix, candidate| {
+            assert_eq!(suffix.text, "settings ca");
+            assert_eq!(candidate.box_rect, BoundingBox { x: 36, y: 392, width: 305, height: 32 });
+            true
+        }).unwrap();
+        assert_eq!(recovered.blocks.len(), 1);
+        assert_eq!(recovered.blocks[0].text, "devices in your settings");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn trims_only_geometrically_impossible_mixed_script_heading_tail() {
         let primary = OcrResult { blocks: vec![TextBlock {
             text: "changing your password美藝5堂".into(), confidence: 0.82,
@@ -3232,12 +4536,41 @@ mod fragmentation_review_tests {
             text: "devices in your settings".into(), confidence: 0.99,
             box_rect: BoundingBox { x: 36, y: 395, width: 305, height: 28 },
         }] };
-        let recovered = rescue_unconfirmed_short_tails(&primary, &alternate).unwrap();
+        let image = fixture_bmp("password_dialog_dense.png");
+        let width = u32::from_le_bytes(image[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(image[22..26].try_into().unwrap()).unsigned_abs();
+        let recovered = repair_short_tails(&primary, &alternate, |last, candidate| {
+            let rect = candidate.box_rect;
+            icon_follows_text(&image, width, height, last.box_rect, rect.x + rect.width as i32)
+        }).unwrap();
         assert_eq!(recovered.blocks.len(), 2);
         assert_eq!(recovered.blocks[0].text, "devices in your settings");
         assert_eq!(recovered.blocks[0].box_rect,
             BoundingBox { x: 36, y: 391, width: 305, height: 34 });
         assert_eq!(recovered.blocks[1].text, "Change password");
+    }
+
+    #[test]
+    fn shorter_alternate_cannot_drop_units_even_if_its_prefix_is_confirmed() {
+        let mut primary = OcrResult { blocks: vec![
+            TextBlock { text: "Set the".into(), confidence: 0.98,
+                box_rect: BoundingBox { x: 36, y: 392, width: 96, height: 32 } },
+            TextBlock { text: "width px".into(), confidence: 0.90,
+                box_rect: BoundingBox { x: 138, y: 392, width: 111, height: 32 } },
+        ] };
+        let alternate = OcrResult { blocks: vec![TextBlock {
+            text: "Set the width".into(), confidence: 0.99,
+            box_rect: BoundingBox { x: 36, y: 395, width: 183, height: 28 },
+        }] };
+        for unit in ["px", "ms", "cm", "kg", "Hz", "in"] {
+            primary.blocks[1].text = format!("width {unit}");
+            assert!(repair_short_tails(&primary, &alternate, |_, _| true).is_none(), "{unit}");
+            #[cfg(target_os = "windows")]
+            {
+                assert!(!should_review_split_icon_tails(&primary));
+                assert_eq!(suspected_icon_tail(&format!("Set the width {unit}")), None);
+            }
+        }
     }
 
     #[test]
@@ -3252,12 +4585,12 @@ mod fragmentation_review_tests {
             text: "VITE v7.3.6 ready in 239".into(), confidence: 0.99,
             box_rect: BoundingBox { x: 25, y: 384, width: 250, height: 27 },
         }] };
-        assert!(rescue_unconfirmed_short_tails(&primary, &alternate).is_none());
+        assert!(repair_short_tails(&primary, &alternate, |_, _| true).is_none());
         let far = OcrResult { blocks: vec![TextBlock {
             box_rect: BoundingBox { x: 25, y: 500, width: 250, height: 27 },
             ..alternate.blocks[0].clone()
         }] };
-        assert!(rescue_unconfirmed_short_tails(&primary, &far).is_none());
+        assert!(repair_short_tails(&primary, &far, |_, _| true).is_none());
     }
 
     #[test]
@@ -3280,6 +4613,11 @@ mod fragmentation_review_tests {
         }
         let bbox = BoundingBox { x: 15, y: 8, width: 83, height: 17 };
         assert_eq!(colored_toolbar_icon_split(&bmp, bbox), Some(74));
+        let tight = super::crop_bmp(&bmp, width, height, super::PhysicalRect {
+            x: 15, y: 8, width: 83, height: 17,
+        }).unwrap();
+        let tight_box = BoundingBox { x: 0, y: 0, ..bbox };
+        assert_eq!(colored_toolbar_icon_split(&tight, tight_box), Some(59));
         for y in 8..25 {
             for x in 76..98 { paint(&mut bmp, x, y, [58, 58, 58]); }
         }
@@ -3287,7 +4625,37 @@ mod fragmentation_review_tests {
     }
 
     #[test]
+    fn toolbar_reread_can_remove_a_confident_icon_suffix_without_rewriting_the_label() {
+        let mut original = result(&["F5切英文G"]).blocks.remove(0);
+        original.confidence = 0.98;
+        let mut cropped = result(&["F5切英文"]).blocks.remove(0);
+        cropped.confidence = 0.99;
+        assert!(confirms_toolbar_label(&original, &cropped));
+
+        cropped.confidence = 0.94;
+        assert!(!confirms_toolbar_label(&original, &cropped));
+        cropped.confidence = 0.99;
+        original.text = "F5切英文 G".into();
+        assert!(!confirms_toolbar_label(&original, &cropped));
+        original.text = "F6切英文G".into();
+        assert!(!confirms_toolbar_label(&original, &cropped));
+        original.text = "F5切英文6".into();
+        assert!(!confirms_toolbar_label(&original, &cropped));
+        original.text = "F5切英文".into();
+        assert!(confirms_toolbar_label(&original, &cropped));
+    }
+
+    #[test]
     fn terminal_spacing_uses_agreed_characters_without_damaging_versions() {
+        let recover = |primary: &str, alternate: &str| {
+            let words: Vec<_> = alternate.split_whitespace().scan(0, |left, text| {
+                let right = *left + text.len() as i32 * 8;
+                let word = WinRtWord { text: text.into(), left: *left, right };
+                *left = right + 8;
+                Some(word)
+            }).collect();
+            agreed_ascii_word_spaces(primary, alternate, words.iter(), 20)
+        };
         assert!(should_review_compact_ascii_spacing(&result(&[
             "VITEv7.3.6readyin239ms",
         ])));
@@ -3295,28 +4663,28 @@ mod fragmentation_review_tests {
             "http://localhost:1420/", "CPU8.0ms",
         ])));
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "VITEv7.3.6readyin239ms",
                 "VITE v7 3 6 ready in 239 ms",
             ),
             Some("VITE v7.3.6 ready in 239 ms".into()),
         );
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "VITEv7.3.6 ready in 239 ms",
                 "VITE v7 3 6 ready in 239 ms",
             ),
             Some("VITE v7.3.6 ready in 239 ms".into()),
         );
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "RunningBeforeDevCommand npm run dev",
                 "Running BeforeDevCommand npm run dev')",
             ),
             Some("Running BeforeDevCommand npm run dev".into()),
         );
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "MaobuTranslator v0.3.14",
                 "Maobu Translator v0 3 14",
             ),
@@ -3324,7 +4692,7 @@ mod fragmentation_review_tests {
             "a model's arbitrary identifier split must not change an unrelated proper name",
         );
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "VITEv7.3.6readyin239ms",
                 "VITE v7 3 6 ready in 238 ms",
             ),
@@ -3332,13 +4700,45 @@ mod fragmentation_review_tests {
             "a differing digit must not authorize any transferred spacing",
         );
         assert_eq!(
-            agreed_ascii_word_spaces(
+            recover(
                 "CPU8.0ms",
                 "CPU 8 0 ms",
             ),
             None,
             "one transferable gap is too little evidence to change a compact value",
         );
+    }
+
+    // Measured native bounds from the same rows used by the real screenshots.
+    fn measured_words(words: &[(&str, i32, i32)]) -> Vec<WinRtWord> {
+        words.iter().map(|&(text, left, right)| WinRtWord { text: text.into(), left, right }).collect()
+    }
+
+    #[test]
+    fn ascii_spacing_rejects_a_narrow_letter_gap_but_recovers_a_word_gap_in_the_same_row() {
+        let winrt_text = "You can sign out Of a ny device that's connected tO your account by visiting your";
+        let words = measured_words(&[
+            ("You", 36, 82), ("can", 91, 137), ("sign", 145, 197), ("out", 206, 248),
+            ("Of", 256, 283), ("a", 290, 304), ("ny", 307, 336), ("device", 343, 429),
+            ("that's", 436, 507), ("connected", 515, 655), ("tO", 664, 690),
+            ("your", 697, 756), ("account", 763, 869), ("by", 878, 908),
+            ("visiting", 915, 1006), ("your", 1015, 1073),
+        ]);
+        let correct = "You can sign out of any device that's connected to your account by visiting your";
+        assert_eq!(agreed_ascii_word_spaces(correct, winrt_text, words.iter(), 33), None);
+        let fused = correct.replace("any device", "anydevice");
+        assert_eq!(agreed_ascii_word_spaces(&fused, winrt_text, words.iter(), 33).as_deref(), Some(correct));
+    }
+
+    #[cfg(target_os = "windows")]
+    fn terminal_vite_word_boxes() -> Vec<Vec<WinRtWord>> {
+        vec![
+            measured_words(&[
+                ("VITE", 33, 69), ("v7", 78, 96), ("3", 106, 113), ("6", 124, 132),
+                ("ready", 150, 195), ("in", 205, 221),
+            ]),
+            measured_words(&[("239", 232, 258), ("ms", 267, 285)]),
+        ]
     }
 
     #[cfg(target_os = "windows")]
@@ -3354,7 +4754,7 @@ mod fragmentation_review_tests {
             TextBlock { text: "239 ms".into(), confidence: 0.99,
                 box_rect: BoundingBox { x: 232, y: 391, width: 53, height: 11 } },
         ] };
-        let result = restore_agreed_terminal_row_spacing(primary, &alternate);
+        let result = restore_agreed_terminal_row_spacing(primary, &alternate, &terminal_vite_word_boxes());
         assert_eq!(result.blocks[0].text, "VITE v7.3.6 ready in 239 ms");
     }
 
@@ -3373,7 +4773,7 @@ mod fragmentation_review_tests {
             TextBlock { text: "239 ms".into(), confidence: 0.99,
                 box_rect: BoundingBox { x: 232, y: 391, width: 53, height: 11 } },
         ] };
-        let repaired = restore_agreed_terminal_row_spacing(primary.clone(), &alternate);
+        let repaired = restore_agreed_terminal_row_spacing(primary.clone(), &alternate, &terminal_vite_word_boxes());
         assert_eq!(repaired.blocks[0].text, "VITE V7.3.6");
         assert_eq!(repaired.blocks[0].box_rect, primary.blocks[0].box_rect);
         assert_eq!(repaired.blocks[1].text, primary.blocks[1].text);
@@ -3631,6 +5031,18 @@ mod fragmentation_review_tests {
     }
 
     #[test]
+    fn local_latin_gap_can_confirm_a_letter_attached_to_the_previous_word() {
+        let confirm = |local| super::confirm_ascii_gap_with_context(
+            local, "我们将 Gemini Omn", "Flash和", "i 1 · 1",
+        );
+        assert_eq!(confirm("Omni 1.1 F").as_deref(), Some("i 1.1"));
+        assert_eq!(confirm("Omn i 1.1 F"), None, "a visible gap disproves the join");
+        assert_eq!(confirm("Omni 1.7 F"), None, "the numeric content must agree");
+        assert_eq!(confirm("Omni 1.1 Foo"), None, "the right anchor must agree");
+        assert_eq!(confirm("1.1"), None, "a cropped number alone cannot confirm the join");
+    }
+
+    #[test]
     fn url_local_review_requires_a_small_mixed_script_host_correction() {
         assert!(is_plausible_url_repair(
             "http://儿ocalhost:1420/", "http://localhost:1420/",
@@ -3655,6 +5067,12 @@ mod fragmentation_review_tests {
         assert_eq!(restore_agreed_mixed_script_spaces(
             "具集成到 vids.new中", "里成 vids.new 中",
         ), "具集成到 vids.new 中");
+        assert_eq!(restore_agreed_mixed_script_spaces(
+            "具集成到vids.new中", "里成 vids.new 中",
+        ), "具集成到 vids.new 中");
+        assert_eq!(restore_agreed_mixed_script_spaces(
+            "具集成到vids.new中", "里成 vids.new 文",
+        ), "具集成到vids.new中");
         assert_eq!(restore_agreed_mixed_script_spaces(
             "F5切英文", "F5 切英文",
         ), "F5切英文");
@@ -3848,10 +5266,17 @@ pub fn execute_native_ocr_with_engine(
                 drop(eng);
                 match onnx_result {
                     Ok(res) if !res.blocks.is_empty() => {
+                        mark_onnx_ready();
                         return Ok(rescue_fragmented_onnx(crop_bmp_bytes, res));
                     }
-                    Ok(empty) => return Ok(empty),
+                    Ok(empty) => {
+                        mark_onnx_ready();
+                        return Ok(empty);
+                    }
                     Err(e) => {
+                        if !crate::onnx_ocr::get_engine().is_loaded() {
+                            mark_onnx_failed();
+                        }
                         eprintln!("[OCR] ONNX 错误: {}，降级到 WinRT", e);
                         #[cfg(target_os = "windows")]
                         if let Ok(res) = execute_winrt_ocr(crop_bmp_bytes) {

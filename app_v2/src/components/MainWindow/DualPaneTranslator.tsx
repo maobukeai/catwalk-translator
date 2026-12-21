@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import {
   Languages,
   ArrowRightLeft,
@@ -52,10 +52,13 @@ import {
 import * as tauriService from "../../services/tauri";
 import { cmdUniversalTranslate, cmdTranslatePhrasesStyled, detectLanguage, saveTranslationHistory, cmdImageOcrTranslate, cmdOpenPin } from "../../services/tauri";
 import { exportTranslationImage } from "../../services/exportImage";
+import { tryDownloadText } from "../../services/textExport";
+import { BilingualExportButton } from "./BilingualExportButton";
 import { composeTranslatedImageDataUrl, dataUrlToBlob } from "../../services/composeTranslatedImage";
 import { diffTokens, type DiffToken } from "../../services/textDiffHighlight";
 import {
   parseSubtitleTimeline,
+  subtitleTranslationSource,
   extractAlignedSubtitleParagraphs,
   alignTranslatedCues,
   formatTranslatedSubtitle,
@@ -96,6 +99,22 @@ function hasTranslatedMain(response: UniversalTranslationResponse) {
     (matching.length ? matching : response.engines).some(hasUsableTranslation);
 }
 
+function isCompletedTranslation(engine: MultiEngineTranslation | undefined): engine is MultiEngineTranslation {
+  return !!engine && engine.sourceTier !== 'LLM (Generating)' && hasUsableTranslation(engine);
+}
+
+function getCompletedTranslation(response: UniversalTranslationResponse): MultiEngineTranslation | undefined {
+  const usableEngines = response.engines.filter(isCompletedTranslation);
+  return usableEngines.find((engine) => engine.translated === response.mainTranslation) ?? usableEngines[0];
+}
+
+function saveMainTranslation(original: string, response: UniversalTranslationResponse, autoFavorite?: boolean) {
+  const tier = response.engines.find((engine) =>
+    engine.translated === response.mainTranslation && isCompletedTranslation(engine)
+  )?.sourceTier || 'Online Fallback';
+  return saveTranslationHistory(original, response.mainTranslation, tier, autoFavorite ? 'auto' : false);
+}
+
 export const SUPPORTED_DOC_EXTENSIONS = [
   '.txt', '.md', '.markdown', '.srt', '.vtt', '.ass', '.ssa', '.lrc',
   '.csv', '.tsv', '.json', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
@@ -109,6 +128,7 @@ export interface ParsedDocumentResult {
   truncated: boolean;
   originalLength: number;
   isSubtitle: boolean;
+  subtitleDoc: SubtitleDocument | null;
 }
 
 export function isSupportedDocFile(file: Pick<File, 'name'>): boolean {
@@ -124,92 +144,23 @@ export function parseImportedDocumentContent(
 ): ParsedDocumentResult {
   const lower = (filename || '').toLowerCase();
   const isSubtitle = lower.endsWith('.srt') || lower.endsWith('.vtt');
-  const normalized = (rawContent || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-
-  let cleaned = normalized;
-  if (isSubtitle) {
-    const timestampLineRe =
-      /^\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(?:\s+.*)?$/;
-    const pureIndexRe = /^\s*\d+\s*$/;
-    const vttHeaderRe = /^\s*WEBVTT(?:\s+.*)?$/i;
-    const vttMetaRe = /^\s*(?:Kind|Language)\s*:.*$/i;
-
-    const rawLines = normalized.split('\n');
-    const keptLines: string[] = [];
-    let inHeaderBlock = lower.endsWith('.vtt');
-
-    for (const line of rawLines) {
-      if (vttHeaderRe.test(line)) {
-        inHeaderBlock = true;
-        continue;
-      }
-      if (inHeaderBlock) {
-        if (line.trim() === '') {
-          inHeaderBlock = false;
-          continue;
-        }
-        if (vttMetaRe.test(line)) {
-          continue;
-        }
-        inHeaderBlock = false;
-      }
-      if (timestampLineRe.test(line)) continue;
-      if (pureIndexRe.test(line)) continue;
-      keptLines.push(line.trimEnd());
-    }
-
-    cleaned = keptLines
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-  } else {
-    cleaned = normalized.trim();
-  }
-
+  const timeline = isSubtitle ? parseSubtitleTimeline(filename, rawContent) : null;
+  const cleaned = timeline
+    ? subtitleTranslationSource(timeline)
+    : (rawContent || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
   const originalLength = cleaned.length;
-  if (originalLength > maxChars) {
-    return {
-      text: cleaned.slice(0, maxChars),
-      truncated: true,
-      originalLength,
-      isSubtitle,
-    };
-  }
+  const truncated = originalLength > maxChars;
+  const preview = truncated ? cleaned.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '') : cleaned;
   return {
-    text: cleaned,
-    truncated: false,
+    text: preview,
+    truncated,
     originalLength,
     isSubtitle,
+    subtitleDoc: timeline,
   };
 }
 
-/** 生成双语对照 Markdown 导出文本 */
-export function buildBilingualMarkdown(params: {
-  sourceText: string;
-  translationText: string;
-  sourceLangLabel: string;
-  targetLangLabel: string;
-  timestamp?: Date;
-}): string {
-  const dt = params.timestamp || new Date();
-  const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
-  return [
-    '# 猫步翻译 · 双语对照',
-    '',
-    `- **源语言**：${params.sourceLangLabel}`,
-    `- **目标语言**：${params.targetLangLabel}`,
-    `- **导出时间**：${iso}`,
-    '',
-    '## 原文',
-    '',
-    params.sourceText.trim(),
-    '',
-    '## 译文',
-    '',
-    params.translationText.trim(),
-    '',
-  ].join('\n');
-}
+export { buildBilingualMarkdown } from "../../services/textExport";
 
 const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const LIST_ITEM_PREFIX_RE = /^(?:[-*•·▪▸‣◦]|\d+[.)、]|[a-zA-Z][.)])\s+/;
@@ -568,16 +519,33 @@ function clampZoomScale(scale: number): number {
   return Math.round(Math.min(3.0, Math.max(0.5, scale)) * 100) / 100;
 }
 
-async function readFileAsText(file: File): Promise<string> {
-  if (typeof file.text === 'function') {
-    return await file.text();
-  }
-  return await new Promise<string>((resolve, reject) => {
+async function readDocumentBytes(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+  return new Promise<ArrayBuffer>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
     reader.onerror = () => reject(reader.error || new Error('读取文档失败'));
-    reader.readAsText(file, 'utf-8');
+    reader.onabort = () => reject(new Error('文档读取已取消'));
+    reader.readAsArrayBuffer(file);
   });
+}
+
+async function readFileAsText(file: File): Promise<string> {
+  const bytes = new Uint8Array(await readDocumentBytes(file));
+  const utf16Encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be'
+    : null;
+  const hasUtf8Bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  let text: string;
+  try {
+    text = new TextDecoder(utf16Encoding ?? 'utf-8', { fatal: true }).decode(bytes);
+  } catch (error) {
+    if (utf16Encoding || hasUtf8Bom) throw error;
+    // Windows Chinese text and older subtitle files may use GBK/GB18030 without a BOM.
+    text = new TextDecoder('gb18030', { fatal: true }).decode(bytes);
+  }
+  if (text.includes('\u0000')) throw new Error('文档包含二进制数据');
+  return text;
 }
 
 /** 汉化与精简来源渠道标签，让用户对当前使用的具体模型一目了然 */
@@ -699,6 +667,10 @@ export interface MultiLangCardResult {
   error?: string;
 }
 
+function getCompletedMultiLangText(entry: MultiLangCardResult | undefined): string {
+  return entry?.status === 'done' ? entry.translated.trim() : '';
+}
+
 export function buildMultiLangI18nJson(
   source: string,
   targets: LanguageCode[],
@@ -706,10 +678,8 @@ export function buildMultiLangI18nJson(
 ): string {
   const translations: Record<string, string> = {};
   for (const code of targets) {
-    const entry = results[code];
-    if (entry && entry.translated.trim()) {
-      translations[code] = entry.translated.trim();
-    }
+    const translated = getCompletedMultiLangText(results[code]);
+    if (translated) translations[code] = translated;
   }
   return JSON.stringify(
     {
@@ -737,7 +707,7 @@ export function buildMultiLangMarkdownTable(
   for (const code of targets) {
     const opt = MULTILANG_MATRIX_OPTIONS.find((o) => o.code === code);
     const label = opt?.label || code;
-    const translated = results[code]?.translated?.trim() || '—';
+    const translated = getCompletedMultiLangText(results[code]) || '—';
     lines.push(`| ${escapeCell(label)} | \`${code}\` | ${escapeCell(translated)} |`);
   }
   return lines.join('\n');
@@ -1182,7 +1152,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const { setTranslationStyle } = useSettingsStore();
   const storeSettings = useSettingsStore((s) => s.settings);
   const settings = propsSettings || storeSettings || DEFAULT_SETTINGS;
-  const [sourceText, setSourceText] = useState(initialText);
+  const autoFavoriteRef = useRef(settings.autoFavoriteQualityTerms);
+  autoFavoriteRef.current = settings.autoFavoriteQualityTerms;
+  const [sourceText, setSourceTextState] = useState(initialText);
+  const documentImportSeqRef = useRef(0);
+  const setSourceText = useCallback((text: string) => {
+    // A later edit or replacement supersedes any file still being read.
+    ++documentImportSeqRef.current;
+    setSourceTextState(text);
+  }, []);
   const [sourceLang, setSourceLang] = useState<LanguageCode>("auto");
   const [targetLang, setTargetLang] = useState<LanguageCode>(() => {
     if (initialText && initialText.trim()) {
@@ -1275,7 +1253,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const multiLangJsonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const multiLangMdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Wave 5: 一键回译语义保真校验状态
+  // 回译校验状态
   const [backTranslateState, setBackTranslateState] = useState<{
     status: 'loading' | 'done' | 'error';
     targetLang: LanguageCode;
@@ -1320,8 +1298,16 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     }
   };
   const [imageDragOver, setImageDragOver] = useState(false);
-  const [unsupportedDropNotice, setUnsupportedDropNotice] = useState<string | null>(null);
-  const unsupportedDropTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [fileNotice, setFileNotice] = useState<string | null>(null);
+  const fileNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showFileNotice = useCallback((message: string | null) => {
+    if (fileNoticeTimerRef.current) clearTimeout(fileNoticeTimerRef.current);
+    setFileNotice(message);
+    fileNoticeTimerRef.current = message ? setTimeout(() => {
+      setFileNotice(null);
+      fileNoticeTimerRef.current = null;
+    }, 4500) : null;
+  }, []);
   const [deepAnalysis, setDeepAnalysis] = useState<AiDeepTranslationAnalysis | null>(null);
   const [deepLoading, setDeepLoading] = useState(false);
   const [deepError, setDeepError] = useState<string | null>(null);
@@ -1349,13 +1335,21 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     originalLength: number;
     isSubtitle: boolean;
   } | null>(null);
-  const [subtitleDoc, setSubtitleDoc] = useState<SubtitleDocument | null>(null);
+  const [subtitleDoc, setSubtitleDocState] = useState<SubtitleDocument | null>(null);
   const [subtitleExportState, setSubtitleExportState] = useState<{
     mode: 'target' | 'bilingual';
     status: 'busy' | 'success' | 'error';
     message: string;
   } | null>(null);
   const subtitleExportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const subtitleExportSeqRef = useRef(0);
+  const setSubtitleDoc = useCallback((doc: SubtitleDocument | null) => {
+    ++subtitleExportSeqRef.current;
+    if (subtitleExportTimerRef.current) clearTimeout(subtitleExportTimerRef.current);
+    subtitleExportTimerRef.current = null;
+    setSubtitleDocState(doc);
+    setSubtitleExportState(null);
+  }, []);
 
   // 实时术语命中透视 + 一键记入术语浮层
   const [customGlossary, setCustomGlossary] = useState<UserGlossaryEntry[]>([]);
@@ -1372,9 +1366,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   // 开发者 / CG 命名转换复制反馈
   const [copiedCaseKey, setCopiedCaseKey] = useState<string | null>(null);
   const copiedCaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const [exportedText, setExportedText] = useState(false);
-  const exportTextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 挂载时异步加载用户专属术语库
   useEffect(() => {
@@ -1397,6 +1388,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   // 卸载时统一清理本组件新增定时器
   useEffect(() => {
     return () => {
+      ++documentImportSeqRef.current;
+      ++subtitleExportSeqRef.current;
       if (subtitleExportTimerRef.current) clearTimeout(subtitleExportTimerRef.current);
       if (copiedGlossaryTimerRef.current) clearTimeout(copiedGlossaryTimerRef.current);
       if (quickTermNoticeTimerRef.current) clearTimeout(quickTermNoticeTimerRef.current);
@@ -1404,9 +1397,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (adoptedEngineTimerRef.current) clearTimeout(adoptedEngineTimerRef.current);
       if (compactedTimerRef.current) clearTimeout(compactedTimerRef.current);
       if (snippetNoticeTimerRef.current) clearTimeout(snippetNoticeTimerRef.current);
-      if (unsupportedDropTimerRef.current) clearTimeout(unsupportedDropTimerRef.current);
-      if (multiLangJsonTimerRef.current) clearTimeout(multiLangJsonTimerRef.current);
-      if (multiLangMdTimerRef.current) clearTimeout(multiLangMdTimerRef.current);
+      if (fileNoticeTimerRef.current) clearTimeout(fileNoticeTimerRef.current);
     };
   }, []);
 
@@ -1484,7 +1475,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const stage1DoneSeqRef = useRef(0);
   const imageRequestSeqRef = useRef(new Map<string, number>());
   // 组件内 0ms 瞬时结果 LRU 缓存（最多 80 条，仅缓存含有效译文且非重试态的完整响应）
-  const translationLruCacheRef = useRef<Map<string, UniversalTranslationResponse>>(new Map());
+  const translationLruCacheRef = useRef(new Map<string, {
+    response: UniversalTranslationResponse;
+    favoriteHandled: boolean;
+  }>());
   const immediateTranslateTextRef = useRef<string | null>(null);
 
   const writeTranslationLruCache = useCallback(
@@ -1499,7 +1493,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
           cache.delete(oldestKey);
         }
       }
-      cache.set(key, value);
+      cache.set(key, { response: value, favoriteHandled: autoFavoriteRef.current === true });
     },
     []
   );
@@ -1563,7 +1557,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (swapTimerRef.current) clearTimeout(swapTimerRef.current);
-      if (exportTextTimerRef.current) clearTimeout(exportTextTimerRef.current);
       Object.values(composedFeedbackTimersRef.current).forEach((t) => clearTimeout(t));
       composedFeedbackTimersRef.current = {};
     };
@@ -1961,12 +1954,21 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       // 0ms 瞬时结果 LRU 缓存命中（Ctrl+Enter 强制重译或单引擎重试时跳过）
       if (!options?.bypassCache) {
         const cache = translationLruCacheRef.current;
-        const cached = cache.get(cacheKey);
-        if (cached) {
+        const entry = cache.get(cacheKey);
+        if (entry) {
           // 刷新 LRU 活跃序
           cache.delete(cacheKey);
-          cache.set(cacheKey, cached);
+          cache.set(cacheKey, entry);
           if (seq !== translationSeqRef.current) return;
+          const cached = entry.response;
+          // Revisit a result first seen with auto-favorite off, once per cache entry.
+          if (autoFavoriteRef.current && !entry.favoriteHandled) {
+            entry.favoriteHandled = true;
+            saveMainTranslation(trimmed, cached, true).catch((error) => {
+              entry.favoriteHandled = false;
+              console.warn('History save failed:', error);
+            });
+          }
           stage1DoneSeqRef.current = seq;
           setTranslationError(null);
           setIsAiRefining(false);
@@ -2036,6 +2038,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         : undefined;
       const stage2ForcedLlm = matchedPinnedLlm?.id ? `llm:${matchedPinnedLlm.id}` : 'llm';
       const isProgressive = hasActiveLlm && settings.enableLlmProgressiveRefine !== false;
+      const skipLlmInComparison = isProgressive || !hasActiveLlm;
 
       const activeLlm = (settings.llmConfigs && settings.llmConfigs.length > 0)
         ? (settings.llmConfigs.find(c => c.enabled !== false && isConfiguredLlm(c)) || settings.llmConfigs.find(c => c.enabled !== false) || settings.llmConfig)
@@ -2086,7 +2089,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             }
           })
           .catch(() => {});
-      } else if (!isPinnedLlm) {
+      } else if (!isPinnedLlm && (!isAutoMode || !skipLlmInComparison)) {
+        // 固定渠道需要独立首屏结果。自动模式仅在全量请求含 LLM 时需要机翻预览。
         tauriService
           .cmdUniversalTranslate({
             ...baseParams,
@@ -2122,7 +2126,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         // ── Stage-1: 全引擎多源对照 (带 1.2s 动态熔断截断，绝不拖垮首屏；大模型由 Stage-2 异步补充) ──
         const res = await tauriService.cmdUniversalTranslate({
           ...baseParams,
-          skipLlm: isProgressive || !hasActiveLlm,
+          skipLlm: skipLlmInComparison,
         });
 
         // 请求期间用户又触发了新翻译，丢弃本次过期结果
@@ -2212,8 +2216,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         }
 
         if (hasMain) {
-          const tier = res.engines.find((e) => e.translated === res.mainTranslation && hasUsableTranslation(e))?.sourceTier || 'Online Fallback';
-          saveTranslationHistory(trimmed, res.mainTranslation, tier).catch((e) =>
+          saveMainTranslation(trimmed, res, autoFavoriteRef.current).catch((e) =>
             console.warn('History save failed:', e)
           );
         }
@@ -2307,7 +2310,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 }
 
                 if (!isAiFaulty) {
-                  saveTranslationHistory(trimmed, formattedAiEngine.translated, `${formattedAiEngine.engineName} (AI 精翻 ✨)`, true).catch(console.warn);
+                  saveTranslationHistory(
+                    trimmed,
+                    formattedAiEngine.translated,
+                    `${formattedAiEngine.engineName} (AI 精翻 ✨)`,
+                    autoFavoriteRef.current ? 'auto' : false
+                  ).catch(console.warn);
                 }
                 if (seq === translationSeqRef.current) {
                   const baseForCache = prevAiSnapshot || res;
@@ -2427,7 +2435,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         prevDetectedLangRef.current = null;
         setImportedDoc(null);
         setSubtitleDoc(null);
-        setSubtitleExportState(null);
         setIsQuickAddTermOpen(false);
         return;
       }
@@ -2446,8 +2453,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         }
       }
     },
-    [sourceLang, targetLang]
+    [sourceLang, targetLang, setSourceText, setSubtitleDoc]
   );
+  const latestSourceTextChangeRef = useRef(handleSourceTextChange);
+  useLayoutEffect(() => {
+    latestSourceTextChangeRef.current = handleSourceTextChange;
+  }, [handleSourceTextChange]);
 
   // Live input debounce listener
   useEffect(() => {
@@ -2866,7 +2877,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     try {
       await exportTranslationImage({
         title: "翻译结果",
-        lines: [{ original: sourceText.slice(0, 400), translated: currentTranslationText }],
+        lines: [{ original: sourceText, translated: currentTranslationText }],
       });
     } catch (e) {
       console.warn("导出图片失败:", e);
@@ -2897,29 +2908,35 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   const handleImportDocFile = useCallback(
     async (file: File) => {
+      const seq = ++documentImportSeqRef.current;
+      showFileNotice(null);
       try {
         const raw = await readFileAsText(file);
+        if (seq !== documentImportSeqRef.current) return;
         const parsed = parseImportedDocumentContent(file.name, raw);
-        handleSourceTextChange(parsed.text);
+        if (parsed.subtitleDoc?.unrecognizedBlocks) {
+          showFileNotice(`${file.name} 有 ${parsed.subtitleDoc.unrecognizedBlocks} 个字幕块无法识别，请检查时间轴后重试`);
+          return;
+        }
+        if (!parsed.text.trim()) {
+          showFileNotice(`${file.name} 没有可翻译的文本`);
+          return;
+        }
+        latestSourceTextChangeRef.current(parsed.text);
         setImportedDoc({
           name: file.name,
           truncated: parsed.truncated,
           originalLength: parsed.originalLength,
           isSubtitle: parsed.isSubtitle,
         });
-        if (parsed.isSubtitle) {
-          const timeline = parseSubtitleTimeline(file.name, raw);
-          setSubtitleDoc(timeline.cues.length > 0 ? timeline : null);
-          setSubtitleExportState(null);
-        } else {
-          setSubtitleDoc(null);
-          setSubtitleExportState(null);
-        }
+        setSubtitleDoc(parsed.subtitleDoc);
       } catch (err) {
+        if (seq !== documentImportSeqRef.current) return;
         console.warn("导入文档失败:", err);
+        showFileNotice(`无法读取 ${file.name}，请检查文件后重试`);
       }
     },
-    [handleSourceTextChange]
+    [showFileNotice, setSubtitleDoc]
   );
 
   const handleNativeDrop = useCallback(
@@ -2936,29 +2953,20 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       const docFiles = allFiles.filter((f) => !isImageFile(f) && isSupportedDocFile(f));
       if (!imageFiles.length && !docFiles.length) {
         const unsupportedName = allFiles[0]?.name || '该文件';
-        setUnsupportedDropNotice(
+        showFileNotice(
           `暂不支持直接导入 ${unsupportedName}（二进制格式），请拖入文本/字幕/代码文件或使用截图翻译`
         );
-        if (unsupportedDropTimerRef.current) clearTimeout(unsupportedDropTimerRef.current);
-        unsupportedDropTimerRef.current = setTimeout(() => {
-          setUnsupportedDropNotice(null);
-          unsupportedDropTimerRef.current = null;
-        }, 4500);
         return;
       }
-      if (unsupportedDropTimerRef.current) {
-        clearTimeout(unsupportedDropTimerRef.current);
-        unsupportedDropTimerRef.current = null;
-      }
-      setUnsupportedDropNotice(null);
       if (imageFiles.length) {
+        showFileNotice(null);
         void enqueueImages(imageFiles);
       }
       if (docFiles.length) {
         void handleImportDocFile(docFiles[0]);
       }
     },
-    [enqueueImages, handleImportDocFile]
+    [enqueueImages, handleImportDocFile, showFileNotice]
   );
 
   const handleCopy = useCallback((textToCopy: string) => {
@@ -3048,7 +3056,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     (snippet: TranslatorSnippet) => {
       setImportedDoc(null);
       setSubtitleDoc(null);
-      setSubtitleExportState(null);
       setIsSnippetsOpen(false);
       if (snippet.content === sourceText) {
         if (debounceTimerRef.current) {
@@ -3063,7 +3070,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         handleSourceTextChange(snippet.content);
       }
     },
-    [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange]
+    [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange, setSubtitleDoc]
   );
 
   /** 删除指定常用短语并持久化 */
@@ -3139,6 +3146,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   const currentEngine = response?.engines[selectedEngineIndex];
   const currentTranslationText = customAppliedText || currentEngine?.translated || response?.mainTranslation || "";
+  const canBackTranslate = Boolean(customAppliedText?.trim()) || isCompletedTranslation(
+    currentEngine ?? response?.engines.find((engine) => engine.translated === currentTranslationText)
+  );
   const isCurrentCgTerm = isCgTermSource(currentEngine?.sourceTier, currentEngine?.engineName);
 
   const namingVariants = React.useMemo(
@@ -3150,6 +3160,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
   const handleExportSubtitle = useCallback(
     async (mode: 'target' | 'bilingual') => {
       if (!subtitleDoc || subtitleDoc.cues.length === 0) return;
+      const seq = ++subtitleExportSeqRef.current;
+      const isCurrentExport = () => seq === subtitleExportSeqRef.current;
       if (subtitleExportTimerRef.current) {
         clearTimeout(subtitleExportTimerRef.current);
         subtitleExportTimerRef.current = null;
@@ -3161,10 +3173,14 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       });
 
       try {
-        let translatedTexts = extractAlignedSubtitleParagraphs(
-          currentTranslationText,
-          subtitleDoc.cues.length
-        );
+        const fullSource = subtitleTranslationSource(subtitleDoc);
+        // Matching paragraph counts alone cannot prove the preview used the locked cues.
+        const canReusePreview = canBackTranslate && sourceText.trim() === fullSource
+          && response?.original.trim() === fullSource
+          && subtitleDoc.cues.every((cue) => cue.text.trim());
+        let translatedTexts = canReusePreview
+          ? extractAlignedSubtitleParagraphs(currentTranslationText, subtitleDoc.cues.length)
+          : null;
 
         if (!translatedTexts) {
           const cueTexts = subtitleDoc.cues.map((c) => c.text);
@@ -3192,14 +3208,16 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               settings.translationStyle,
               targetLang
             );
+            if (!isCurrentExport()) return;
             for (let i = 0; i < slice.length; i++) {
-              const tr = res?.[i]?.translated?.trim();
-              collected.push(tr || slice[i]);
+              const result = res?.[i];
+              collected.push(result?.original === slice[i] && hasUsableTranslation(result) ? result.translated : '');
             }
           }
           translatedTexts = collected;
         }
 
+        const untranslated = subtitleDoc.cues.filter((cue, index) => cue.text.trim() && !translatedTexts[index]?.trim()).length;
         const aligned = alignTranslatedCues(subtitleDoc, translatedTexts);
         const output =
           mode === 'bilingual'
@@ -3211,49 +3229,27 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             ? 'text/vtt;charset=utf-8'
             : 'application/x-subrip;charset=utf-8';
 
-        let downloaded = false;
-        if (
-          typeof Blob !== 'undefined' &&
-          typeof URL !== 'undefined' &&
-          typeof URL.createObjectURL === 'function'
-        ) {
-          try {
-            const blob = new Blob([output], { type: mimeType });
-            const url = URL.createObjectURL(blob);
-            const anchor = document.createElement('a');
-            anchor.href = url;
-            anchor.download = filename;
-            document.body.appendChild(anchor);
-            anchor.click();
-            document.body.removeChild(anchor);
-            if (typeof URL.revokeObjectURL === 'function') {
-              URL.revokeObjectURL(url);
-            }
-            downloaded = true;
-          } catch {
-            downloaded = false;
+        const downloaded = tryDownloadText(output, filename, mimeType);
+        if (!downloaded) {
+          if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+            throw new Error('当前环境无法保存文件或写入剪贴板');
           }
+          await navigator.clipboard.writeText(output);
         }
+        if (!isCurrentExport()) return;
 
-        if (!downloaded && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(output).catch(() => {});
-        }
-
+        const kind = mode === 'bilingual' ? '双语字幕' : '译文字幕';
+        const message = downloaded ? `已导出${kind} (${filename})` : `已复制${kind}到剪贴板`;
         setSubtitleExportState({
           mode,
           status: 'success',
-          message: downloaded
-            ? mode === 'bilingual'
-              ? `已导出双语字幕 (${filename})`
-              : `已导出译文字幕 (${filename})`
-            : mode === 'bilingual'
-            ? '已复制双语字幕到剪贴板'
-            : '已复制译文字幕到剪贴板',
+          message: untranslated ? `${message}，${untranslated} 条未译，已保留原文` : message,
         });
         subtitleExportTimerRef.current = setTimeout(() => {
           setSubtitleExportState(null);
         }, 3000);
       } catch (err) {
+        if (!isCurrentExport()) return;
         console.error('导出字幕失败:', err);
         setSubtitleExportState({
           mode,
@@ -3267,6 +3263,9 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     },
     [
       subtitleDoc,
+      sourceText,
+      response?.original,
+      canBackTranslate,
       currentTranslationText,
       settings.llmConfig,
       settings.llmConfigs,
@@ -3349,63 +3348,6 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     copiedCaseTimerRef.current = setTimeout(() => setCopiedCaseKey(null), 1600);
   }, []);
 
-  /** 导出当前原文与译文为 Markdown 双语对照文件（无 Blob URL 时优雅回退剪贴板） */
-  const handleExportText = useCallback(() => {
-    if (!currentTranslationText) return;
-    const srcOption = SUPPORTED_LANGUAGES.find((l) => l.code === sourceLang);
-    const tgtOption = SUPPORTED_LANGUAGES.find((l) => l.code === targetLang);
-    const sourceLangLabel =
-      sourceLang === 'auto' && detectedLangName
-        ? `自动检测 (${detectedLangName})`
-        : srcOption?.name || sourceLang;
-    const targetLangLabel = tgtOption?.name || targetLang;
-
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    const filename = `catwalk_translation_${ts}.md`;
-
-    const markdown = buildBilingualMarkdown({
-      sourceText,
-      translationText: currentTranslationText,
-      sourceLangLabel,
-      targetLangLabel,
-      timestamp: now,
-    });
-
-    let downloaded = false;
-    if (
-      typeof Blob !== 'undefined' &&
-      typeof URL !== 'undefined' &&
-      typeof URL.createObjectURL === 'function'
-    ) {
-      try {
-        const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = filename;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        if (typeof URL.revokeObjectURL === 'function') {
-          URL.revokeObjectURL(url);
-        }
-        downloaded = true;
-      } catch {
-        downloaded = false;
-      }
-    }
-
-    if (!downloaded && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(markdown).catch(() => {});
-    }
-
-    setExportedText(true);
-    if (exportTextTimerRef.current) clearTimeout(exportTextTimerRef.current);
-    exportTextTimerRef.current = setTimeout(() => setExportedText(false), 2000);
-  }, [currentTranslationText, sourceLang, targetLang, detectedLangName, sourceText]);
-
   /** 将当前原文与译文上下文送入 AI 对话助手深究 */
   const handleAskAi = useCallback(() => {
     if (!sourceText.trim() && !currentTranslationText) return;
@@ -3419,11 +3361,63 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     );
   }, [sourceText, currentTranslationText]);
 
-  // 原文或目标语种变化时自动清除过期的回译校验卡
-  useEffect(() => {
+  const secondaryTranslationParams = React.useMemo(() => ({
+    preset: settings.defaultPreset,
+    llmConfig: settings.llmConfig,
+    llmConfigs: settings.llmConfigs,
+    presetDicts: settings.presetDicts,
+    onlineEngines: settings.onlineEngines,
+    translationTiers: settings.translationTiers,
+    style: settings.translationStyle,
+    baiduAppId: settings.baiduAppId,
+    baiduSecret: settings.baiduSecret,
+    baiduLlmApiKey: settings.baiduLlmApiKey,
+    deeplApiKey: settings.deeplApiKey,
+    deeplCustomUrl: settings.deeplCustomUrl,
+    volcengineAccessKey: settings.volcengineAccessKey,
+    volcengineSecretKey: settings.volcengineSecretKey,
+    yandexApiKey: settings.yandexApiKey,
+    yandexFolderId: settings.yandexFolderId,
+  }), [
+    settings.defaultPreset, settings.llmConfig, settings.llmConfigs, settings.presetDicts,
+    settings.onlineEngines, settings.translationTiers, settings.translationStyle,
+    settings.baiduAppId, settings.baiduSecret, settings.baiduLlmApiKey, settings.deeplApiKey,
+    settings.deeplCustomUrl, settings.volcengineAccessKey, settings.volcengineSecretKey,
+    settings.yandexApiKey, settings.yandexFolderId,
+  ]);
+
+  const dismissBackTranslation = useCallback(() => {
     ++backTranslateSeqRef.current;
     setBackTranslateState(null);
-  }, [sourceText, targetLang]);
+    setBackTranslateCopied(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    dismissBackTranslation();
+    return () => { ++backTranslateSeqRef.current; };
+  }, [
+    dismissBackTranslation, sourceText, sourceLang, targetLang, response?.detectedLang,
+    currentTranslationText, canBackTranslate, secondaryTranslationParams,
+  ]);
+
+  const multiLangSourceText = sourceText.trim();
+  const hasMultiLangResults = multiLangTargets.some((code) => Boolean(getCompletedMultiLangText(multiLangResults[code])));
+  useLayoutEffect(() => {
+    multiLangCacheRef.current.clear();
+  }, [secondaryTranslationParams]);
+
+  useLayoutEffect(() => {
+    setMultiLangResults({});
+    setMultiLangRunning(false);
+    setMultiLangCopiedCode(null);
+    setMultiLangExportedJson(false);
+    setMultiLangCopiedMd(false);
+    return () => {
+      ++multiLangSeqRef.current;
+      if (multiLangJsonTimerRef.current) clearTimeout(multiLangJsonTimerRef.current);
+      if (multiLangMdTimerRef.current) clearTimeout(multiLangMdTimerRef.current);
+    };
+  }, [multiLangSourceText, sourceLang, multiLangAiRefine, secondaryTranslationParams]);
 
   /** 切换多语种广播矩阵的目标语种胶囊 */
   const handleToggleMultiLangTarget = useCallback((code: LanguageCode) => {
@@ -3434,18 +3428,17 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
   /** 并发调用 cmdUniversalTranslate 将当前原文广播翻译至全部选中语种 */
   const handleRunMultiLangBroadcast = useCallback(async () => {
-    const trimmed = sourceText.trim();
-    if (!trimmed || multiLangTargets.length === 0) return;
+    if (!multiLangSourceText || multiLangTargets.length === 0) return;
 
     const seq = ++multiLangSeqRef.current;
     const targetsSnapshot = [...multiLangTargets];
     const modeTag = multiLangAiRefine ? 'ai' : 'fast';
+    const cacheKeyFor = (code: LanguageCode) => JSON.stringify([multiLangSourceText, sourceLang, code, modeTag]);
     const uncachedTargets: LanguageCode[] = [];
     const immediateCached: Record<string, MultiLangCardResult> = {};
 
     for (const code of targetsSnapshot) {
-      const cacheKey = `${trimmed}::${sourceLang}::${code}::${modeTag}`;
-      const cached = multiLangCacheRef.current.get(cacheKey);
+      const cached = multiLangCacheRef.current.get(cacheKeyFor(code));
       if (cached) {
         immediateCached[code] = {
           status: 'done',
@@ -3466,7 +3459,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         } else {
           next[code] = {
             status: 'loading',
-            translated: prev[code]?.translated || '',
+            translated: '',
           };
         }
       }
@@ -3485,39 +3478,23 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         const t0 = performance.now();
         try {
           const res = await tauriService.cmdUniversalTranslate({
-            text: trimmed,
+            ...secondaryTranslationParams,
+            text: multiLangSourceText,
             sourceLang,
             targetLang: code,
             skipLlm: !multiLangAiRefine,
-            preset: settings.defaultPreset,
-            llmConfig: settings.llmConfig,
-            llmConfigs: settings.llmConfigs,
-            presetDicts: settings.presetDicts,
-            onlineEngines: settings.onlineEngines,
-            translationTiers: settings.translationTiers,
-            style: settings.translationStyle,
-            baiduAppId: settings.baiduAppId,
-            baiduSecret: settings.baiduSecret,
-            baiduLlmApiKey: settings.baiduLlmApiKey,
-            deeplApiKey: settings.deeplApiKey,
-            deeplCustomUrl: settings.deeplCustomUrl,
-            volcengineAccessKey: settings.volcengineAccessKey,
-            volcengineSecretKey: settings.volcengineSecretKey,
-            yandexApiKey: settings.yandexApiKey,
-            yandexFolderId: settings.yandexFolderId,
           });
           if (seq !== multiLangSeqRef.current) return;
           const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-          const translated =
-            (res.mainTranslation || res.engines?.[0]?.translated || '').trim();
-          const engineName = res.engines?.[0]?.engineName;
+          const engine = getCompletedTranslation(res);
+          const translated = engine?.translated.trim() ?? '';
+          const engineName = engine?.engineName;
           if (translated) {
-            const cacheKey = `${trimmed}::${sourceLang}::${code}::${modeTag}`;
             if (multiLangCacheRef.current.size >= 200) {
               const oldestKey = multiLangCacheRef.current.keys().next().value;
               if (oldestKey !== undefined) multiLangCacheRef.current.delete(oldestKey);
             }
-            multiLangCacheRef.current.set(cacheKey, { translated, engineName, latencyMs });
+            multiLangCacheRef.current.set(cacheKeyFor(code), { translated, engineName, latencyMs });
           }
           setMultiLangResults((prev) => ({
             ...prev,
@@ -3547,7 +3524,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     if (seq === multiLangSeqRef.current) {
       setMultiLangRunning(false);
     }
-  }, [sourceText, multiLangTargets, sourceLang, settings, multiLangAiRefine]);
+  }, [multiLangSourceText, multiLangTargets, sourceLang, secondaryTranslationParams, multiLangAiRefine]);
 
   /** 导出多语种广播结果为 i18n JSON（支持浏览器下载，受限环境回退剪贴板） */
   const handleExportMultiLangJson = useCallback(() => {
@@ -3601,10 +3578,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     multiLangMdTimerRef.current = setTimeout(() => setMultiLangCopiedMd(false), 2000);
   }, [sourceText, multiLangTargets, multiLangResults]);
 
-  /** 一键回译语义保真校验：将当前译文反向翻译回源语言并计算 diffTokens 保真度 */
+  /** 回译当前译文并与原文进行文本比对 */
   const handleBackTranslate = useCallback(async () => {
     const trimmedTranslation = currentTranslationText.trim();
-    if (!trimmedTranslation) return;
+    if (!canBackTranslate || !trimmedTranslation) return;
 
     const backTargetLang = resolveBackTranslateTargetLang(
       sourceLang,
@@ -3624,30 +3601,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
 
     try {
       const res = await tauriService.cmdUniversalTranslate({
+        ...secondaryTranslationParams,
         text: trimmedTranslation,
         sourceLang: targetLang,
         targetLang: backTargetLang,
         skipLlm: true,
-        preset: settings.defaultPreset,
-        llmConfig: settings.llmConfig,
-        llmConfigs: settings.llmConfigs,
-        presetDicts: settings.presetDicts,
-        onlineEngines: settings.onlineEngines,
-        translationTiers: settings.translationTiers,
-        style: settings.translationStyle,
-        baiduAppId: settings.baiduAppId,
-        baiduSecret: settings.baiduSecret,
-        baiduLlmApiKey: settings.baiduLlmApiKey,
-        deeplApiKey: settings.deeplApiKey,
-        deeplCustomUrl: settings.deeplCustomUrl,
-        volcengineAccessKey: settings.volcengineAccessKey,
-        volcengineSecretKey: settings.volcengineSecretKey,
-        yandexApiKey: settings.yandexApiKey,
-        yandexFolderId: settings.yandexFolderId,
       });
       if (seq !== backTranslateSeqRef.current) return;
 
-      const backText = (res.mainTranslation || res.engines?.[0]?.translated || '').trim();
+      const backText = getCompletedTranslation(res)?.translated.trim();
       if (!backText) {
         setBackTranslateState({
           status: 'error',
@@ -3680,7 +3642,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         error: msg,
       });
     }
-  }, [currentTranslationText, sourceLang, response?.detectedLang, sourceText, targetLang, settings]);
+  }, [canBackTranslate, currentTranslationText, sourceLang, response?.detectedLang, sourceText, targetLang, secondaryTranslationParams]);
 
   /** 监听外部模块（如快捷查词/划词/Spotlight）发来的转入翻译事件 */
   useEffect(() => {
@@ -3690,8 +3652,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
       if (!incoming.trim()) return;
       setImportedDoc(null);
       setSubtitleDoc(null);
-      setSubtitleExportState(null);
       if (incoming === sourceText) {
+        ++documentImportSeqRef.current;
         if (debounceTimerRef.current) {
           clearTimeout(debounceTimerRef.current);
           debounceTimerRef.current = null;
@@ -3705,7 +3667,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     return () => {
       window.removeEventListener('catwalk:open-in-translator', handleOpenInTranslator);
     };
-  }, [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange]);
+  }, [sourceText, sourceLang, targetLang, performTranslation, handleSourceTextChange, setSubtitleDoc]);
 
   /** 桌面效率快捷键：Ctrl+Enter 强制立即重译 / Ctrl+Shift+C 复制译文 / Ctrl+Shift+S 互换语言 */
   useEffect(() => {
@@ -3766,7 +3728,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
     return () => {
       window.removeEventListener('keydown', handleShortcutKeyDown);
     };
-  }, [sourceText, sourceLang, targetLang, currentTranslationText, performTranslation, handleCopy]);
+  }, [sourceText, sourceLang, targetLang, currentTranslationText, performTranslation, handleCopy, setSourceText]);
 
   const enabledPlaceholderTabs = React.useMemo(() => {
     const tabs: { name: string; icon: React.ElementType }[] = [];
@@ -3935,12 +3897,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         <span className={`hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-full border ${
           isLight ? 'bg-slate-100/90 border-slate-200 text-slate-600' : 'bg-white/[0.04] border-white/[0.08] text-zinc-300'
         }`}>
-          <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+          <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
           实时防抖 · 输入即译
         </span>
       </div>
 
-      {unsupportedDropNotice && (
+      {fileNotice && (
         <div
           role="status"
           data-testid="unsupported-drop-notice"
@@ -3952,18 +3914,12 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
-            <span className="truncate">{unsupportedDropNotice}</span>
+            <span className="truncate">{fileNotice}</span>
           </div>
           <button
             type="button"
-            aria-label="关闭不支持文件提示"
-            onClick={() => {
-              if (unsupportedDropTimerRef.current) {
-                clearTimeout(unsupportedDropTimerRef.current);
-                unsupportedDropTimerRef.current = null;
-              }
-              setUnsupportedDropNotice(null);
-            }}
+            aria-label="关闭文件提示"
+            onClick={() => showFileNotice(null)}
             className={`p-1 rounded-md shrink-0 cursor-pointer transition ${
               isLight ? 'hover:bg-amber-200/60 text-amber-800' : 'hover:bg-amber-400/20 text-amber-200'
             }`}
@@ -4923,12 +4879,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   aria-label="清空原文"
-                  onClick={() => {
-                    setImportedDoc(null);
-                    setSubtitleDoc(null);
-                    setSubtitleExportState(null);
-                    handleSourceTextChange("");
-                  }}
+                  onClick={() => handleSourceTextChange("")}
                   className={`p-1 rounded-md shrink-0 transition cursor-pointer ${
                     isLight ? 'hover:bg-black/5 text-slate-700 hover:text-slate-900' : 'hover:bg-white/10 text-zinc-300 hover:text-zinc-100'
                   }`}
@@ -4969,12 +4920,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 aria-label="清除已导入文档"
-                onClick={() => {
-                  setImportedDoc(null);
-                  setSubtitleDoc(null);
-                  setSubtitleExportState(null);
-                  handleSourceTextChange("");
-                }}
+                onClick={() => handleSourceTextChange("")}
                 className={`p-0.5 rounded-md transition cursor-pointer shrink-0 ${
                   isLight ? 'hover:bg-black/10 text-emerald-800' : 'hover:bg-white/15 text-emerald-200'
                 }`}
@@ -5015,7 +4961,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       ? 'bg-white/85 border-sky-300/70 text-sky-800 hover:bg-white'
                       : 'bg-sky-500/20 border-sky-400/35 text-sky-100 hover:bg-sky-500/30'
                   }`}
-                  title="保留原时间轴导出纯译文字幕"
+                  title="按导入文件的原始字幕和时间轴导出纯译文"
                 >
                   <Download className="h-3 w-3" />
                   <span>导出译文字幕</span>
@@ -5030,7 +4976,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       ? 'bg-sky-600 text-white border-sky-600 hover:bg-sky-700'
                       : 'bg-sky-500/35 border-sky-400/50 text-white hover:bg-sky-500/45'
                   }`}
-                  title="保留原时间轴导出原文+译文双语字幕"
+                  title="按导入文件的原始字幕和时间轴导出双语字幕"
                 >
                   <Download className="h-3 w-3" />
                   <span>导出双语字幕</span>
@@ -5836,7 +5782,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
               <button
                 type="button"
                 data-testid="back-translate-btn"
-                disabled={backTranslateState?.status === 'loading'}
+                disabled={!canBackTranslate || backTranslateState?.status === 'loading'}
                 onClick={() => void handleBackTranslate()}
                 className="lg-btn lg-btn-compact h-7 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-60"
                 style={
@@ -5848,7 +5794,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                       }
                     : undefined
                 }
-                title="将当前译文反向翻译回源语言，通过词级对比校验语义保真度"
+                title="将当前译文回译至源语言并与原文比对"
               >
                 {backTranslateState?.status === 'loading' ? (
                   <>
@@ -5902,20 +5848,15 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <ImageIcon className={`h-3.5 w-3.5 ${exportingImage ? "animate-pulse" : ""}`} />
                 <span className="sr-only 2xl:not-sr-only">{exportingImage ? '导出中…' : '导出图片'}</span>
               </button>
-              <button
-                type="button"
-                onClick={handleExportText}
-                className="lg-btn lg-btn-icon h-7 w-7 2xl:w-auto flex items-center justify-center rounded-lg text-[11.5px] whitespace-nowrap shrink-0"
-                title="导出双语 Markdown"
-                data-testid="export-text-button"
-              >
-                {exportedText ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-                <span className="sr-only 2xl:not-sr-only">{exportedText ? '已导出' : '导出译文'}</span>
-              </button>
+              <BilingualExportButton
+                sourceText={sourceText}
+                translationText={currentTranslationText}
+                sourceLangLabel={sourceLang === 'auto' && detectedLangName
+                  ? `自动检测 (${detectedLangName})`
+                  : SUPPORTED_LANGUAGES.find((lang) => lang.code === sourceLang)?.name || sourceLang}
+                targetLangLabel={SUPPORTED_LANGUAGES.find((lang) => lang.code === targetLang)?.name || targetLang}
+                disabled={!canBackTranslate}
+              />
               <div className="relative shrink-0">
                 <button
                   type="button"
@@ -6043,7 +5984,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
         </div>
         </div>
 
-        {/* Wave 5: 🔄 一键回译语义保真校验玻璃卡片 */}
+        {/* 回译校验卡片 */}
         {backTranslateState && (
           <div
             data-testid="back-translate-card"
@@ -6057,7 +5998,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--g-hairline)' }}>
               <div className="flex items-center flex-wrap gap-2 min-w-0">
                 <span className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--accent-text)' }}>
-                  <span>🔄 回译语义保真校验</span>
+                  <span>🔄 回译校验</span>
                 </span>
                 <span
                   className="px-2 py-0.5 rounded-full text-[10.5px] font-mono border"
@@ -6072,6 +6013,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 {backTranslateState.status === 'done' && (
                   <span
                     data-testid="back-translate-fidelity-badge"
+                    title="根据原文与回译文本的词元重合程度计算"
                     className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
                       backTranslateState.similarity >= 80
                         ? isLight
@@ -6086,7 +6028,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                         : 'bg-rose-500/20 border-rose-400/40 text-rose-300'
                     }`}
                   >
-                    语义保真度 {backTranslateState.similarity}%
+                    文本相似度 {backTranslateState.similarity}%
                   </span>
                 )}
               </div>
@@ -6118,7 +6060,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   aria-label="关闭回译校验卡片"
-                  onClick={() => setBackTranslateState(null)}
+                  onClick={dismissBackTranslation}
                   className="p-1 rounded-lg hover:bg-[var(--g-surface-3)] transition cursor-pointer"
                   style={{ color: 'var(--g-text-3)' }}
                 >
@@ -6130,7 +6072,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
             {backTranslateState.status === 'loading' ? (
               <div className="flex items-center gap-2 py-1.5" style={{ color: 'var(--g-text-2)' }}>
                 <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-text)' }} />
-                <span>正在将译文回译至 {backTranslateState.targetLang} 并计算语义保真度…</span>
+                <span>正在回译至 {backTranslateState.targetLang}…</span>
               </div>
             ) : backTranslateState.status === 'error' ? (
               <div className="flex items-center gap-2 py-1 text-rose-500">
@@ -6268,7 +6210,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   data-testid="multilang-export-json-btn"
-                  disabled={!multiLangTargets.some((c) => Boolean(multiLangResults[c]?.translated?.trim()))}
+                  disabled={!hasMultiLangResults}
                   onClick={handleExportMultiLangJson}
                   className="lg-btn px-2.5 py-1.5 rounded-xl text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
                   title="导出全部多语种译文为标准 i18n JSON 文件"
@@ -6289,7 +6231,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 <button
                   type="button"
                   data-testid="multilang-copy-md-btn"
-                  disabled={!multiLangTargets.some((c) => Boolean(multiLangResults[c]?.translated?.trim()))}
+                  disabled={!hasMultiLangResults}
                   onClick={handleCopyMultiLangMarkdown}
                   className="lg-btn px-2.5 py-1.5 rounded-xl text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
                   title="复制所有多语种译文为 Markdown 表格"
@@ -6358,6 +6300,7 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                 {multiLangTargets.map((code) => {
                   const opt = MULTILANG_MATRIX_OPTIONS.find((o) => o.code === code);
                   const entry = multiLangResults[code];
+                  const translated = getCompletedMultiLangText(entry);
                   const isCardCopied = multiLangCopiedCode === code;
                   return (
                     <div
@@ -6400,8 +6343,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                           <button
                             type="button"
                             data-testid={`multilang-speak-${code}`}
-                            disabled={!entry?.translated?.trim()}
-                            onClick={() => entry?.translated && handleSpeech(entry.translated, code)}
+                            disabled={!translated}
+                            onClick={() => handleSpeech(translated, code)}
                             className="p-1 rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] transition cursor-pointer disabled:opacity-35"
                             style={{ color: 'var(--g-text-2)' }}
                             title={`朗读 ${opt?.label || code} 译文`}
@@ -6411,10 +6354,10 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                           <button
                             type="button"
                             data-testid={`multilang-copy-${code}`}
-                            disabled={!entry?.translated?.trim()}
+                            disabled={!translated}
                             onClick={() => {
-                              if (!entry?.translated) return;
-                              navigator.clipboard?.writeText?.(entry.translated);
+                              if (!translated) return;
+                              navigator.clipboard?.writeText?.(translated);
                               setMultiLangCopiedCode(code);
                               setTimeout(
                                 () => setMultiLangCopiedCode((cur) => (cur === code ? null : cur)),
@@ -6442,8 +6385,8 @@ export const DualPaneTranslator: React.FC<DualPaneTranslatorProps> = ({
                           </span>
                         ) : entry?.status === 'error' ? (
                           <span className="text-xs text-rose-500">{entry.error || '翻译失败'}</span>
-                        ) : entry?.translated ? (
-                          <p style={{ color: 'var(--g-text-1)' }}>{entry.translated}</p>
+                        ) : translated ? (
+                          <p style={{ color: 'var(--g-text-1)' }}>{translated}</p>
                         ) : (
                           <span className="text-xs opacity-60" style={{ color: 'var(--g-text-3)' }}>
                             点击上方“一键并发译出”生成译文

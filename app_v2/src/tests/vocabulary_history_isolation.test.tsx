@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeAll, vi } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { HistoryPanel } from '../components/Vocabulary/HistoryPanel';
 import { createMockIpcHarness, getActiveHarness } from './harness/tauriIpcMock';
 import type { HistoryItem } from '../services/types';
@@ -28,14 +28,19 @@ describe('Vocabulary and History physical separation', () => {
     window.localStorage.clear();
   });
 
-  function setupPanel(items = INITIAL_ITEMS) {
+  function setupPanel(items = INITIAL_ITEMS, hooks?: {
+    beforeRead?: () => Promise<void> | void;
+    beforeToggle?: () => Promise<void> | void;
+  }) {
     mockHistoryState = items.map((i) => ({ ...i }));
     createMockIpcHarness();
     (getActiveHarness()!.invokeMock as any).mockImplementation(async (cmd: string, args?: any): Promise<any> => {
       switch (cmd) {
         case 'cmd_get_history':
+          await hooks?.beforeRead?.();
           return mockHistoryState.map((i) => ({ ...i }));
         case 'cmd_toggle_favorite': {
+          await hooks?.beforeToggle?.();
           mockHistoryState = mockHistoryState.map((i) =>
             i.id === args?.id ? { ...i, isFavorite: !i.isFavorite } : i
           );
@@ -49,7 +54,7 @@ describe('Vocabulary and History physical separation', () => {
           mockHistoryState = [];
           return null;
         }
-        case 'cmd_delete_history_entry': {
+        case 'cmd_delete_history': {
           mockHistoryState = mockHistoryState.filter((i) => i.id !== args?.id);
           return null;
         }
@@ -192,6 +197,61 @@ describe('Vocabulary and History physical separation', () => {
 
     // But Ambient Occlusion remains
     expect(screen.getByText('Ambient Occlusion')).toBeInTheDocument();
+  });
+
+  it('sends one favorite toggle while the same record is saving', async () => {
+    let finishToggle!: () => void;
+    const beforeToggle = vi.fn(() => new Promise<void>((resolve) => { finishToggle = resolve; }));
+    setupPanel(INITIAL_ITEMS, { beforeToggle });
+    render(<HistoryPanel />);
+
+    const star = await screen.findByTestId('fav-toggle-v1');
+    fireEvent.click(star);
+    fireEvent.click(star);
+    expect(beforeToggle).toHaveBeenCalledTimes(1);
+    expect(star).toBeDisabled();
+    expect(screen.getByTestId('fav-toggle-v2')).toBeEnabled();
+
+    await act(async () => finishToggle());
+    expect(screen.queryByText('Subsurface Scattering')).not.toBeInTheDocument();
+  });
+
+  it('keeps the previous star and allows retry after a failed favorite write', async () => {
+    const beforeToggle = vi.fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error('Write failed'))
+      .mockResolvedValue(undefined);
+    setupPanel(INITIAL_ITEMS, { beforeToggle });
+    render(<HistoryPanel />);
+    const star = await screen.findByTestId('fav-toggle-v1');
+    fireEvent.click(star);
+    expect(await screen.findByRole('alert')).toHaveTextContent('收藏状态保存失败');
+    expect(star).toHaveAttribute('aria-pressed', 'true');
+    expect(star).toBeEnabled();
+    fireEvent.click(star);
+    await waitFor(() => expect(star).not.toBeInTheDocument());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(beforeToggle).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a saved favorite state even when refreshing history fails and can reload afterward', async () => {
+    const beforeRead = vi.fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Cannot refresh'))
+      .mockResolvedValue(undefined);
+    setupPanel(INITIAL_ITEMS, { beforeRead });
+    render(<HistoryPanel />);
+
+    fireEvent.click(await screen.findByTestId('fav-toggle-v1'));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('暂时无法刷新查询记录');
+    expect(screen.queryByText('Subsurface Scattering')).not.toBeInTheDocument();
+    expect(mockHistoryState.find((item) => item.id === 'v1')?.isFavorite).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('subtab-history'));
+    const star = await screen.findByTestId('fav-toggle-v1');
+    expect(star).toHaveAttribute('aria-pressed', 'false');
   });
 
   it('enters batch mode, selects all items, and batch unfavorites items from "我的生词本" preserving them in "查询历史"', async () => {

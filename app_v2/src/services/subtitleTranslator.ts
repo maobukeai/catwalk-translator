@@ -25,6 +25,8 @@ export interface SubtitleDocument {
   /** Full serialized VTT header preamble (including STYLE/REGION blocks if present) */
   header: string;
   cues: SubtitleCue[];
+  /** Non-metadata blocks that cannot be safely placed on the timeline. */
+  unrecognizedBlocks: number;
 }
 
 export interface AlignedSubtitleCue extends SubtitleCue {
@@ -33,10 +35,11 @@ export interface AlignedSubtitleCue extends SubtitleCue {
 }
 
 const TIMESTAMP_LINE_RE =
-  /^\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})(?:\s+(.*?))?\s*$/;
+  /^\s*((?:\d+:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}[.,]\d{1,3})(?:\s+(.*?))?\s*$/;
 const PURE_INDEX_RE = /^\d+$/;
 const VTT_HEADER_RE = /^WEBVTT(?:\s.*|$)/i;
 const VTT_PREAMBLE_BLOCK_RE = /^(?:STYLE|REGION)(?:\s.*|$)/i;
+const VTT_NOTE_RE = /^NOTE(?:[ \t]|$)/;
 
 function detectSubtitleFormat(fileName: string, normalized: string): SubtitleFormat {
   const lower = (fileName || '').toLowerCase();
@@ -63,6 +66,7 @@ export function parseSubtitleTimeline(fileName: string, rawContent: string): Sub
   const headerBlocks: string[] = [];
   const headerLines: string[] = [];
   const cues: SubtitleCue[] = [];
+  let unrecognizedBlocks = 0;
 
   const blocks = normalized
     .split(/\n[ \t]*\n+/)
@@ -71,13 +75,21 @@ export function parseSubtitleTimeline(fileName: string, rawContent: string): Sub
 
   for (const block of blocks) {
     const blockLines = block.split('\n').map((l) => l.trimEnd());
+    if (format === 'vtt' && VTT_NOTE_RE.test(blockLines[0])) continue;
     const tsIndices: number[] = [];
+    let malformedTime = false;
     for (let i = 0; i < blockLines.length; i++) {
       if (TIMESTAMP_LINE_RE.test(blockLines[i])) {
         tsIndices.push(i);
+      } else if (/^\s*\d+:\d+.*-->/.test(blockLines[i])) {
+        malformedTime = true;
       }
     }
 
+    if (malformedTime) {
+      unrecognizedBlocks++;
+      continue;
+    }
     if (tsIndices.length === 0) {
       if (format === 'vtt' && cues.length === 0) {
         const firstTrimmed = blockLines[0]?.trim() || '';
@@ -86,8 +98,10 @@ export function parseSubtitleTimeline(fileName: string, rawContent: string): Sub
           if (headerLines.length === 0 && VTT_HEADER_RE.test(firstTrimmed)) {
             headerLines.push(...blockLines);
           }
+          continue;
         }
       }
+      unrecognizedBlocks++;
       continue;
     }
 
@@ -166,7 +180,12 @@ export function parseSubtitleTimeline(fileName: string, rawContent: string): Sub
     headerLines,
     header: headerBlocks.join('\n\n'),
     cues,
+    unrecognizedBlocks,
   };
+}
+
+export function subtitleTranslationSource(doc: SubtitleDocument): string {
+  return doc.cues.map((cue) => cue.text).join('\n\n').trim();
 }
 
 /**
@@ -202,11 +221,14 @@ export function alignTranslatedCues(
   return doc.cues.map((cue, idx) => {
     const rawTranslated = typeof translatedTexts[idx] === 'string' ? translatedTexts[idx] : '';
     const normalized = rawTranslated.replace(/\r\n?/g, '\n').trim();
-    const finalText = normalized || cue.text;
-    const translatedLines = finalText ? finalText.split('\n').map((l) => l.trimEnd()) : [];
+    // Blank lines end a subtitle cue and would leave subsequent lines outside its time range.
+    const translatedLines = (normalized || cue.text)
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .filter(Boolean);
     return {
       ...cue,
-      translatedText: finalText,
+      translatedText: translatedLines.join('\n'),
       translatedLines,
     };
   });
@@ -233,11 +255,8 @@ function serializeSubtitle(
 ): string {
   const serializedBlocks = translatedCues.map((cue) => {
     const head = formatCueHeaderLine(cue, doc.format);
-    const body = bilingual
-      ? cue.text && cue.translatedText
-        ? `${cue.text}\n${cue.translatedText}`
-        : cue.translatedText || cue.text
-      : cue.translatedText || cue.text;
+    const includeOriginal = bilingual && cue.text && cue.translatedText && cue.text.trim() !== cue.translatedText.trim();
+    const body = includeOriginal ? `${cue.text}\n${cue.translatedText}` : cue.translatedText || cue.text;
     return body ? [...head, body].join('\n') : head.join('\n');
   });
 

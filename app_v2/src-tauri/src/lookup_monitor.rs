@@ -603,6 +603,7 @@ fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
     } else {
         let _ = win.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height));
     }
+    crate::webview_power::resume_window(&win);
     let _ = tauri::Emitter::emit_to(
         &win,
         POPUP_LABEL,
@@ -656,6 +657,7 @@ pub async fn cmd_get_lookup_payload() -> Result<Option<LookupPayload>, String> {
 pub async fn cmd_hide_lookup_popup(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(POPUP_LABEL) {
         let _ = win.hide();
+        crate::webview_power::schedule_window_suspend(&win, 800);
     }
     Ok(())
 }

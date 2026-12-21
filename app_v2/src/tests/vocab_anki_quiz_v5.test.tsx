@@ -163,6 +163,34 @@ describe("Wave 5: Vocab 4-Choice Quiz, Personal Notes, Anki Live Preview & Searc
   });
 
   describe("2. HistoryPanel 生词个人记忆笔记（localStorage 持久化 + Markdown 同步导出）", () => {
+    it("keeps a failed note edit open and preserves the draft for retry", async () => {
+      setupHistoryIpc();
+      const setItem = Storage.prototype.setItem;
+      let rejectNotes = true;
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+        if (rejectNotes && key === VOCAB_NOTES_KEY) throw new DOMException("Storage full", "QuotaExceededError");
+        setItem.call(this, key, value);
+      });
+      const { unmount } = render(<HistoryPanel />);
+      fireEvent.click(await screen.findByTestId("vocab-note-btn-q1"));
+      const note = "皮肤与玉石材质必开 SSS 通道";
+      const input = screen.getByTestId("vocab-note-input-q1");
+      fireEvent.change(input, { target: { value: note } });
+      fireEvent.click(screen.getByTestId("vocab-note-save-q1"));
+
+      expect(screen.getByRole("alert")).toHaveTextContent("笔记保存失败");
+      expect(input).toBeInTheDocument();
+      expect(input).toHaveValue(note);
+      expect(localStorage.getItem(VOCAB_NOTES_KEY)).toBeNull();
+
+      rejectNotes = false;
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      unmount();
+      render(<HistoryPanel />);
+      expect(await screen.findByTestId("vocab-note-display-q1")).toHaveTextContent(note);
+    });
+
     it("opens inline note editor, persists to catwalk_vocab_notes_v1, renders below card, and exports into Markdown", async () => {
       setupHistoryIpc();
       let capturedBlob: Blob | null = null;

@@ -18,6 +18,7 @@ const STYLE_PROPERTIES = [
   'flex-direction', 'flex-grow', 'flex-shrink', 'flex-basis', 'justify-content', 'align-items',
   'color', 'background-color', 'background-image', 'background-size',
   'background-position', 'background-repeat', 'border-radius',
+  'border-top', 'border-right', 'border-bottom', 'border-left',
   'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch',
   'font-kerning', 'font-feature-settings', 'font-variation-settings',
   'line-height', 'letter-spacing', 'word-spacing', 'white-space', 'word-break',

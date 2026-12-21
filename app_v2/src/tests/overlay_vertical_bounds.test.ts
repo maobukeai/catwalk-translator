@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { resolveAABBCollisions } from '../services/overlayLayout';
 import type { OverlayBlock } from '../services/types';
+import headingFixture from '../visual/generated/heading_real_ocr.json';
+import denseFixture from '../visual/generated/dense_real_ocr.json';
+import terminalFixture from '../visual/generated/terminal_real_ocr.json';
 
 const block = (id: string, y: number, renderedHeight: number, x = 50): OverlayBlock => ({
   original: `Paragraph ${id}: a sufficiently long sentence, not a toolbar label.`,
@@ -23,6 +26,40 @@ describe('in-place vertical selection bounds', () => {
     const input = [block('a', 120, 25), block('b', 160, 25)];
     expect(resolveAABBCollisions(input, 1200, 900, 4, { top: 100, bottom: 220 }))
       .toEqual(input);
+  });
+
+  it.each([
+    { name: 'two-line heading', fixture: headingFixture, heights: [140.25, 60.25], width: 1050, height: 203 },
+    { name: 'dense prose', fixture: denseFixture, heights: [28, 45.25, 24, 43.5, 21], width: 807, height: 171 },
+    { name: 'terminal', fixture: terminalFixture, heights: terminalFixture.map(() => 28.5), width: 1115, height: 608 },
+  ])('fits the $name crop with tighter gaps when enlarged rows fit at their original size', ({ fixture, heights, width, height }) => {
+    // Real screenshot OCR boxes with fractional rendered heights simulating wrapping at large text size.
+    const input: OverlayBlock[] = fixture.map((row, index) => ({ ...row, aabbH: heights[index] }));
+    const result = resolveAABBCollisions(input, 1200, 900, 4, { top: 0, bottom: height, left: 0, right: width });
+
+    expect(result).toHaveLength(input.length);
+    for (const [index, row] of result.entries()) {
+      const { logicalY: _sourceY, ...source } = input[index];
+      expect(row).toMatchObject(source);
+      expect(row.logicalY).toBeGreaterThanOrEqual(0);
+      expect(row.logicalY + heights[index]).toBeLessThanOrEqual(height);
+      for (const previous of result.slice(0, index)) {
+        const overlap = Math.min(previous.logicalX + previous.logicalW, row.logicalX + row.logicalW)
+          - Math.max(previous.logicalX, row.logicalX);
+        if (overlap > 3) {
+          expect(row.logicalY - previous.logicalY - previous.aabbH!).toBeGreaterThanOrEqual(1);
+        }
+      }
+    }
+  });
+
+  it('leaves independent columns at their source positions when compressing gaps elsewhere', () => {
+    const input = [block('a', 120, 49), block('right', 147, 60, 650), block('b', 175, 49)];
+    const result = resolveAABBCollisions(input, 1200, 900, 4, { top: 110, bottom: 210 });
+
+    expect(result[1]).toEqual(input[1]);
+    expect(result[0].logicalY).toBe(110);
+    expect(result[2].logicalY).toBe(161);
   });
 
   it('never clamps an impossible chain into overlapping rows at the selection top', () => {

@@ -141,7 +141,10 @@ pub fn has_unerased_leading_bullet(
         || bbox.y < 0 || bbox.y + bbox.height as i32 >= full_h as i32
     { return false; }
     let patch_left = pad_bbox(bbox, full_w, full_h).0;
-    let end_x = patch_left - 3;
+    // The last uncovered pixel can be the only clear separator between a real
+    // bullet and the erasure. Sampling any farther left may read its ink as
+    // background and cause the overlay to print a second bullet.
+    let end_x = patch_left - 1;
     let start_x = (bbox.x - 40).max(0);
     if end_x - start_x < 4 { return false; }
     let center_y = bbox.y + bbox.height as i32 / 2;
@@ -152,15 +155,13 @@ pub fn has_unerased_leading_bullet(
     let y1 = (center_y + 9).min(bbox.y + bbox.height as i32 - 1);
     let mut run_start: Option<i32> = None;
     let mut run_ink = 0;
-    for x in start_x..=end_x + 1 {
+    for x in start_x..=end_x {
         let mut dark = 0;
-        if x <= end_x {
-            for y in y0..=y1 {
-                if let Some(pixel) = get_px(bmp, full_w, x, y) {
-                    let color = px(pixel);
-                    if color.iter().all(|c| (*c as i16) < bg[0].min(bg[1]).min(bg[2]) as i16 - 65) {
-                        dark += 1;
-                    }
+        for y in y0..=y1 {
+            if let Some(pixel) = get_px(bmp, full_w, x, y) {
+                let color = px(pixel);
+                if color.iter().all(|c| (*c as i16) < bg[0].min(bg[1]).min(bg[2]) as i16 - 65) {
+                    dark += 1;
                 }
             }
         }
@@ -170,7 +171,7 @@ pub fn has_unerased_leading_bullet(
         } else if let Some(first) = run_start.take() {
             let width = x - first;
             if (3..=11).contains(&width) && (12..=90).contains(&run_ink)
-                && bbox.x - x <= 30
+                && bbox.x - x <= 30 && (x < end_x || dark == 0)
             { return true; }
             run_ink = 0;
         }
@@ -284,7 +285,54 @@ pub fn erased_patch_rect(
     while x1 > box_right + 1 && strip_edge_has_ink(bmp, full_w, y0, y1, x1, false) {
         x1 -= 1;
     }
+
+    // A colored control can have nearly the same luminance as the background
+    // and can sit inside the padding with an empty strip beyond it. Check
+    // outward from the text box and leave the fringe before a strong color
+    // edge in place, without cutting any OCR pixels.
+    let clip_color_padding = |edge: i32, outer: i32, a: i32, b: i32, horizontal: bool| {
+        let step = (outer - edge).signum();
+        for distance in 2..=(outer - edge).abs() {
+            if strip_has_chromatic_edge(bmp, full_w, a, b, edge + step * distance, horizontal) {
+                return edge + step * (distance - 2).max(1);
+            }
+        }
+        outer
+    };
+    x0 = clip_color_padding(box_left, x0, y0, y1, false);
+    x1 = clip_color_padding(box_right, x1, y0, y1, false);
+    y0 = clip_color_padding(box_top, y0, x0, x1, true);
+    y1 = clip_color_padding(box_bottom, y1, x0, x1, true);
     (x0, y0, x1, y1)
+}
+
+fn strip_has_chromatic_edge(
+    bmp: &[u8], full_w: u32, a: i32, b: i32, fixed: i32, horizontal: bool,
+) -> bool {
+    // Opponent channel differences ignore neutral dark/light shading. Require
+    // several pixels off the prevailing strip color so a stray subpixel does
+    // not remove useful antialiasing padding.
+    let chroma: Vec<_> = (a..=b).filter_map(|i| {
+        let (x, y) = if horizontal { (i, fixed) } else { (fixed, i) };
+        let [blue, green, red, _] = get_px(bmp, full_w, x, y)?;
+        Some([red as i16 - green as i16, blue as i16 - green as i16])
+    }).collect();
+    let minimum = chroma.len().div_ceil(8).max(3);
+    if chroma.len() < minimum * 2 {
+        return false;
+    }
+    (0..2).any(|axis| {
+        let (low, high) = chroma.iter().map(|sample| sample[axis]).fold(
+            (i16::MAX, i16::MIN), |(lo, hi), value| (lo.min(value), hi.max(value)),
+        );
+        if high - low < 65 {
+            return false;
+        }
+        let mut levels: Vec<_> = chroma.iter().map(|sample| sample[axis]).collect();
+        let middle = levels.len() / 2;
+        let median = *levels.select_nth_unstable(middle).1;
+        levels.iter().filter(|&&value| (value - median).abs() >= 65).count() >= minimum
+    })
 }
 
 /// 检查补丁某条最外边缘是否含"墨迹"(文字像素):
@@ -350,15 +398,38 @@ pub fn build_erased_patch_png_with_rect(
         return None;
     }
 
-    // Sample the left outer column and right outer column to find their clean ambient background references.
+    // A neighbouring control can cross the OCR edge by a few pixels. Keep its
+    // fringe only if the ink continues outside the patch and a clear gap
+    // separates it from the text. Never cut into an isolated leading glyph.
+    const STRIP: i32 = 4;
+    let control_overlap = |edge: i32, inward: i32| -> i32 {
+        if w < 24 || h < 14 { return 0; }
+        let ink = |offset: i32| {
+            let x = edge + inward * offset;
+            strip_edge_has_ink(bmp, full_w, y0, y1, x, false)
+                || strip_has_chromatic_edge(bmp, full_w, y0, y1, x, false)
+        };
+        if !ink(-1) || !ink(-2) || !ink(-3) { return 0; }
+        let Some(clear) = (0..=STRIP).find(|&offset| !ink(offset)) else { return 0; };
+        // The first low-contrast column can still contain antialiasing.
+        if (clear + 1..=clear + STRIP).any(ink) { return 0; }
+        clear + 1
+    };
+    let keep_left = control_overlap(x0, 1);
+    let keep_right = control_overlap(x1, -1);
+    // Sample the gap on the text side of a protected control, otherwise the
+    // normal outer strip. Patch coordinates remain aligned with the screen.
+    let sample_left = if keep_left > 0 { x0 + keep_left + STRIP } else { x0 };
+    let sample_right = if keep_right > 0 { x1 - keep_right - STRIP } else { x1 };
+
     let mut left_col_pixels = Vec::new();
     let mut right_col_pixels = Vec::new();
     for y in y0..=y1 {
         for s in 1..=3 {
-            if let Some(p) = get_px(bmp, full_w, x0 - s, y) {
+            if let Some(p) = get_px(bmp, full_w, sample_left - s, y) {
                 left_col_pixels.push(px(p));
             }
-            if let Some(p) = get_px(bmp, full_w, x1 + s, y) {
+            if let Some(p) = get_px(bmp, full_w, sample_right + s, y) {
                 right_col_pixels.push(px(p));
             }
         }
@@ -428,19 +499,18 @@ pub fn build_erased_patch_png_with_rect(
         (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
     };
 
-    const STRIP: i32 = 4; // pixels sampled outside each edge per row
     let mut row_lr: Vec<([u8; 3], [u8; 3])> = Vec::with_capacity(h as usize);
 
     for y in y0..=y1 {
-        let left_background = local_side(x0, -1, y, left_col_median);
-        let right_background = local_side(x1, 1, y, right_col_median);
+        let left_background = local_side(sample_left, -1, y, left_col_median);
+        let right_background = local_side(sample_right, 1, y, right_col_median);
         let mut left = [0u32; 3];
         let mut left_n = 0u32;
         let mut right = [0u32; 3];
         let mut right_n = 0u32;
 
         for s in 1..=STRIP {
-            if let Some(p) = get_px(bmp, full_w, x0 - s, y) {
+            if let Some(p) = get_px(bmp, full_w, sample_left - s, y) {
                 let c = px(p);
                 if is_clean(c, left_background) {
                     left[0] += c[0] as u32;
@@ -449,7 +519,7 @@ pub fn build_erased_patch_png_with_rect(
                     left_n += 1;
                 }
             }
-            if let Some(p) = get_px(bmp, full_w, x1 + s, y) {
+            if let Some(p) = get_px(bmp, full_w, sample_right + s, y) {
                 let c = px(p);
                 if is_clean(c, right_background) {
                     right[0] += c[0] as u32;
@@ -490,11 +560,11 @@ pub fn build_erased_patch_png_with_rect(
         // creates the long gray scratch seen beside Android's back button.
         // A real horizontal gradient changes smoothly: its interior-side
         // median remains near the outer side, so the correction stays off.
-        let inner_left = local_side(x0, 1, y, r);
+        let inner_left = local_side(x0 + keep_left, 1, y, r);
         if color_gap(l, inner_left) >= 10 && color_gap(inner_left, r) <= 12 {
             l = inner_left;
         }
-        let inner_right = local_side(x1, -1, y, l);
+        let inner_right = local_side(x1 - keep_right, -1, y, l);
         if color_gap(r, inner_right) >= 10 && color_gap(inner_right, l) <= 12 {
             r = inner_right;
         }
@@ -621,6 +691,11 @@ pub fn build_erased_patch_png_with_rect(
         let v = ry as f32 / y_span;
         let dv = v.min(1.0 - v);
         for rx in 0..w as usize {
+            if rx < keep_left as usize || rx >= w as usize - keep_right as usize {
+                let [r, g, b] = px(get_px(bmp, full_w, x0 + rx as i32, y0 + ry as i32)?);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                continue;
+            }
             let u = rx as f32 / x_span;
             let h_r = l[0] as f32 + (r[0] as f32 - l[0] as f32) * u;
             let h_g = l[1] as f32 + (r[1] as f32 - l[1] as f32) * u;
@@ -754,6 +829,36 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_real_dialog_bullet_with_only_one_clear_column_before_the_patch() {
+        let source = image::load_from_memory(include_bytes!("../tests/fixtures/password_dialog_dense.png"))
+            .unwrap()
+            .to_rgb8();
+        let (bmp, w, h) = make_bmp(source.width(), source.height(), |x, y| {
+            source.get_pixel(x as u32, y as u32).0
+        });
+        for (first, second) in [
+            (BoundingBox { x: 62, y: 216, width: 363, height: 34 },
+             BoundingBox { x: 29, y: 272, width: 155, height: 37 }),
+            (BoundingBox { x: 64, y: 216, width: 363, height: 34 },
+             BoundingBox { x: 31, y: 271, width: 153, height: 38 }),
+        ] {
+            assert!(has_unerased_leading_bullet(&bmp, w, h, first, "• The device you are on now"));
+            assert!(!has_unerased_leading_bullet(&bmp, w, h, second, "• Android"));
+        }
+    }
+
+    #[test]
+    fn requires_the_bullet_to_close_before_the_patch() {
+        let bbox = BoundingBox { x: 62, y: 20, width: 120, height: 34 };
+        let (bmp, w, h) = make_bmp(230, 80, |x, y| {
+            let core = (44..52).contains(&x) && (34..41).contains(&y);
+            let tail_into_patch = (52..55).contains(&x) && y == 38;
+            if core || tail_into_patch { [75, 77, 76] } else { [233, 238, 246] }
+        });
+        assert!(!has_unerased_leading_bullet(&bmp, w, h, bbox, "• The device"));
+    }
+
+    #[test]
     fn test_patch_erases_text_on_solid_bg() {
         // White background, black glyph stripe in the middle rows
         let (bmp, w, h) = make_bmp(100, 40, |x, y| {
@@ -814,6 +919,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn blender_power_button_is_outside_both_real_text_erasure_patches() {
+        let source = image::load_from_memory(include_bytes!("../tests/fixtures/blender_toolbar.png"))
+            .unwrap().to_rgba8();
+        let (bmp, w, h) = make_bmp(source.width(), source.height(), |x, y| {
+            let [r, g, b, _] = source.get_pixel(x as u32, y as u32).0;
+            [r, g, b]
+        });
+        for bbox in [BoundingBox { x: 214, y: 28, width: 60, height: 18 },
+                     BoundingBox { x: 213, y: 28, width: 61, height: 18 }] {
+            let (b64, x, y, w, _) = build_erased_patch_png_with_rect(&bmp, w, h, bbox, &[]).unwrap();
+            assert!(x + w as i32 <= 275, "the power button must remain completely outside the patch");
+            let erased = image::load_from_memory(&base64::engine::general_purpose::STANDARD
+                .decode(b64).unwrap()).unwrap().to_rgba8();
+            let mut composite = source.clone();
+            image::imageops::overlay(&mut composite, &erased, x as i64, y as i64);
+            for cy in 26..48 {
+                for cx in 275..295 {
+                    assert_eq!(composite.get_pixel(cx, cy), source.get_pixel(cx, cy));
+                }
+            }
+            assert!((28..46).any(|cy| (219..270).any(|cx|
+                composite.get_pixel(cx, cy) != source.get_pixel(cx, cy))),
+                "the neighboring text still needs to be erased");
+        }
+    }
+
+    #[test]
+    fn keeps_a_dialog_control_that_partially_overlaps_the_ocr_edge() {
+        let source = image::load_from_memory(include_bytes!("../tests/fixtures/password_dialog_dense.png"))
+            .unwrap().to_rgba8();
+        let (bmp, width, height) = make_bmp(source.width(), source.height(), |x, y| {
+            let [r, g, b, _] = source.get_pixel(x as u32, y as u32).0;
+            [r, g, b]
+        });
+        for bbox in [BoundingBox { x: 31, y: 271, width: 153, height: 38 },
+                     BoundingBox { x: 29, y: 272, width: 155, height: 37 }] {
+            let (b64, x, y, _, _) = build_erased_patch_png_with_rect(&bmp, width, height, bbox, &[]).unwrap();
+            let patch = image::load_from_memory(&base64::engine::general_purpose::STANDARD
+                .decode(b64).unwrap()).unwrap().to_rgba8();
+            let mut composite = source.clone();
+            image::imageops::overlay(&mut composite, &patch, x as i64, y as i64);
+            for cy in 267..310 {
+                for cx in 0..31 {
+                    assert_eq!(composite.get_pixel(cx, cy), source.get_pixel(cx, cy),
+                        "the original back button changed at ({cx}, {cy}) for {bbox:?}");
+                }
+            }
+            assert_eq!(composite.get_pixel(47, 291), composite.get_pixel(56, 291),
+                "the separate source bullet remains inside the erasure patch");
+            assert_eq!(composite.get_pixel(84, 289), composite.get_pixel(56, 291),
+                "the adjacent Android label remains inside the erasure patch");
+        }
+    }
+
+    #[test]
+    fn keeps_controls_on_both_edges_but_erases_the_separated_text() {
+        let background = [230, 235, 240];
+        let control = [80, 85, 90];
+        let (bmp, width, height) = make_bmp(140, 64, |x, y| {
+            if (23..41).contains(&y) && (x <= 31 || x >= 108) {
+                control
+            } else if (27..37).contains(&y) && (40..100).contains(&x) {
+                [0, 0, 0]
+            } else {
+                background
+            }
+        });
+        let bbox = BoundingBox { x: 30, y: 18, width: 80, height: 28 };
+        let (b64, x, y, _, _) =
+            build_erased_patch_png_with_rect(&bmp, width, height, bbox, &[]).unwrap();
+        let patch = image::load_from_memory(&base64::engine::general_purpose::STANDARD
+            .decode(b64).unwrap()).unwrap().to_rgb8();
+        for cx in 30..110 {
+            let expected = if cx <= 31 || cx >= 108 { control } else { background };
+            assert_eq!(patch.get_pixel((cx - x) as u32, (32 - y) as u32).0, expected);
+        }
+    }
+
+    #[test]
+    fn detached_chromatic_edge_blocks_padding_even_with_a_clean_outer_strip() {
+        let bbox = BoundingBox { x: 30, y: 20, width: 22, height: 20 };
+        let (bmp, w, h) = make_bmp(100, 60, |x, y| {
+            if x == 56 && (25..35).contains(&y) { [101, 14, 14] }
+            else { [27, 27, 27] }
+        });
+        let (_, _, x1, _) = erased_patch_rect(bbox, w, h, &[], &bmp);
+        assert_eq!(x1, 54, "preserve the color edge and its neighboring antialiasing column");
     }
 
     #[test]

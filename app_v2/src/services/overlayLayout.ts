@@ -19,7 +19,8 @@ import { OverlayBlock } from './types';
  * ≥ margin gaps between vertically adjacent cards (the old proportional
  * subtraction closed gaps to negative values, re-stacking dense bottoms).
  * Pass 3 preserves spacing at the top bound. A chain taller than the available
- * selection overflows at its tail rather than stacking cards or shrinking text.
+ * selection gets a second chance with tighter gaps between rendered cards.
+ * If the text itself still cannot fit, the tail remains visible.
  */
 const COLLISION_EPS = 3;
 
@@ -406,6 +407,57 @@ function overlapXOf<T extends OverlayBlock>(getW: (b: T) => number, a: T, b: T):
   );
 }
 
+function fitOverflowingBands<T extends OverlayBlock>(
+  rows: T[], getH: (row: T) => number, getW: (row: T) => number,
+  top: number, bottom: number, preferredGap: number,
+): void {
+  const visited = new Set<number>();
+  for (let start = 0; start < rows.length; start++) {
+    if (visited.has(start) || rows[start].logicalY + getH(rows[start]) <= bottom) continue;
+
+    // Only the connected band can constrain these positions. A separate
+    // column should stay at its source coordinates.
+    const band = [start];
+    visited.add(start);
+    for (const index of band) {
+      for (let next = 0; next < rows.length; next++) {
+        if (visited.has(next) || overlapXOf(getW, rows[index], rows[next]) <= COLLISION_EPS) continue;
+        visited.add(next);
+        band.push(next);
+      }
+    }
+
+    // Use source order and fractional CSS pixels. Integer rounding on every
+    // row otherwise consumes space that the browser can render precisely.
+    const ordered = band.sort((a, b) => a - b).map((index) => rows[index]);
+    const heights = ordered.map(getH);
+    const successors = ordered.map((row, index) => ordered.flatMap((other, next) =>
+      next > index && overlapXOf(getW, row, other) > COLLISION_EPS ? [next] : []));
+    const minimumGap = Math.min(1, preferredGap);
+    let gap = preferredGap;
+    while (true) {
+      const latest = heights.map((height) => bottom - height);
+      for (let index = ordered.length - 1; index >= 0; index--) {
+        for (const next of successors[index]) {
+          latest[index] = Math.min(latest[index], latest[next] - gap - heights[index]);
+        }
+      }
+      if (latest.every((y) => y >= top)) {
+        const earliest = ordered.map(() => top);
+        ordered.forEach((row, index) => {
+          row.logicalY = Math.max(earliest[index], Math.min(row.logicalY, latest[index]));
+          for (const next of successors[index]) {
+            earliest[next] = Math.max(earliest[next], row.logicalY + heights[index] + gap);
+          }
+        });
+        break;
+      }
+      if (gap <= minimumGap) break;
+      gap = Math.max(minimumGap, gap - 1);
+    }
+  }
+}
+
 export function resolveAABBCollisions<T extends OverlayBlock>(
   blocks: T[],
   containerWidth: number,
@@ -586,9 +638,8 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
 
   // 3. Repair the top bound in the SAME frozen vertical order. Clamping every
   // negative Y independently used to pile several oversized rows at y=0.
-  // When a chain cannot fit, preserve order/spacing/font size and let its tail
-  // overflow visibly instead. Export validates that tail rather than silently
-  // cropping it. Independent horizontal bands do not drag one another down.
+  // Keep font size and spacing while repairing the top bound. Independent
+  // horizontal bands do not drag one another down.
   for (const idx of [...order].reverse()) {
     const bi = resolved[idx];
     let minY = top;
@@ -617,6 +668,11 @@ export function resolveAABBCollisions<T extends OverlayBlock>(
         bj.logicalY = Math.max(bj.logicalY, Math.ceil(bi.logicalY + getH(bi) + margin));
       }
     }
+  }
+
+  if (hasBounds) {
+    fitOverflowingBands(resolved, getH, getW, Math.max(0, bounds!.top!),
+      Math.min(containerHeight, bounds!.bottom!), margin);
   }
 
   return resolved;
