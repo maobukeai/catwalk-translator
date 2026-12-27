@@ -57,10 +57,10 @@ pub fn request_app_exit(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
-/// 确保主窗口 WebView2 存在：
-/// - 已存在时立即唤醒并返回；
-/// - 已被闲置销毁或静默自启尚未创建时，按需重建主窗口并恢复图标、毛玻璃、置顶与几何状态。
-pub fn ensure_main_window(
+/// 底层构建并配置主窗口（调用方必须确保处于 `setup()` 或非主线程 + 已持有 `WEBVIEW_LIFECYCLE_GATE`）。
+/// 严禁在 `on_tray_icon_event`、`on_menu_event`、`global_shortcut`、`single_instance` 等主线程
+/// `WndProc` 同步回调里直接调用，否则 `webview2_com::wait_with_pump` 重入会造成永久自死锁。
+fn build_and_configure_main_window(
     app: &tauri::AppHandle,
     show_immediately: bool,
 ) -> Option<tauri::WebviewWindow> {
@@ -92,10 +92,8 @@ pub fn ensure_main_window(
 
     #[cfg(target_os = "windows")]
     {
-        // 关闭 WebView2 内置浏览器云端预测/翻译/SmartScreen 后台特性以压低常驻开销
-        builder = builder.additional_browser_args(
-            "--disable-features=msSmartScreenProtection,Translate,OptimizationHints",
-        );
+        // 所有 WebView2 窗口必须使用完全一致的启动参数，防止共享 UserDataFolder 时触发 0x8007139F 建窗静默失败
+        builder = builder.additional_browser_args(webview_power::SHARED_WEBVIEW2_BROWSER_ARGS);
     }
 
     let window = match builder.build() {
@@ -105,6 +103,15 @@ pub fn ensure_main_window(
             return None;
         }
     };
+
+    // FIFO 同步屏障：在非主线程调用时，等待主事件循环彻底执行完 CreateWindow + WebView2 初始化
+    // 并释放 wry 内部 web_context 锁，同时核验底层 Win32 HWND 确实创建成功，杜绝无句柄僵尸窗口。
+    #[cfg(target_os = "windows")]
+    if let Err(err) = window.hwnd() {
+        eprintln!("[Window] 主窗口底层 WebView2 句柄创建失败: {:?}", err);
+        let _ = window.destroy();
+        return None;
+    }
 
     if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
         let _ = window.set_icon(icon);
@@ -133,6 +140,33 @@ pub fn ensure_main_window(
     }
 
     Some(window)
+}
+
+/// 异步安全地确保主窗口 WebView2 存在（全运行期唯一推荐入口）：
+/// 1. 立即取消任何待执行的闲置销毁任务；
+/// 2. 获取全局 `WEBVIEW_LIFECYCLE_GATE` 串行闸门；
+/// 3. 将阻塞式 `build()` + `hwnd()` FIFO 屏障卸载到 `spawn_blocking` 线程，绝不阻塞主线程或 Tokio worker。
+pub async fn ensure_main_window_async(
+    app: &tauri::AppHandle,
+    show_immediately: bool,
+) -> Option<tauri::WebviewWindow> {
+    webview_power::cancel_window_suspend("main");
+    let _gate = webview_power::lock_webview_lifecycle().await;
+    let app_owned = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_and_configure_main_window(&app_owned, show_immediately)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// 非阻塞投递主窗口唤起/重建任务（供托盘、菜单、单实例、热键等主线程同步回调安全调用）。
+pub fn spawn_ensure_main_window(app: tauri::AppHandle, show_immediately: bool) {
+    webview_power::cancel_window_suspend("main");
+    tauri::async_runtime::spawn(async move {
+        let _ = ensure_main_window_async(&app, show_immediately).await;
+    });
 }
 
 /// 将主窗口安全唤起至前台并聚焦。
@@ -166,89 +200,195 @@ pub fn bring_window_to_front(window: &tauri::WebviewWindow) {
 }
 
 fn wake_window_and_dispatch(app_h: tauri::AppHandle, event_name: &'static str) {
-    let was_ready =
-        app_h.get_webview_window("main").is_some() && webview_power::is_main_webview_ready();
-    if !was_ready {
-        webview_power::enqueue_pending_main_event(event_name, None);
-    }
-    if let Some(window) = ensure_main_window(&app_h, true) {
-        if was_ready {
-            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
-            let _ = window.eval(&eval_js);
-        }
-    }
-    if !was_ready {
-        return;
-    }
-    let app_clone = app_h.clone();
+    webview_power::cancel_window_suspend("main");
     tauri::async_runtime::spawn(async move {
+        let was_ready =
+            app_h.get_webview_window("main").is_some() && webview_power::is_main_webview_ready();
+        if !was_ready {
+            webview_power::enqueue_pending_main_event(event_name, None);
+        }
+        let Some(window) = ensure_main_window_async(&app_h, true).await else {
+            return;
+        };
+        if !was_ready {
+            return;
+        }
+        let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+        let _ = window.eval(&eval_js);
         // Pulse 1: 0ms
-        let _ = app_clone.emit(event_name, ());
+        let _ = app_h.emit(event_name, ());
         // Pulse 2: 50ms
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let _ = app_clone.emit(event_name, ());
-        if let Some(window) = app_clone.get_webview_window("main") {
-            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+        let _ = app_h.emit(event_name, ());
+        if let Some(window) = app_h.get_webview_window("main") {
             let _ = window.eval(&eval_js);
         }
         // Pulse 3: 150ms (50ms + 100ms)
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = app_clone.emit(event_name, ());
-        if let Some(window) = app_clone.get_webview_window("main") {
-            let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
+        let _ = app_h.emit(event_name, ());
+        if let Some(window) = app_h.get_webview_window("main") {
             let _ = window.eval(&eval_js);
         }
     });
 }
 
 fn dispatch_overlay_event(app_h: tauri::AppHandle, event_name: &'static str) {
-    let existing = app_h.get_webview_window("main");
-    let was_ready = existing.is_some() && webview_power::is_main_webview_ready();
+    webview_power::cancel_window_suspend("main");
+    tauri::async_runtime::spawn(async move {
+        let existing = app_h.get_webview_window("main");
+        let was_ready = existing.is_some() && webview_power::is_main_webview_ready();
 
-    if let Some(window) = existing {
-        // 先唤醒可能处于托盘休眠态的 WebView2，再派发截图事件，确保零丢键
-        webview_power::resume_window(&window);
-        if !commands::is_overlay_active() {
-            let was_vis =
-                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
-            commands::set_was_main_window_visible(was_vis);
-        }
-        if was_ready {
+        if let Some(window) = existing {
+            webview_power::resume_window(&window);
+            if !commands::is_overlay_active() {
+                let was_vis = window.is_visible().unwrap_or(false)
+                    && !window.is_minimized().unwrap_or(false);
+                commands::set_was_main_window_visible(was_vis);
+            }
+            if !was_ready {
+                webview_power::enqueue_pending_main_event(event_name, None);
+                return;
+            }
             let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
             let _ = window.eval(&eval_js);
         } else {
+            // 主窗口尚未创建或已闲置销毁：在后台异步冷建隐藏主窗，前端挂载完成立即拉取截图事件，零闪屏零死锁
+            if !commands::is_overlay_active() {
+                commands::set_was_main_window_visible(false);
+            }
             webview_power::enqueue_pending_main_event(event_name, None);
+            let _ = ensure_main_window_async(&app_h, false).await;
             return;
         }
-    } else {
-        // 主窗口尚未创建或已闲置销毁：以隐藏态冷建主窗，前端挂载完成立即拉取截图事件，零闪屏
-        if !commands::is_overlay_active() {
-            commands::set_was_main_window_visible(false);
-        }
-        webview_power::enqueue_pending_main_event(event_name, None);
-        let _ = ensure_main_window(&app_h, false);
-        return;
-    }
 
-    let app_clone = app_h.clone();
-    tauri::async_runtime::spawn(async move {
         // Pulse 1: 0ms
-        let _ = app_clone.emit(event_name, ());
+        let _ = app_h.emit(event_name, ());
         // Pulse 2: 50ms
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let _ = app_clone.emit(event_name, ());
-        if let Some(window) = app_clone.get_webview_window("main") {
+        let _ = app_h.emit(event_name, ());
+        if let Some(window) = app_h.get_webview_window("main") {
             let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
             let _ = window.eval(&eval_js);
         }
         // Pulse 3: 150ms (50ms + 100ms)
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = app_clone.emit(event_name, ());
-        if let Some(window) = app_clone.get_webview_window("main") {
+        let _ = app_h.emit(event_name, ());
+        if let Some(window) = app_h.get_webview_window("main") {
             let eval_js = format!("window.dispatchEvent(new CustomEvent('{}'))", event_name);
             let _ = window.eval(&eval_js);
         }
     });
+}
+
+/// 异步处理全局快捷键按下事件（已脱离 `global_hotkey_proc` 与 `shortcuts_` Mutex 锁）。
+async fn handle_global_shortcut_pressed(app: tauri::AppHandle, shortcut: Shortcut) {
+    let settings_opt = match app.try_state::<AppState>() {
+        Some(app_state) => match app_state.settings.lock() {
+            Ok(lock) => Some(lock.clone()),
+            Err(_) => None,
+        },
+        None => None,
+    };
+
+    let Some(settings) = settings_opt else {
+        return;
+    };
+
+    // Match capture hotkey (only matches configured hotkey; defaults to F4 when empty)
+    if settings.capture_hotkey_enabled.unwrap_or(true) {
+        let hk = effective_capture_hotkey(&settings.hotkey);
+        let is_capture_match = match parse_hotkey(hk) {
+            Ok(s) => s == shortcut,
+            Err(_) => false,
+        };
+
+        if is_capture_match {
+            dispatch_overlay_event(app, "trigger-capture");
+            return;
+        }
+    }
+
+    // Match spotlight hotkey
+    if settings.spotlight_hotkey_enabled.unwrap_or(false) {
+        let hk = settings
+            .spotlight_hotkey
+            .as_deref()
+            .unwrap_or("Alt+Space");
+        if !hk.trim().is_empty() {
+            if let Ok(s) = parse_hotkey(hk) {
+                if s == shortcut {
+                    wake_window_and_dispatch(app, "trigger-spotlight");
+                    return;
+                }
+            }
+        }
+    }
+
+    // Match clipboard hotkey
+    if settings.clipboard_hotkey_enabled.unwrap_or(false) {
+        let hk = settings
+            .clipboard_hotkey
+            .as_deref()
+            .unwrap_or("Ctrl+Shift+C");
+        if !hk.trim().is_empty() {
+            if let Ok(s) = parse_hotkey(hk) {
+                if s == shortcut {
+                    wake_window_and_dispatch(app, "trigger-clipboard");
+                    return;
+                }
+            }
+        }
+    }
+
+    // Match toggle window hotkey
+    if settings.toggle_window_hotkey_enabled.unwrap_or(false) {
+        let hk = settings
+            .toggle_window_hotkey
+            .as_deref()
+            .unwrap_or("Alt+Q");
+        if !hk.trim().is_empty() {
+            if let Ok(s) = parse_hotkey(hk) {
+                if s == shortcut {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let is_vis = window.is_visible().unwrap_or(false);
+                        let is_focused = window.is_focused().unwrap_or(false);
+                        if is_vis && is_focused {
+                            let _ = window.hide();
+                            webview_power::schedule_window_suspend(&window, 800);
+                        } else {
+                            wake_window_and_dispatch(app, "trigger-toggle-window");
+                        }
+                    } else {
+                        wake_window_and_dispatch(app, "trigger-toggle-window");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Match quick lookup window hotkey
+    if settings.quick_window_hotkey_enabled.unwrap_or(false) {
+        let hk = settings
+            .quick_window_hotkey
+            .as_deref()
+            .unwrap_or("Alt+W");
+        if !hk.trim().is_empty() {
+            if let Ok(s) = parse_hotkey(hk) {
+                if s == shortcut {
+                    let _ = pin::open_or_show_quick_window_async(app).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    // Match the fixed hover-lookup hotkey (Ctrl+Alt+H)
+    if let Ok(s) = parse_hotkey("Ctrl+Alt+H") {
+        if s == shortcut {
+            dispatch_overlay_event(app, "trigger-hover");
+        }
+    }
 }
 
 pub fn effective_capture_hotkey(raw: &str) -> &str {
@@ -519,118 +659,20 @@ pub fn run() {
             Some(vec!["--autostart", "--minimized"]),
         ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = ensure_main_window(app, true);
+            // 严禁在 WM_COPYDATA 跨进程 SendMessage 期间同步建窗，立即异步投递并返回
+            spawn_ensure_main_window(app.clone(), true);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
+                    // 严禁在 global_hotkey_proc 持 shortcuts_ Mutex 锁期间同步建窗或阻塞，
+                    // 立即卸载到后台异步任务，微秒级返回释放锁。
                     if event.state() == ShortcutState::Pressed {
-                        let settings_opt = match app.try_state::<AppState>() {
-                            Some(app_state) => match app_state.settings.lock() {
-                                Ok(lock) => Some(lock.clone()),
-                                Err(_) => None,
-                            },
-                            None => None,
-                        };
-
-                        if let Some(settings) = settings_opt {
-                            // Match capture hotkey (only matches configured hotkey; defaults to F4 when empty)
-                            if settings.capture_hotkey_enabled.unwrap_or(true) {
-                                let hk = effective_capture_hotkey(&settings.hotkey);
-                                let is_capture_match = match parse_hotkey(hk) {
-                                    Ok(s) => s == *shortcut,
-                                    Err(_) => false,
-                                };
-
-                                if is_capture_match {
-                                    dispatch_overlay_event(app.clone(), "trigger-capture");
-                                    return;
-                                }
-                            }
-
-                            // Match spotlight hotkey
-                            if settings.spotlight_hotkey_enabled.unwrap_or(false) {
-                                let hk = settings
-                                    .spotlight_hotkey
-                                    .as_deref()
-                                    .unwrap_or("Alt+Space");
-                                if !hk.trim().is_empty() {
-                                    if let Ok(s) = parse_hotkey(hk) {
-                                        if s == *shortcut {
-                                            wake_window_and_dispatch(app.clone(), "trigger-spotlight");
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Match clipboard hotkey
-                            if settings.clipboard_hotkey_enabled.unwrap_or(false) {
-                                let hk = settings
-                                    .clipboard_hotkey
-                                    .as_deref()
-                                    .unwrap_or("Ctrl+Shift+C");
-                                if !hk.trim().is_empty() {
-                                    if let Ok(s) = parse_hotkey(hk) {
-                                        if s == *shortcut {
-                                            wake_window_and_dispatch(app.clone(), "trigger-clipboard");
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Match toggle window hotkey
-                            if settings.toggle_window_hotkey_enabled.unwrap_or(false) {
-                                let hk = settings
-                                    .toggle_window_hotkey
-                                    .as_deref()
-                                    .unwrap_or("Alt+Q");
-                                if !hk.trim().is_empty() {
-                                    if let Ok(s) = parse_hotkey(hk) {
-                                        if s == *shortcut {
-                                            if let Some(window) = app.get_webview_window("main") {
-                                                let is_vis = window.is_visible().unwrap_or(false);
-                                                let is_focused =
-                                                    window.is_focused().unwrap_or(false);
-                                                if is_vis && is_focused {
-                                                    let _ = window.hide();
-                                                    webview_power::schedule_window_suspend(&window, 800);
-                                                } else {
-                                                    wake_window_and_dispatch(app.clone(), "trigger-toggle-window");
-                                                }
-                                            } else {
-                                                wake_window_and_dispatch(app.clone(), "trigger-toggle-window");
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Match quick lookup window hotkey
-                            if settings.quick_window_hotkey_enabled.unwrap_or(false) {
-                                let hk = settings
-                                    .quick_window_hotkey
-                                    .as_deref()
-                                    .unwrap_or("Alt+W");
-                                if !hk.trim().is_empty() {
-                                    if let Ok(s) = parse_hotkey(hk) {
-                                        if s == *shortcut {
-                                            let _ = pin::open_or_show_quick_window(&app);
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Match the fixed hover-lookup hotkey (Ctrl+Alt+H)
-                            if let Ok(s) = parse_hotkey("Ctrl+Alt+H") {
-                                if s == *shortcut {
-                                    dispatch_overlay_event(app.clone(), "trigger-hover");
-                                }
-                            }
-                        }
+                        let app_clone = app.clone();
+                        let shortcut_copy = *shortcut;
+                        tauri::async_runtime::spawn(async move {
+                            handle_global_shortcut_pressed(app_clone, shortcut_copy).await;
+                        });
                     }
                 })
                 .build(),
@@ -811,47 +853,55 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app_handle = tray.app_handle();
-                        let _ = ensure_main_window(app_handle, true);
+                        // 脱离 tray.event_listeners Mutex 锁后再在后台线程安全建窗/唤起
+                        spawn_ensure_main_window(tray.app_handle().clone(), true);
                     }
                 })
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "show_settings" => {
-                        let _ = ensure_main_window(app_handle, true);
+                        spawn_ensure_main_window(app_handle.clone(), true);
                     }
                     "tray_capture" => {
                         dispatch_overlay_event(app_handle.clone(), "trigger-capture");
                     }
                     "tray_quick_pin" => {
-                        let _ = pin::open_or_show_quick_window(app_handle);
+                        let app_owned = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = pin::open_or_show_quick_window_async(app_owned).await;
+                        });
                     }
                     "tray_spotlight" => {
                         wake_window_and_dispatch(app_handle.clone(), "trigger-spotlight");
                     }
                     "tray_settings" => {
-                        let was_ready = app_handle.get_webview_window("main").is_some()
-                            && webview_power::is_main_webview_ready();
-                        if !was_ready {
-                            webview_power::enqueue_pending_main_event(
-                                "navigate-tab",
-                                Some("settings".to_string()),
-                            );
-                        }
-                        if let Some(window) = ensure_main_window(app_handle, true) {
-                            if was_ready {
-                                let _ = window.eval(
-                                    "window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'settings' }))",
+                        let app_owned = app_handle.clone();
+                        webview_power::cancel_window_suspend("main");
+                        tauri::async_runtime::spawn(async move {
+                            let was_ready = app_owned.get_webview_window("main").is_some()
+                                && webview_power::is_main_webview_ready();
+                            if !was_ready {
+                                webview_power::enqueue_pending_main_event(
+                                    "navigate-tab",
+                                    Some("settings".to_string()),
                                 );
-                                let _ = app_handle.emit("navigate-tab", "settings");
                             }
-                        }
+                            if let Some(window) = ensure_main_window_async(&app_owned, true).await {
+                                if was_ready {
+                                    let _ = window.eval(
+                                        "window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'settings' }))",
+                                    );
+                                    let _ = app_owned.emit("navigate-tab", "settings");
+                                }
+                            }
+                        });
                     }
                     "reset_size" => {
-                        if let Some(window) = ensure_main_window(app_handle, true) {
-                            tauri::async_runtime::spawn(async move {
+                        let app_owned = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(window) = ensure_main_window_async(&app_owned, true).await {
                                 let _ = commands::cmd_reset_window_size(window).await;
-                            });
-                        }
+                            }
+                        });
                     }
                     "quit" => {
                         request_app_exit(app_handle);
@@ -870,7 +920,8 @@ pub fn run() {
                 webview_power::mark_main_webview_unready();
                 webview_power::trim_process_working_set();
             } else {
-                let _ = ensure_main_window(app.handle(), true);
+                // setup() 在事件循环启动前执行，无外部事件回调锁，直接构建初始主窗口
+                let _ = build_and_configure_main_window(app.handle(), true);
             }
 
             // OCR 引擎采用完全按需懒加载 + 空闲自动卸载策略：

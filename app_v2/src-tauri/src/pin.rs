@@ -132,8 +132,18 @@ pub fn calculate_popup_position(logical_w: f64, logical_h: f64) -> (i32, i32) {
 
 static LAST_QUICK_TOGGLE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// 打开或唤醒并聚焦单例快捷查词悬浮小窗 (pin_quick)。
-pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
+/// 异步安全地打开或唤醒并聚焦单例快捷查词悬浮小窗 (pin_quick)。
+/// 全程受 `WEBVIEW_LIFECYCLE_GATE` 保护并在 `spawn_blocking` 中执行建窗，彻底避免主线程重入死锁。
+pub async fn open_or_show_quick_window_async(app: tauri::AppHandle) -> Result<(), String> {
+    crate::webview_power::cancel_window_suspend(PIN_QUICK_LABEL);
+    let _gate = crate::webview_power::lock_webview_lifecycle().await;
+    tauri::async_runtime::spawn_blocking(move || open_or_show_quick_window_inner(&app))
+        .await
+        .map_err(|e| format!("贴图窗口调度失败: {}", e))?
+}
+
+/// 内部实现（仅限在非主线程 + 已持有 `WEBVIEW_LIFECYCLE_GATE` 时调用）。
+fn open_or_show_quick_window_inner(app: &tauri::AppHandle) -> Result<(), String> {
     {
         if let Ok(mut last) = LAST_QUICK_TOGGLE.lock() {
             let now = std::time::Instant::now();
@@ -200,7 +210,7 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
     let (cx, cy) = cursor_pos().unwrap_or((960, 540));
     let scale = monitor_dpi_scale(cx, cy).unwrap_or(1.0);
     let url = tauri::WebviewUrl::App(format!("index.html#pin={}", QUICK_PIN_ID).into());
-    let win = tauri::WebviewWindowBuilder::new(app, PIN_QUICK_LABEL, url)
+    let mut builder = tauri::WebviewWindowBuilder::new(app, PIN_QUICK_LABEL, url)
         .title("猫步翻译 · 贴图")
         .decorations(false)
         .transparent(true)
@@ -209,9 +219,22 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
         .resizable(true)
         .shadow(false)
         .inner_size(logical_w, logical_h)
-        .position(px as f64 / scale, py as f64 / scale)
+        .position(px as f64 / scale, py as f64 / scale);
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(crate::webview_power::SHARED_WEBVIEW2_BROWSER_ARGS);
+    }
+
+    let win = builder
         .build()
         .map_err(|e| format!("创建贴图窗口失败: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    if let Err(err) = win.hwnd() {
+        let _ = win.destroy();
+        return Err(format!("贴图窗口底层句柄创建失败: {:?}", err));
+    }
 
     let _ = win.set_position(tauri::PhysicalPosition::new(px, py));
 
@@ -226,7 +249,7 @@ pub fn open_or_show_quick_window(app: &tauri::AppHandle) -> Result<(), String> {
 /// 打开快捷查词悬浮小窗命令。
 #[tauri::command]
 pub async fn cmd_open_quick_window(app: tauri::AppHandle) -> Result<(), String> {
-    open_or_show_quick_window(&app)
+    open_or_show_quick_window_async(app).await
 }
 
 /// 将贴图/查词窗口重置为标准尺寸并移动至当前鼠标光标位置（用于从侧边胶囊一键弹出）
@@ -340,26 +363,60 @@ pub async fn cmd_open_pin(app: tauri::AppHandle, payload: PinPayload) -> Result<
         return Ok(());
     }
 
-    let url = tauri::WebviewUrl::App(format!("index.html#pin={}", id).into());
-    let win = tauri::WebviewWindowBuilder::new(&app, &label, url)
-        .title("猫步翻译 · 贴图")
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(true)
-        .shadow(false)
-        .inner_size(payload.width, payload.height)
-        .position(payload.x, payload.y)
-        .build()
-        .map_err(|e| format!("创建贴图窗口失败: {}", e))?;
+    let _gate = crate::webview_power::lock_webview_lifecycle().await;
+    let app_owned = app.clone();
+    let label_owned = label.clone();
+    let id_owned = id.clone();
+    let payload_owned = payload.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if let Some(win) = app_owned.get_webview_window(&label_owned) {
+            let _ = win.emit_to(
+                label_owned.as_str(),
+                "pin-updated",
+                serde_json::to_value(&payload_owned).unwrap_or_default(),
+            );
+            let _ = win.show();
+            let _ = win.set_focus();
+            return Ok(());
+        }
 
-    #[cfg(target_os = "windows")]
-    crate::set_windows_dwm_blur(&win, false, false);
+        let url = tauri::WebviewUrl::App(format!("index.html#pin={}", id_owned).into());
+        let mut builder = tauri::WebviewWindowBuilder::new(&app_owned, &label_owned, url)
+            .title("猫步翻译 · 贴图")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(true)
+            .shadow(false)
+            .inner_size(payload_owned.width, payload_owned.height)
+            .position(payload_owned.x, payload_owned.y);
 
-    let _ = win.show();
-    let _ = win.set_focus();
-    Ok(())
+        #[cfg(target_os = "windows")]
+        {
+            builder =
+                builder.additional_browser_args(crate::webview_power::SHARED_WEBVIEW2_BROWSER_ARGS);
+        }
+
+        let win = builder
+            .build()
+            .map_err(|e| format!("创建贴图窗口失败: {}", e))?;
+
+        #[cfg(target_os = "windows")]
+        if let Err(err) = win.hwnd() {
+            let _ = win.destroy();
+            return Err(format!("贴图窗口底层句柄创建失败: {:?}", err));
+        }
+
+        #[cfg(target_os = "windows")]
+        crate::set_windows_dwm_blur(&win, false, false);
+
+        let _ = win.show();
+        let _ = win.set_focus();
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("创建贴图窗口任务失败: {}", e))?
 }
 
 /// 贴图窗口挂载时读取自身内容。

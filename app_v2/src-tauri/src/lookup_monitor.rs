@@ -308,7 +308,8 @@ fn handle_selection_lookup(app: &tauri::AppHandle, text: &str, generation: u64) 
                 ts_ms: crate::backup::now_ms(),
             },
             HEIGHT_SELECTION,
-        );
+        )
+        .await;
     });
 }
 
@@ -406,7 +407,8 @@ fn handle_hover_lookup(app: &tauri::AppHandle, x: i32, y: i32, generation: u64) 
                 ts_ms: crate::backup::now_ms(),
             },
             HEIGHT_HOVER,
-        );
+        )
+        .await;
     });
 }
 
@@ -561,57 +563,75 @@ fn write_clipboard_text(_text: &str) {}
 
 // ── 浮窗管理(仿 pin.rs)──────────────────────────────────────────────────
 
-fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
+async fn show_popup(app: &tauri::AppHandle, payload: LookupPayload, height: f64) {
     if let Ok(mut slot) = current_payload().lock() {
         *slot = Some(payload.clone());
     }
 
-    let win = match app.get_webview_window(POPUP_LABEL) {
-        Some(w) => w,
-        None => {
-            let url = tauri::WebviewUrl::App("index.html#lookup".into());
-            match tauri::WebviewWindowBuilder::new(app, POPUP_LABEL, url)
-                .title("猫步翻译 · 查词")
-                .decorations(false)
-                .transparent(true)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .shadow(false)
-                .inner_size(POPUP_WIDTH, height)
-                .visible(false)
-                .build()
-            {
-                Ok(w) => {
-                    #[cfg(target_os = "windows")]
-                    crate::set_windows_dwm_blur(&w, false, true);
-                    w
+    crate::webview_power::cancel_window_suspend(POPUP_LABEL);
+    let _gate = crate::webview_power::lock_webview_lifecycle().await;
+    let app_owned = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let win = match app_owned.get_webview_window(POPUP_LABEL) {
+            Some(w) => w,
+            None => {
+                let url = tauri::WebviewUrl::App("index.html#lookup".into());
+                let mut builder = tauri::WebviewWindowBuilder::new(&app_owned, POPUP_LABEL, url)
+                    .title("猫步翻译 · 查词")
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .shadow(false)
+                    .inner_size(POPUP_WIDTH, height)
+                    .visible(false);
+
+                #[cfg(target_os = "windows")]
+                {
+                    builder = builder
+                        .additional_browser_args(crate::webview_power::SHARED_WEBVIEW2_BROWSER_ARGS);
                 }
-                Err(e) => {
-                    eprintln!("[lookup] 创建浮窗失败: {e}");
-                    return;
+
+                match builder.build() {
+                    Ok(w) => {
+                        #[cfg(target_os = "windows")]
+                        if let Err(err) = w.hwnd() {
+                            eprintln!("[lookup] 浮窗底层 WebView2 句柄创建失败: {:?}", err);
+                            let _ = w.destroy();
+                            return;
+                        }
+                        #[cfg(target_os = "windows")]
+                        crate::set_windows_dwm_blur(&w, false, true);
+                        w
+                    }
+                    Err(e) => {
+                        eprintln!("[lookup] 创建浮窗失败: {e}");
+                        return;
+                    }
                 }
             }
-        }
-    };
+        };
 
-    if let Some((x, y)) = cursor_pos() {
-        position_popup(&win, x, y, POPUP_WIDTH, height);
-        let scale = monitor_dpi_scale(x, y).unwrap_or(1.0);
-        let (phys_w, phys_h) = compute_popup_physical_size(POPUP_WIDTH, height, scale);
-        let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
-    } else {
-        let _ = win.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height));
-    }
-    crate::webview_power::resume_window(&win);
-    let _ = tauri::Emitter::emit_to(
-        &win,
-        POPUP_LABEL,
-        "lookup-updated",
-        serde_json::to_value(&payload).unwrap_or_default(),
-    );
-    // 不抢焦点:用户继续在原应用操作,浮窗靠失焦外的策略收起
-    let _ = win.show();
+        if let Some((x, y)) = cursor_pos() {
+            position_popup(&win, x, y, POPUP_WIDTH, height);
+            let scale = monitor_dpi_scale(x, y).unwrap_or(1.0);
+            let (phys_w, phys_h) = compute_popup_physical_size(POPUP_WIDTH, height, scale);
+            let _ = win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+        } else {
+            let _ = win.set_size(tauri::LogicalSize::new(POPUP_WIDTH, height));
+        }
+        crate::webview_power::resume_window(&win);
+        let _ = tauri::Emitter::emit_to(
+            &win,
+            POPUP_LABEL,
+            "lookup-updated",
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+        // 不抢焦点:用户继续在原应用操作,浮窗靠失焦外的策略收起
+        let _ = win.show();
+    })
+    .await;
 }
 
 /// 按目标显示器 DPI 缩放换算弹窗物理像素尺寸（用于跨 DPI 副屏精准定尺寸）。

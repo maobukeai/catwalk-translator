@@ -1,19 +1,24 @@
-//! Windows WebView2 两级后台节能与零常驻销毁管理模块。
+//! Windows WebView2 两级后台节能、零常驻销毁与防死锁生命周期闸门模块。
 //!
-//! 两级节能策略：
-//! - **阶段 1（隐藏立即 ~ 800ms）**：隐藏后立刻调用 `SetIsVisible(false)` +
-//!   `SetMemoryUsageTargetLevel(LOW)` 停帧降内存，延迟后调用 `TrySuspend()` 挂起进程，
-//!   兼顾短时间切回的零延迟秒开；
-//! - **阶段 2（长期闲置彻底回收）**：隐藏超过阈值（主窗口默认 180s，副窗口默认 120s，
-//!   可用 `CATWALK_WEBVIEW_DESTROY_IDLE_SECS` 覆盖，0=仅挂起不销毁）后，自动 `destroy()`
-//!   释放全部 `msedgewebview2.exe` 子进程并整理 Rust 主进程工作集，将后台常驻内存降至 ~15–20MB；
-//! - **无缝重建握手**：冷重建主窗口时通过 `PENDING_MAIN_EVENTS` + `cmd_main_webview_ready`
-//!   保证 `F4` 截图、`Alt+Space` Spotlight、托盘跳转设置等事件零丢失。
+//! ## 核心防死锁设计（针对 Tauri v2 + Wry + WebView2 Windows 架构）
+//! 在 Windows 上，`WebviewWindowBuilder::build()` 会触发 `webview2_com::wait_with_pump`
+//! 嵌套 Win32 消息循环。若在主线程事件回调（`on_tray_icon_event`、`on_menu_event`、
+//! `global_shortcut::with_handler`、`single_instance` `WM_COPYDATA`）中同步建窗，
+//! 嵌套消息泵会重入同一 `WndProc` 并再次争抢 Tauri / `global-shortcut` 内部持有的
+//! `std::sync::Mutex`，导致主线程 100% 永久自死锁（托盘/菜单/快捷键全部失灵）。
+//!
+//! 因此本模块强制执行三条铁律：
+//! 1. **主线程回调零建窗**：所有托盘、菜单、热键、单实例回调立即 `spawn` 卸载到后台异步任务并立刻返回；
+//! 2. **全局串行生命周期闸门 (`WEBVIEW_LIFECYCLE_GATE`)**：所有动态创建与闲置销毁操作均在后台线程
+//!    串行持锁执行，建窗后通过 `window.hwnd()` FIFO 屏障确认主线程 `CreateWindow` 彻底完成
+//!    （释放 `wry` 内部 `web_context` 锁）后再释放闸门；
+//! 3. **销毁前先唤醒 + 完整注销屏障**：对已 `TrySuspend()` 的 WebView2 销毁前先 `Resume()`，
+//!    并等待 `get_webview_window(&label)` 变为 `None` 后才释放闸门，杜绝半死窗口竞态。
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 
@@ -21,6 +26,17 @@ use tauri::{Emitter, Manager};
 const DEFAULT_MAIN_DESTROY_IDLE_SECS: u64 = 180;
 /// 副窗口（pin_quick / lookup_popup）隐藏后自动销毁的默认闲置时间（秒）。
 const DEFAULT_AUX_DESTROY_IDLE_SECS: u64 = 120;
+
+/// 全应用所有 WebView2 窗口（`main` / `pin_quick` / `pin_*` / `lookup_popup`）必须共享的
+/// 浏览器启动参数。
+///
+/// ## 关键约束（WebView2 `ERROR_INVALID_STATE` / `0x8007139F`）
+/// WebView2 要求共享同一 UserDataFolder 的所有窗口必须传入**完全一致**的
+/// `additional_browser_args`。若任意窗口漏传（退回 wry 默认值）或传参不同，
+/// 后创建的窗口会在 `CreateCoreWebView2EnvironmentWithOptions` 阶段静默失败，
+/// 并在 Tauri Manager 中残留无 HWND 的僵尸窗口，导致后续托盘点击/热键全部失效。
+pub const SHARED_WEBVIEW2_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +65,7 @@ impl WindowPowerBook {
 static POWER_BOOK: OnceLock<Mutex<WindowPowerBook>> = OnceLock::new();
 static MAIN_WEBVIEW_READY: AtomicBool = AtomicBool::new(false);
 static PENDING_MAIN_EVENTS: OnceLock<Mutex<Vec<PendingMainEvent>>> = OnceLock::new();
+static WEBVIEW_LIFECYCLE_GATE: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
 
 fn power_book() -> &'static Mutex<WindowPowerBook> {
     POWER_BOOK.get_or_init(|| Mutex::new(WindowPowerBook::default()))
@@ -56,6 +73,20 @@ fn power_book() -> &'static Mutex<WindowPowerBook> {
 
 fn pending_events() -> &'static Mutex<Vec<PendingMainEvent>> {
     PENDING_MAIN_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lifecycle_gate() -> &'static Arc<tokio::sync::Mutex<()>> {
+    WEBVIEW_LIFECYCLE_GATE.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
+/// 获取全局 WebView2 创建/销毁串行闸门（跨所有动态建窗与自动回收路径共享）。
+pub async fn lock_webview_lifecycle() -> tokio::sync::OwnedMutexGuard<()> {
+    Arc::clone(lifecycle_gate()).lock_owned().await
+}
+
+/// 非阻塞尝试获取生命周期闸门：若此刻已有建窗/唤醒操作正在执行，闲置销毁立即让位取消。
+fn try_lock_webview_lifecycle() -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    Arc::clone(lifecycle_gate()).try_lock_owned().ok()
 }
 
 fn bump_generation(label: &str) -> u64 {
@@ -70,6 +101,11 @@ fn is_generation_current(label: &str, generation: u64) -> bool {
         .lock()
         .map(|book| book.is_current(label, generation))
         .unwrap_or(false)
+}
+
+/// 立即取消指定窗口任何正在排队中的延迟休眠/闲置销毁任务。
+pub fn cancel_window_suspend(label: &str) {
+    let _ = bump_generation(label);
 }
 
 fn destroy_idle_delay_for_label(label: &str) -> Option<Duration> {
@@ -136,9 +172,10 @@ pub fn trim_process_working_set() {
 #[cfg(not(target_os = "windows"))]
 pub fn trim_process_working_set() {}
 
-/// 窗口隐藏后调度两级节能：
-/// 1. 立即 `SetIsVisible(false)` + 低内存模式，延迟 `delay_ms` 后 `TrySuspend()`；
-/// 2. 持续隐藏超过闲置阈值后自动 `destroy()` 销毁 WebView2，释放全部浏览器子进程内存。
+/// 窗口隐藏后调度两级节能（同步部分零 COM/零阻塞，全部工作在异步任务中执行）：
+/// 1. 立即发隐藏事件、`SetIsVisible(false)` + 低内存模式，延迟 `delay_ms` 后 `TrySuspend()`；
+/// 2. 持续隐藏超过闲置阈值后，在生命周期闸门保护下先 `Resume()` 再 `destroy()` 销毁 WebView2，
+///    并等待注销完成后整理主进程工作集。
 pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
     let label = window.label().to_string();
     // 截图覆盖层期间主窗口会短暂 hide 120ms 再全屏 show，严禁触发休眠或销毁。
@@ -147,13 +184,14 @@ pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
     }
 
     let generation = bump_generation(&label);
-    let _ = window.emit_to(&label, "catwalk:window-visibility", false);
-    apply_webview_low_power_invisible(window, generation);
-
     let win_clone = window.clone();
     let app_handle = window.app_handle().clone();
+
     tauri::async_runtime::spawn(async move {
-        // 阶段 1：延迟后 TrySuspend 挂起 WebView2（保留秒开）
+        let _ = win_clone.emit_to(&label, "catwalk:window-visibility", false);
+        apply_webview_low_power_invisible(&win_clone, generation);
+
+        // 阶段 1：延迟后 TrySuspend 挂起 WebView2（保留短时切回的 0ms 秒开）
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
@@ -183,6 +221,45 @@ pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
         if label == "main" && crate::commands::is_overlay_active() {
             return;
         }
+
+        // 若此刻闸门正被占用（可能是用户正在唤醒另一窗口，也可能是多窗口同时到达闲置销毁点）：
+        // 不阻塞排队抢锁，而是短退避重试；若期间本窗口被唤醒，generation 变更后会立刻退出让位。
+        let _gate = loop {
+            if let Some(guard) = try_lock_webview_lifecycle() {
+                break guard;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if !is_generation_current(&label, generation) {
+                return;
+            }
+            if label == "main" && crate::commands::is_overlay_active() {
+                return;
+            }
+        };
+        if !is_generation_current(&label, generation) {
+            return;
+        }
+        if label == "main" && crate::commands::is_overlay_active() {
+            return;
+        }
+        let Some(live_win) = app_handle.get_webview_window(&label) else {
+            return;
+        };
+        if live_win.is_visible().unwrap_or(false) {
+            return;
+        }
+
+        // 先对已 TrySuspend 的 WebView2 执行 Resume，避免对冻结态 Controller 直接 Close 引发滞留
+        apply_webview_resume_only(&live_win);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 80ms 缓冲后再次确认未被用户重新唤醒
+        if !is_generation_current(&label, generation) {
+            return;
+        }
+        if label == "main" && crate::commands::is_overlay_active() {
+            return;
+        }
         let Some(live_win) = app_handle.get_webview_window(&label) else {
             return;
         };
@@ -195,12 +272,20 @@ pub fn schedule_window_suspend(window: &tauri::WebviewWindow, delay_ms: u64) {
         }
         match live_win.destroy() {
             Ok(()) => {
+                // 等待主事件循环完成 WindowMessage::Destroy 并从 Manager 移除窗口后再释放闸门
+                for _ in 0..80 {
+                    if app_handle.get_webview_window(&label).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
                 eprintln!(
                     "[WebViewPower] WebView2 '{}' destroyed after {}s idle (zero-WebView2 tray mode)",
                     label,
                     destroy_after.as_secs()
                 );
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(_gate);
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 trim_process_working_set();
             }
             Err(err) => {
@@ -313,6 +398,27 @@ fn apply_webview_suspend(window: &tauri::WebviewWindow, generation: u64) {
 #[cfg(not(target_os = "windows"))]
 fn apply_webview_suspend(_window: &tauri::WebviewWindow, _generation: u64) {}
 
+/// 仅解除 WebView2 挂起态（不设可见），用于销毁前优雅唤醒 Controller。
+#[cfg(target_os = "windows")]
+fn apply_webview_resume_only(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |platform_webview| {
+        let controller = platform_webview.controller();
+        unsafe {
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                    let _ = wv3.Resume();
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_webview_resume_only(_window: &tauri::WebviewWindow) {}
+
 #[cfg(target_os = "windows")]
 fn apply_webview_resume(window: &tauri::WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -346,8 +452,9 @@ fn apply_webview_resume(_window: &tauri::WebviewWindow) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        enqueue_pending_main_event, is_main_webview_ready, mark_main_webview_ready_and_drain,
-        mark_main_webview_unready, PendingMainEvent, WindowPowerBook,
+        cancel_window_suspend, enqueue_pending_main_event, is_main_webview_ready,
+        lock_webview_lifecycle, mark_main_webview_ready_and_drain, mark_main_webview_unready,
+        try_lock_webview_lifecycle, PendingMainEvent, WindowPowerBook,
     };
 
     #[test]
@@ -390,5 +497,29 @@ mod tests {
             ]
         );
         assert!(mark_main_webview_ready_and_drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_gate_serializes_create_and_yields_idle_destroy() {
+        let guard = lock_webview_lifecycle().await;
+        // 建窗持锁期间，闲置销毁的非阻塞 try_lock 必须立即让位，不得抢占或阻塞
+        assert!(try_lock_webview_lifecycle().is_none());
+        drop(guard);
+        assert!(try_lock_webview_lifecycle().is_some());
+        cancel_window_suspend("main");
+    }
+
+    #[test]
+    fn shared_webview2_browser_args_keeps_wry_defaults_and_power_flags() {
+        let args = super::SHARED_WEBVIEW2_BROWSER_ARGS;
+        for flag in [
+            "msWebOOUI",
+            "msPdfOOUI",
+            "msSmartScreenProtection",
+            "Translate",
+            "OptimizationHints",
+        ] {
+            assert!(args.contains(flag), "missing expected WebView2 flag: {flag}");
+        }
     }
 }

@@ -667,8 +667,8 @@ pub fn cmd_hide_main_window(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn cmd_show_main_window(app: tauri::AppHandle) {
-    let _ = crate::ensure_main_window(&app, true);
+pub async fn cmd_show_main_window(app: tauri::AppHandle) {
+    let _ = crate::ensure_main_window_async(&app, true).await;
 }
 
 #[tauri::command]

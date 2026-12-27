@@ -1,21 +1,21 @@
 {
-  "version": "0.4.5",
+  "version": "0.4.6",
   "name": "猫步翻译",
-  "release_date": "2026-12-21",
+  "release_date": "2026-12-27",
   "download_url": "https://github.com/maobukeai/catwalk-translator/releases",
-  "release_notes": "1. 托盘零 WebView2 极致内存架构：静默自启（--autostart --minimized）完全不创建主窗口（0 个 WebView2 进程），日常关闭到托盘后 0~3 分钟保持 TrySuspend 零延迟秒开，超过 3 分钟（副窗口 2 分钟）自动销毁 WebView2 进程并回收冷工作集页；后台常驻私有内存从 ~189 MB 骤降至 ~4.6–7.6 MB（相较 v0.4.3 直降 99%），空闲 CPU 稳定 0%；\n2. 无缝冷重建与零丢键握手：新增统一主窗懒创建工厂与待派发事件队列（cmd_main_webview_ready），托盘驻留销毁后点击托盘或按下 F4 截图、Alt+Space 查词等全局热键均可无缝重建并精准触发，且桌面端自动保留未清空输入草稿；\n3. Rust 后端与前端全面按需懒加载：限制 Tokio 轻量 4 线程运行时，translation_memory / history / capture_sessions 改为首次访问懒加载，directml 改为可选编译特性，前端 CaptureOverlay 等 8 个重型/低频弹层改为 React.lazy 按需挂载与关闭即释放。",
+  "release_notes": "1. 彻底修复后台驻留后无法唤醒/卡死问题：将托盘点击、右键菜单、全局快捷键及单实例回调全面卸载至后台异步执行，根除 Windows WebView2 嵌套消息泵引发的主线程自死锁；\n2. 新增全局 WebView2 生命周期串行闸门：统一保护窗口按需创建与闲置自动销毁，销毁前先唤醒冻结态内核并等待句柄注销完成，多窗口同时到点回收采用短退避依次清空；\n3. 统一全应用 WebView2 启动参数：主窗口、快捷贴图、普通贴图与划词浮窗共用一致的 browser args，彻底消除跨窗口共享目录时的 0x8007139F 静默建窗失败与僵尸窗口问题。",
   "assets": [
     {
-      "name": "MaobuTranslator_0.4.5_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.5/MaobuTranslator_0.4.5_x64-setup.exe",
-      "size": 9593509,
-      "sha256": "7a5f9a853c0bf56b68cf063f7d2e3b18c0c9a547cce28e3175e75fe0bf24d857"
+      "name": "MaobuTranslator_0.4.6_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.6/MaobuTranslator_0.4.6_x64-setup.exe",
+      "size": 9605239,
+      "sha256": "b11e477d164f83759ec9ad7e2499fb231785caaf02906a88ed0ca58344050edb"
     },
     {
-      "name": "猫步翻译_0.4.5_x64-setup.exe",
-      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.5/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.5_x64-setup.exe",
-      "size": 9593509,
-      "sha256": "7a5f9a853c0bf56b68cf063f7d2e3b18c0c9a547cce28e3175e75fe0bf24d857"
+      "name": "猫步翻译_0.4.6_x64-setup.exe",
+      "url": "https://github.com/maobukeai/catwalk-translator/releases/download/v0.4.6/%E7%8C%AB%E6%AD%A5%E7%BF%BB%E8%AF%91_0.4.6_x64-setup.exe",
+      "size": 9605239,
+      "sha256": "b11e477d164f83759ec9ad7e2499fb231785caaf02906a88ed0ca58344050edb"
     }
   ]
 }
